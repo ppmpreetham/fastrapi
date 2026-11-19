@@ -1649,6 +1649,7 @@ dependencies = [
 [[package]]
 name = "pyaio"
 version = "0.1.0"
+source = "git+https://github.com/ppmpreetham/pyaio?branch=main#7c82862b71e20b4dc9b87c939ceadad95d60d354"
 dependencies = [
  "pyo3",
  "tokio",
