@@ -550,9 +550,11 @@ pub fn parse_dependencies(
 }
 fn adapt_security_schemes(py: Python<'_>, nodes: &mut [DependencyNode]) {
     for node in nodes.iter_mut() {
+        // a subclass with its own `__init__` declares its own form fields, so it stays a class dependency.
         let is_form_type = node.func.bind(py).cast::<PyType>().is_ok_and(|ty| {
             ty.is_subclass_of::<OAuth2PasswordRequestForm>()
                 .unwrap_or(false)
+                && !overridden_in_python(ty, intern!(py, "__init__"))
         });
         let is_form = node
             .func
@@ -590,11 +592,16 @@ fn adapt_security_schemes(py: Python<'_>, nodes: &mut [DependencyNode]) {
 /// Returns the sync `_resolve` of a security scheme whose awaitable `__call__` is not overridden in Python.
 fn sync_resolve<'py>(scheme: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
     let py = scheme.py();
-    let call = scheme.get_type().getattr(intern!(py, "__call__")).ok()?;
-    if call.is_instance_of::<PyFunction>() {
+    if overridden_in_python(&scheme.get_type(), intern!(py, "__call__")) {
         return None;
     }
     scheme.getattr(intern!(py, "_resolve")).ok()
+}
+
+/// Returns true when a Python class body replaces the native method `name` of a security class.
+fn overridden_in_python(ty: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> bool {
+    ty.getattr(name)
+        .is_ok_and(|method| method.is_instance_of::<PyFunction>())
 }
 
 pub fn parse_external_dependencies(

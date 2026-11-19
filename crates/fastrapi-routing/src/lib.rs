@@ -11,6 +11,7 @@ pub mod annotations;
 pub mod dependencies;
 pub mod kernel_params;
 pub mod kernel_validation;
+mod macros;
 pub mod model_plan;
 pub mod params;
 pub mod pydantic;
