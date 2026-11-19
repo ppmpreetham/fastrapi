@@ -639,7 +639,6 @@ dependencies = [
  "serde_json",
  "simd-json",
  "smallvec",
- "smart-default",
  "tokio",
  "tracing",
  "uuid",
