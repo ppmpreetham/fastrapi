@@ -18,6 +18,7 @@ use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::json::py_any_to_json;
 use fastrapi_routing::annotations::strip_optional;
 use fastrapi_routing::dependencies::InjectionType;
+use fastrapi_routing::params::is_unset;
 use fastrapi_routing::route::{
     ModelPresence, ParamModel, ParsedParameter, RouteEntry, RouteHandler,
 };
@@ -363,7 +364,9 @@ fn field_examples(
     {
         Some(examples) => (None, Some(json(examples))),
         None => (
-            marker_attr(py, param, intern!(py, "example")).map(json),
+            marker_attr(py, param, intern!(py, "example"))
+                .filter(|example| !is_unset(example))
+                .map(json),
             None,
         ),
     }
@@ -402,7 +405,7 @@ fn field_schema(
     registry: &mut SchemaRegistry,
     default: Option<JsonValue>,
 ) -> JsonValue {
-    let title = schema_title(&param.external_name);
+    let title = marker_title(py, param);
     if param.is_file || marker_class(py, param).as_deref() == Some("File") {
         let binary = json!({ "type": "string", "contentMediaType": "application/octet-stream" });
         let mut schema = if param.is_list {
@@ -430,9 +433,21 @@ fn field_schema(
     {
         Some(discriminator) => discriminated(py, annotation.bind(py), &discriminator)
             .unwrap_or_else(|_| annotation.bind(py).clone()),
-        None => annotation.bind(py).clone(),
+        // like FastAPI, the schema comes from the field, with its description and extras.
+        None => param
+            .param_object
+            .as_ref()
+            .and_then(|marker| annotated_field(marker.bind(py)))
+            .unwrap_or_else(|| annotation.bind(py).clone()),
     };
     registry.field_with_default(&annotation, "validation", Some(title), default)
+}
+
+/// The title of the marker, else the title made from the request name, as FastAPI's field title.
+fn marker_title(py: Python<'_>, param: &ParsedParameter) -> String {
+    marker_attr(py, param, intern!(py, "title"))
+        .and_then(|title| title.extract::<String>().ok())
+        .unwrap_or_else(|| schema_title(&param.external_name))
 }
 
 fn jsonable_default(py: Python<'_>, param: &ParsedParameter) -> Option<JsonValue> {
@@ -1006,9 +1021,7 @@ pub fn build_paths_from_routes(
                     return model_parameters(py, param, location, &mut registry);
                 }
 
-                let title = marker_attr(py, param, intern!(py, "title"))
-                    .and_then(|title| title.extract::<String>().ok())
-                    .unwrap_or_else(|| schema_title(&param.external_name));
+                let title = marker_title(py, param);
                 let schema = match annotated_field(marker) {
                     Some(annotation) => registry.field(&annotation, "validation", Some(title)),
                     None => json!({ "title": title }),

@@ -5,12 +5,12 @@ use super::document::OpenApiSpec;
 use super::paths::build_paths_from_routes;
 use super::paths::{OperationIds, PathSettings};
 use super::schema::py_dicts_to_json_vec;
-use fastrapi_pyutil::json::{json_to_py_object, py_dict_to_json};
+use fastrapi_pyutil::json::{json_to_py_object, py_any_to_json, py_dict_to_json};
 use fastrapi_routing::route::RouteEntry;
 use indexmap::IndexMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PySet};
 use simd_json::StaticNode;
 use simd_json::json;
 use simd_json::owned::Value as JsonValue;
@@ -20,6 +20,9 @@ use simd_json::prelude::ValueAsScalar;
 use simd_json::prelude::ValueObjectAccess;
 use simd_json::serde::to_owned_value;
 use tracing::debug;
+
+/// The top-level keys that FastAPI normalises through its OpenAPI models.
+const VALIDATED_METADATA: [&str; 3] = ["info", "tags", "externalDocs"];
 
 pub type RouteCollector = fn(Python<'_>, &Bound<'_, PyAny>) -> Option<Vec<RouteEntry>>;
 
@@ -141,10 +144,35 @@ pub fn build_openapi_spec(
     })?;
     drop_nulls(&mut document);
     // Like FastAPI, the finished document must satisfy the OpenAPI models.
-    py.import("fastrapi.openapi.models")?
+    let validated = py
+        .import("fastrapi.openapi.models")?
         .getattr("OpenAPI")?
         .call_method1("model_validate", (json_to_py_object(py, &document),))?;
+    apply_validated_metadata(&mut document, &validated)?;
     Ok(document)
+}
+
+/// FastAPI serves the dump of the validated models: URLs are normalised and keys are in model order.
+fn apply_validated_metadata(
+    document: &mut JsonValue,
+    validated: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let py = validated.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("mode", "json")?;
+    kwargs.set_item("by_alias", true)?;
+    kwargs.set_item("exclude_none", true)?;
+    kwargs.set_item("include", PySet::new(py, VALIDATED_METADATA)?)?;
+    let dumped = validated.call_method("model_dump", (), Some(&kwargs))?;
+    let JsonValue::Object(dumped) = py_any_to_json(py, &dumped) else {
+        return Ok(());
+    };
+    if let Some(document) = document.as_object_mut() {
+        for (key, value) in *dumped {
+            document.insert(key, value);
+        }
+    }
+    Ok(())
 }
 
 fn drop_nulls(value: &mut JsonValue) {
