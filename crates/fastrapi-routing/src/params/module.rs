@@ -10,6 +10,7 @@ static ANALYZE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static ERRORS_WITH_LOC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static JSON_ERROR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVED_SIGNATURE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static UNSET: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pub fn params_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     PARAMS
@@ -46,6 +47,12 @@ pub fn errors_with_loc(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 
 pub fn json_error(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     helper(py, &JSON_ERROR, intern!(py, "json_error"))
+}
+
+/// Whether a marker attribute still holds FastAPI's `_Unset` placeholder.
+pub fn is_unset(value: &Bound<'_, PyAny>) -> bool {
+    let py = value.py();
+    helper(py, &UNSET, intern!(py, "_Unset")).is_ok_and(|unset| value.is(unset))
 }
 
 /// The signature FastAPI analyzes: string annotations resolved and PEP 695 aliases unwrapped.

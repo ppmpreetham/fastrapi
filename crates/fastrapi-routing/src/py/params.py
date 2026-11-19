@@ -17,6 +17,7 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined, ValidationError
 from typing_inspection.typing_objects import is_typealiastype
 
+from fastrapi.datastructures import _Unset
 from fastrapi.exceptions import FastAPIDeprecationWarning, FastAPIError
 
 if sys.version_info >= (3, 13):
@@ -31,14 +32,6 @@ Undefined = PydanticUndefined
 RequiredParam = PydanticUndefined
 
 
-class _UnsetType:
-    def __repr__(self) -> str:
-        return "Unset"
-
-
-Unset = _UnsetType()
-
-
 class ParamTypes(Enum):
     query = "query"
     header = "header"
@@ -50,14 +43,14 @@ def _init_field(
     self,
     default: Any = Undefined,
     *,
-    default_factory=Unset,
+    default_factory=_Unset,
     annotation=None,
-    alias=None,
-    alias_priority=Unset,
-    validation_alias=None,
-    serialization_alias=None,
-    title=None,
-    description=None,
+    alias=_Unset,
+    alias_priority=_Unset,
+    validation_alias=_Unset,
+    serialization_alias=_Unset,
+    title=_Unset,
+    description=_Unset,
     gt=None,
     ge=None,
     lt=None,
@@ -66,32 +59,32 @@ def _init_field(
     max_length=None,
     pattern=None,
     regex=None,
-    discriminator=None,
-    strict=Unset,
-    validate_default=Unset,
-    union_mode=Unset,
-    fail_fast=Unset,
-    multiple_of=Unset,
-    allow_inf_nan=Unset,
-    max_digits=Unset,
-    decimal_places=Unset,
-    examples=None,
-    example=Unset,
+    discriminator=_Unset,
+    strict=_Unset,
+    validate_default=_Unset,
+    union_mode=_Unset,
+    fail_fast=_Unset,
+    multiple_of=_Unset,
+    allow_inf_nan=_Unset,
+    max_digits=_Unset,
+    decimal_places=_Unset,
+    examples=_Unset,
+    example=_Unset,
     openapi_examples=None,
-    deprecated=None,
+    deprecated=_Unset,
     include_in_schema=True,
-    json_schema_extra=None,
+    json_schema_extra=_Unset,
     **unexpected: Any,
 ) -> None:
     if unexpected:
         raise TypeError(f"{type(self).__name__}() got an unexpected keyword argument {next(iter(unexpected))!r}")
-    if example is not Unset:
+    if example is not _Unset:
         warnings.warn(
             "`example` has been deprecated, please use `examples` instead",
             category=FastAPIDeprecationWarning,
             **_WARN_LOCATION,
         )
-    self.example = None if example is Unset else example
+    self.example = example
     self.include_in_schema = include_in_schema
     self.openapi_examples = openapi_examples
     kwargs = dict(
@@ -114,9 +107,8 @@ def _init_field(
         allow_inf_nan=allow_inf_nan,
         max_digits=max_digits,
         decimal_places=decimal_places,
+        examples=examples,
     )
-    if examples is not None:
-        kwargs["examples"] = examples
     if regex is not None:
         warnings.warn(
             "`regex` has been deprecated, please use `pattern` instead",
@@ -124,9 +116,9 @@ def _init_field(
             **_WARN_LOCATION,
         )
     kwargs["deprecated"] = deprecated
-    if serialization_alias in (Unset, None) and isinstance(alias, str):
+    if serialization_alias in (_Unset, None) and isinstance(alias, str):
         serialization_alias = alias
-    if validation_alias in (Unset, None):
+    if validation_alias in (_Unset, None):
         validation_alias = alias
     kwargs.update(
         annotation=annotation,
@@ -137,7 +129,7 @@ def _init_field(
         json_schema_extra=json_schema_extra,
         pattern=pattern or regex,
     )
-    FieldInfo.__init__(self, **{k: v for k, v in kwargs.items() if v is not Unset})
+    FieldInfo.__init__(self, **{k: v for k, v in kwargs.items() if v is not _Unset})
 
 
 def _repr(self) -> str:

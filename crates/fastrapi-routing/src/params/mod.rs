@@ -9,7 +9,9 @@ mod parse;
 mod utils;
 
 pub use depends::{PyDepends, PySecurity};
-pub use module::{CallableKind, errors_with_loc, json_error, params_module, resolved_signature};
+pub use module::{
+    CallableKind, errors_with_loc, is_unset, json_error, params_module, resolved_signature,
+};
 pub use parse::parse_parameter_spec;
 pub(crate) use utils::{assert_no_field_info, is_dependency_marker};
 pub use utils::{
