@@ -10,6 +10,7 @@ mod http;
 mod oauth2;
 mod scheme;
 mod scopes;
+mod settings;
 
 pub use apikey::{APIKeyCookie, APIKeyHeader, APIKeyQuery};
 pub use forms::{OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict};
@@ -19,6 +20,7 @@ pub use http::{
 pub use oauth2::{OAuth2, OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OpenIdConnect};
 pub use scheme::{SchemeSpec, describe_scheme};
 pub use scopes::PySecurityScopes;
+pub(crate) use settings::Settings;
 pub use utils::register_utils_submodule;
 
 use pyo3::intern;

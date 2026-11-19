@@ -442,3 +442,81 @@ def test_docs_and_openapi_are_served_under_root_path():
             return statuses, _spec_urls(client, "/docs")
 
     both(run)
+
+
+_SECURITY_ARGUMENTS = {
+    "HTTPBearer": {},
+    "HTTPBasic": {"realm": "r"},
+    "HTTPDigest": {},
+    "APIKeyHeader": {"name": "k"},
+    "APIKeyQuery": {"name": "k"},
+    "APIKeyCookie": {"name": "k"},
+    "OAuth2": {},
+    "OAuth2PasswordBearer": {"tokenUrl": "t"},
+    "OAuth2AuthorizationCodeBearer": {"authorizationUrl": "a", "tokenUrl": "t"},
+    "OpenIdConnect": {"openIdConnectUrl": "u"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SECURITY_ARGUMENTS))
+def test_security_subclass_calls_super_init(name):
+    def run(lib):
+        base = getattr(importlib.import_module(f"{lib.__name__}.security"), name)
+
+        class Custom(base):
+            def __init__(self, flag):
+                super().__init__(**_SECURITY_ARGUMENTS[name], auto_error=flag)
+
+        class NoSuper(base):
+            def __init__(self):
+                pass
+
+        scheme = Custom(False)
+        app = new_app(lib)
+
+        @app.get("/x")
+        def x(value: Annotated[object, lib.Depends(scheme)]):
+            return {"none": value is None}
+
+        with _client(lib, app) as client:
+            status = client.get("/x").status_code
+        return (
+            scheme.auto_error,
+            scheme.scheme_name,
+            scheme.model.model_dump(mode="json", by_alias=True),
+            error_of(lambda: NoSuper().auto_error),
+            status,
+            app.openapi()["components"]["securitySchemes"],
+        )
+
+    both(run)
+
+
+def test_oauth2_password_form_subclass_with_own_init_is_a_form_dependency():
+    def run(lib):
+        security = importlib.import_module(f"{lib.__name__}.security")
+
+        class LoginForm(security.OAuth2PasswordRequestForm):
+            def __init__(self, username: str = lib.Form(), extra: str = lib.Form("d")):
+                super().__init__(username=username, password="p")
+                self.extra = extra
+
+        class PlainForm(security.OAuth2PasswordRequestForm):
+            pass
+
+        app = new_app(lib)
+
+        @app.post("/login")
+        def login(form: Annotated[LoginForm, lib.Depends()]):
+            return {"u": form.username, "e": form.extra}
+
+        @app.post("/plain")
+        def plain(form: Annotated[PlainForm, lib.Depends()]):
+            return {"u": form.username}
+
+        with _client(lib, app) as client:
+            plain_body = client.post("/plain", data={"username": "u", "password": "p"}).json()
+            login_status = client.post("/login", data={"username": "u"}).status_code
+        return app.openapi()["paths"], plain_body, login_status != 500
+
+    both(run)

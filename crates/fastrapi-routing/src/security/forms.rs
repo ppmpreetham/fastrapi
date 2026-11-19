@@ -4,7 +4,7 @@
 use fastrapi_http::exceptions::request_validation_error_type;
 use fastrapi_http::request::PyRequest;
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyList};
+use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 
 /// This is a dependency class to collect the `username` and `password` as form data
 /// for an OAuth2 password flow.
@@ -53,7 +53,7 @@ use pyo3::types::{IntoPyDict, PyDict, PyList};
     subclass,
     skip_from_py_object
 )]
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct OAuth2PasswordRequestForm {
     #[pyo3(get)]
     pub grant_type: Option<String>,
@@ -220,10 +220,7 @@ fn password_form(request: &Bound<'_, PyRequest>, strict: bool) -> PyResult<Passw
     })
 }
 
-#[pymethods]
 impl OAuth2PasswordRequestForm {
-    #[new]
-    #[pyo3(signature = (*, grant_type=None, username, password, scope=String::new(), client_id=None, client_secret=None))]
     const fn new(
         grant_type: Option<String>,
         username: String,
@@ -240,6 +237,36 @@ impl OAuth2PasswordRequestForm {
             client_id,
             client_secret,
         }
+    }
+}
+
+#[pymethods]
+impl OAuth2PasswordRequestForm {
+    /// Accepts all arguments, so a Python subclass can give its own `__init__` arguments.
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn py_new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
+        Self::default()
+    }
+
+    #[pyo3(signature = (*, grant_type=None, username, password, scope=String::new(), client_id=None, client_secret=None))]
+    fn __init__(
+        mut slf: PyRefMut<'_, Self>,
+        grant_type: Option<String>,
+        username: String,
+        password: String,
+        scope: String,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    ) {
+        *slf = Self::new(
+            grant_type,
+            username,
+            password,
+            scope,
+            client_id,
+            client_secret,
+        );
     }
 
     #[getter]
@@ -267,25 +294,34 @@ impl From<PasswordForm> for OAuth2PasswordRequestForm {
 
 #[pymethods]
 impl OAuth2PasswordRequestFormStrict {
+    /// Accepts all arguments, so a Python subclass can give its own `__init__` arguments.
     #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn py_new(
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(OAuth2PasswordRequestForm::default()).add_subclass(Self)
+    }
+
     #[pyo3(signature = (*, grant_type, username, password, scope=String::new(), client_id=None, client_secret=None))]
-    fn new(
+    fn __init__(
+        slf: PyRefMut<'_, Self>,
         grant_type: String,
         username: String,
         password: String,
         scope: String,
         client_id: Option<String>,
         client_secret: Option<String>,
-    ) -> PyClassInitializer<Self> {
-        PyClassInitializer::from(OAuth2PasswordRequestForm::new(
+    ) {
+        *slf.into_super() = OAuth2PasswordRequestForm::new(
             Some(grant_type),
             username,
             password,
             scope,
             client_id,
             client_secret,
-        ))
-        .add_subclass(Self)
+        );
     }
 
     fn __call__(&self, request: &Bound<'_, PyRequest>) -> PyResult<Py<Self>> {

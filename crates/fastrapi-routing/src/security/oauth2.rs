@@ -4,10 +4,10 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyType};
-use smart_default::SmartDefault;
+use pyo3::types::{PyAny, PyDict};
 
-use super::{callable, scheme};
+use super::{Settings, callable, scheme};
+use crate::macros::security_settings;
 
 /// This is the base class for OAuth2 authentication, an instance of it would be used
 /// as a dependency. All other OAuth2 classes inherit from it and customize it for
@@ -23,45 +23,53 @@ use super::{callable, scheme};
     subclass,
     name = "OAuth2",
     module = "fastrapi.security",
-    get_all,
     from_py_object
 )]
 #[derive(Clone, Debug)]
-pub struct OAuth2 {
-    pub flows: Py<PyAny>,
-    pub scheme_name: Option<String>,
-    pub description: Option<String>,
-    pub auto_error: bool,
-}
+pub struct OAuth2(pub(crate) Settings<OAuth2Settings>);
+
+security_settings!(OAuth2 =>
+    #[derive(Clone, Debug)]
+    OAuth2Settings {
+        flows: Py<PyAny>,
+        scheme_name: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    }
+);
 
 #[pymethods]
 impl OAuth2 {
-    #[new]
-    #[classmethod]
     #[pyo3(signature = (flows=None, scheme_name=None, description=None, auto_error=true))]
-    fn new(
-        cls: &Bound<'_, PyType>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         flows: Option<Py<PyAny>>,
         scheme_name: Option<String>,
         description: Option<String>,
         auto_error: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            flows: flows.unwrap_or_else(|| PyDict::new(cls.py()).into()),
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+    ) -> PyResult<()> {
+        let settings = OAuth2Settings {
+            flows: flows.unwrap_or_else(|| PyDict::new(slf.py()).into()),
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
     fn resolve(slf: &Bound<'_, Self>, request: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-        callable::raw_authorization(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::raw_authorization(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        scheme::oauth2_model(self.flows.bind(py), self.description.as_deref())
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let settings = Self::settings(slf, "model")?;
+        scheme::oauth2_model(
+            settings.flows.bind(slf.py()),
+            settings.description.as_deref(),
+        )
     }
 }
 
@@ -75,24 +83,25 @@ impl OAuth2 {
     subclass,
     name = "OAuth2PasswordBearer",
     module = "fastrapi.security",
-    get_all,
     from_py_object
 )]
-#[derive(SmartDefault, Clone, Debug)]
-pub struct OAuth2PasswordBearer {
-    pub token_url: String,
-    pub refresh_url: Option<String>,
-    pub scheme_name: Option<String>,
-    pub scopes: Option<Py<PyDict>>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug)]
+pub struct OAuth2PasswordBearer(pub(crate) Settings<PasswordBearerSettings>);
+
+security_settings!(OAuth2PasswordBearer =>
+    #[derive(Clone, Debug)]
+    PasswordBearerSettings {
+        token_url: String,
+        refresh_url: Option<String>,
+        scheme_name: Option<String>,
+        scopes: Option<Py<PyDict>>,
+        description: Option<String>,
+        auto_error: bool,
+    }
+);
 
 #[pymethods]
 impl OAuth2PasswordBearer {
-    #[new]
-    #[classmethod]
     #[pyo3(signature = (
         tokenUrl=None,
         scheme_name=None,
@@ -112,8 +121,8 @@ impl OAuth2PasswordBearer {
         clippy::too_many_arguments,
         reason = "the signature copies FastAPI and keeps the snake_case names"
     )]
-    fn new(
-        cls: &Bound<'_, PyType>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         tokenUrl: Option<String>,
         scheme_name: Option<String>,
         scopes: Option<Py<PyDict>>,
@@ -122,34 +131,37 @@ impl OAuth2PasswordBearer {
         refreshUrl: Option<String>,
         token_url: Option<String>,
         refresh_url: Option<String>,
-    ) -> PyResult<Self> {
-        Ok(Self {
+    ) -> PyResult<()> {
+        let settings = PasswordBearerSettings {
             token_url: required_url(tokenUrl, token_url, "tokenUrl")?,
             refresh_url: refreshUrl.or(refresh_url),
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             scopes,
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
     fn resolve(slf: &Bound<'_, Self>, request: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-        callable::bearer_token(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::bearer_token(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let settings = Self::settings(slf, "model")?;
         let flows = scheme::oauth2_flow(
-            py,
+            slf.py(),
             "password",
             &[
-                ("tokenUrl", Some(&self.token_url)),
-                ("refreshUrl", self.refresh_url.as_deref()),
+                ("tokenUrl", Some(&settings.token_url)),
+                ("refreshUrl", settings.refresh_url.as_deref()),
             ],
-            self.scopes.as_ref(),
+            settings.scopes.as_ref(),
         )?;
-        scheme::oauth2_model(&flows, self.description.as_deref())
+        scheme::oauth2_model(&flows, settings.description.as_deref())
     }
 }
 
@@ -160,25 +172,26 @@ impl OAuth2PasswordBearer {
     subclass,
     name = "OAuth2AuthorizationCodeBearer",
     module = "fastrapi.security",
-    get_all,
     from_py_object
 )]
-#[derive(SmartDefault, Clone, Debug)]
-pub struct OAuth2AuthorizationCodeBearer {
-    pub authorization_url: String,
-    pub token_url: String,
-    pub refresh_url: Option<String>,
-    pub scopes: Option<Py<PyDict>>,
-    pub scheme_name: Option<String>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug)]
+pub struct OAuth2AuthorizationCodeBearer(pub(crate) Settings<AuthorizationCodeSettings>);
+
+security_settings!(OAuth2AuthorizationCodeBearer =>
+    #[derive(Clone, Debug)]
+    AuthorizationCodeSettings {
+        authorization_url: String,
+        token_url: String,
+        refresh_url: Option<String>,
+        scopes: Option<Py<PyDict>>,
+        scheme_name: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    }
+);
 
 #[pymethods]
 impl OAuth2AuthorizationCodeBearer {
-    #[new]
-    #[classmethod]
     #[pyo3(signature = (
         authorizationUrl=None,
         tokenUrl=None,
@@ -200,8 +213,8 @@ impl OAuth2AuthorizationCodeBearer {
         clippy::too_many_arguments,
         reason = "the signature copies FastAPI and keeps the snake_case names"
     )]
-    fn new(
-        cls: &Bound<'_, PyType>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         authorizationUrl: Option<String>,
         tokenUrl: Option<String>,
         refreshUrl: Option<String>,
@@ -212,8 +225,8 @@ impl OAuth2AuthorizationCodeBearer {
         authorization_url: Option<String>,
         token_url: Option<String>,
         refresh_url: Option<String>,
-    ) -> PyResult<Self> {
-        Ok(Self {
+    ) -> PyResult<()> {
+        let settings = AuthorizationCodeSettings {
             authorization_url: required_url(
                 authorizationUrl,
                 authorization_url,
@@ -222,30 +235,33 @@ impl OAuth2AuthorizationCodeBearer {
             token_url: required_url(tokenUrl, token_url, "tokenUrl")?,
             refresh_url: refreshUrl.or(refresh_url),
             scopes,
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
     fn resolve(slf: &Bound<'_, Self>, request: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-        callable::bearer_token(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::bearer_token(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let settings = Self::settings(slf, "model")?;
         let flows = scheme::oauth2_flow(
-            py,
+            slf.py(),
             "authorizationCode",
             &[
-                ("authorizationUrl", Some(&self.authorization_url)),
-                ("tokenUrl", Some(&self.token_url)),
-                ("refreshUrl", self.refresh_url.as_deref()),
+                ("authorizationUrl", Some(&settings.authorization_url)),
+                ("tokenUrl", Some(&settings.token_url)),
+                ("refreshUrl", settings.refresh_url.as_deref()),
             ],
-            self.scopes.as_ref(),
+            settings.scopes.as_ref(),
         )?;
-        scheme::oauth2_model(&flows, self.description.as_deref())
+        scheme::oauth2_model(&flows, settings.description.as_deref())
     }
 }
 
@@ -267,22 +283,23 @@ fn required_url(camel: Option<String>, snake: Option<String>, name: &str) -> PyR
     subclass,
     name = "OpenIdConnect",
     module = "fastrapi.security",
-    get_all,
     from_py_object
 )]
-#[derive(SmartDefault, Clone, Debug)]
-pub struct OpenIdConnect {
-    pub openid_connect_url: String,
-    pub scheme_name: Option<String>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug)]
+pub struct OpenIdConnect(pub(crate) Settings<OpenIdConnectSettings>);
+
+security_settings!(OpenIdConnect =>
+    #[derive(Clone, Debug)]
+    OpenIdConnectSettings {
+        openid_connect_url: String,
+        scheme_name: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    }
+);
 
 #[pymethods]
 impl OpenIdConnect {
-    #[new]
-    #[classmethod]
     #[pyo3(signature = (
         openIdConnectUrl=None,
         scheme_name=None,
@@ -295,34 +312,41 @@ impl OpenIdConnect {
         non_snake_case,
         reason = "FastAPI names this argument openIdConnectUrl"
     )]
-    fn new(
-        cls: &Bound<'_, PyType>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         openIdConnectUrl: Option<String>,
         scheme_name: Option<String>,
         description: Option<String>,
         auto_error: bool,
         openid_connect_url: Option<String>,
-    ) -> PyResult<Self> {
-        Ok(Self {
+    ) -> PyResult<()> {
+        let settings = OpenIdConnectSettings {
             openid_connect_url: required_url(
                 openIdConnectUrl,
                 openid_connect_url,
                 "openIdConnectUrl",
             )?,
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
     fn resolve(slf: &Bound<'_, Self>, request: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-        callable::raw_authorization(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::raw_authorization(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        scheme::openid_model(py, &self.openid_connect_url, self.description.as_deref())
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let settings = Self::settings(slf, "model")?;
+        scheme::openid_model(
+            slf.py(),
+            &settings.openid_connect_url,
+            settings.description.as_deref(),
+        )
     }
 }
 

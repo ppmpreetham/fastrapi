@@ -1,13 +1,12 @@
 //! The HTTP security classes `HTTPBearer`, `HTTPBasic`, and `HTTPDigest`, and their credential classes.
 //! Each security class reads the `Authorization` header and gives the credentials to the endpoint.
 
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
-use smart_default::SmartDefault;
 use std::borrow::Cow;
 
-use super::{callable, scheme};
+use super::{Settings, callable, scheme};
+use crate::macros::{http_challenge, security_settings};
 
 /// HTTP Bearer token authentication.
 ///
@@ -42,39 +41,41 @@ use super::{callable, scheme};
     subclass,
     name = "HTTPBearer",
     module = "fastrapi.security",
-    get_all,
     from_py_object,
     eq
 )]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
-pub struct HTTPBearer {
-    pub bearer_format: Option<String>,
-    pub scheme_name: Option<String>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HTTPBearer(pub(crate) Settings<BearerSettings>);
+
+security_settings!(HTTPBearer =>
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    BearerSettings {
+        bearer_format: Option<String>,
+        scheme_name: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    }
+);
 
 #[pymethods]
 impl HTTPBearer {
-    #[new]
-    #[classmethod]
     #[pyo3(signature = (*, bearerFormat=None, scheme_name=None, description=None, auto_error=true, bearer_format=None))]
     #[expect(non_snake_case, reason = "FastAPI names this argument bearerFormat")]
-    fn new(
-        cls: &Bound<'_, PyType>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         bearerFormat: Option<String>,
         scheme_name: Option<String>,
         description: Option<String>,
         auto_error: bool,
         bearer_format: Option<String>,
-    ) -> PyResult<Self> {
-        Ok(Self {
+    ) -> PyResult<()> {
+        let settings = BearerSettings {
             bearer_format: bearerFormat.or(bearer_format),
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
@@ -82,22 +83,28 @@ impl HTTPBearer {
         slf: &Bound<'_, Self>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Option<super::HTTPAuthorizationCredentials>> {
-        callable::http_bearer_call(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::http_bearer_call(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let settings = Self::settings(slf, "model")?;
         scheme::bearer_model(
-            py,
-            self.bearer_format.as_deref(),
-            self.description.as_deref(),
+            slf.py(),
+            settings.bearer_format.as_deref(),
+            settings.description.as_deref(),
         )
     }
 }
 
 impl HTTPBearer {
-    const fn challenge(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Bearer")
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "http_challenge! calls the same signature on all HTTP classes"
+    )]
+    const fn challenge(_slf: &Bound<'_, Self>) -> PyResult<Cow<'static, str>> {
+        Ok(Cow::Borrowed("Bearer"))
     }
 }
 
@@ -137,37 +144,39 @@ impl HTTPBearer {
     subclass,
     name = "HTTPBasic",
     module = "fastrapi.security",
-    get_all,
     from_py_object,
     eq
 )]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
-pub struct HTTPBasic {
-    pub scheme_name: Option<String>,
-    pub realm: Option<String>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HTTPBasic(pub(crate) Settings<BasicSettings>);
 
-#[pymethods]
-impl HTTPBasic {
-    #[new]
-    #[classmethod]
-    #[pyo3(signature = (*, scheme_name=None, realm=None, description=None, auto_error=true))]
-    fn new(
-        cls: &Bound<'_, PyType>,
+security_settings!(HTTPBasic =>
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    BasicSettings {
         scheme_name: Option<String>,
         realm: Option<String>,
         description: Option<String>,
         auto_error: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+    }
+);
+
+#[pymethods]
+impl HTTPBasic {
+    #[pyo3(signature = (*, scheme_name=None, realm=None, description=None, auto_error=true))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        scheme_name: Option<String>,
+        realm: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    ) -> PyResult<()> {
+        let settings = BasicSettings {
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             realm,
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
@@ -175,21 +184,23 @@ impl HTTPBasic {
         slf: &Bound<'_, Self>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Option<super::HTTPBasicCredentials>> {
-        callable::http_basic_call(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::http_basic_call(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        scheme::http_model(py, "basic", self.description.as_deref())
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let description = Self::settings(slf, "model")?.description.as_deref();
+        scheme::http_model(slf.py(), "basic", description)
     }
 }
 
 impl HTTPBasic {
-    fn challenge(&self) -> Cow<'static, str> {
-        match &self.realm {
+    fn challenge(slf: &Bound<'_, Self>) -> PyResult<Cow<'static, str>> {
+        Ok(match &Self::settings(slf, "realm")?.realm {
             Some(realm) if !realm.is_empty() => Cow::Owned(format!("Basic realm=\"{realm}\"")),
             _ => Cow::Borrowed("Basic"),
-        }
+        })
     }
 }
 
@@ -232,34 +243,36 @@ impl HTTPBasic {
     subclass,
     name = "HTTPDigest",
     module = "fastrapi.security",
-    get_all,
     from_py_object,
     eq
 )]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
-pub struct HTTPDigest {
-    pub scheme_name: Option<String>,
-    pub description: Option<String>,
-    #[default(true)]
-    pub auto_error: bool,
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HTTPDigest(pub(crate) Settings<DigestSettings>);
 
-#[pymethods]
-impl HTTPDigest {
-    #[new]
-    #[classmethod]
-    #[pyo3(signature = (*, scheme_name=None, description=None, auto_error=true))]
-    fn new(
-        cls: &Bound<'_, PyType>,
+security_settings!(HTTPDigest =>
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    DigestSettings {
         scheme_name: Option<String>,
         description: Option<String>,
         auto_error: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            scheme_name: Some(callable::scheme_name(cls, scheme_name)?),
+    }
+);
+
+#[pymethods]
+impl HTTPDigest {
+    #[pyo3(signature = (*, scheme_name=None, description=None, auto_error=true))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        scheme_name: Option<String>,
+        description: Option<String>,
+        auto_error: bool,
+    ) -> PyResult<()> {
+        let settings = DigestSettings {
+            scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,
-        })
+        };
+        slf.get().0.init(slf.as_any(), settings)
     }
 
     #[pyo3(name = "_resolve")]
@@ -267,34 +280,25 @@ impl HTTPDigest {
         slf: &Bound<'_, Self>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Option<HTTPAuthorizationCredentials>> {
-        callable::http_digest_call(slf.as_any(), slf.get().auto_error, request)
+        let auto_error = Self::settings(slf, "auto_error")?.auto_error;
+        callable::http_digest_call(slf.as_any(), auto_error, request)
     }
 
     #[getter]
-    fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        scheme::http_model(py, "digest", self.description.as_deref())
+    fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let description = Self::settings(slf, "model")?.description.as_deref();
+        scheme::http_model(slf.py(), "digest", description)
     }
 }
 
 impl HTTPDigest {
-    const fn challenge(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Digest")
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "http_challenge! calls the same signature on all HTTP classes"
+    )]
+    const fn challenge(_slf: &Bound<'_, Self>) -> PyResult<Cow<'static, str>> {
+        Ok(Cow::Borrowed("Digest"))
     }
-}
-
-macro_rules! http_challenge {
-    ($($ty:ty),+) => {$(
-        #[pymethods]
-        impl $ty {
-            fn make_authenticate_headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                callable::authenticate_headers(py, &self.challenge())
-            }
-
-            fn make_not_authenticated_error<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                callable::not_authenticated(slf.call_method0(intern!(slf.py(), "make_authenticate_headers"))?)
-            }
-        }
-    )+};
 }
 
 http_challenge!(HTTPBearer, HTTPBasic, HTTPDigest);

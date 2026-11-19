@@ -6,6 +6,8 @@ use fastrapi_pyutil::json::{py_any_to_json, py_dict_to_json};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyString};
 
+use crate::macros::try_scheme;
+
 use super::{
     APIKeyCookie, APIKeyHeader, APIKeyQuery, HTTPBasic, HTTPBearer, HTTPDigest, OAuth2,
     OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OpenIdConnect,
@@ -123,15 +125,6 @@ fn scopes_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<simd_json::Owne
     let attr = obj.getattr("scopes").ok()?;
     let dict = attr.cast::<PyDict>().ok()?;
     Some(py_dict_to_json(py, dict))
-}
-
-macro_rules! try_scheme {
-    ($obj:expr, $ty:ty => $s:ident, $body:expr) => {
-        if let Ok(item) = $obj.cast::<$ty>() {
-            let $s = &*item.borrow();
-            return Some($body);
-        }
-    };
 }
 
 #[must_use]
