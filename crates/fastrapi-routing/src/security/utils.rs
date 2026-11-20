@@ -3,18 +3,22 @@
 
 use pyo3::prelude::*;
 
+/// Splits an `Authorization` header value at the first space into the scheme and the trimmed parameter.
+#[inline]
+pub(crate) fn split_authorization(header: &str) -> (&str, &str) {
+    match header.split_once(' ') {
+        Some((scheme, credentials)) => (scheme, credentials.trim()),
+        None => (header, ""),
+    }
+}
+
 #[pyfunction]
 #[must_use]
 pub fn get_authorization_scheme_param(
     authorization_header_value: Option<&str>,
 ) -> (String, String) {
-    let Some(value) = authorization_header_value.filter(|v| !v.is_empty()) else {
-        return (String::new(), String::new());
-    };
-    match value.split_once(' ') {
-        Some((scheme, param)) => (scheme.to_string(), param.trim().to_string()),
-        None => (value.to_string(), String::new()),
-    }
+    let (scheme, param) = split_authorization(authorization_header_value.unwrap_or_default());
+    (scheme.to_owned(), param.to_owned())
 }
 
 /// Registers the `utils` submodule on the parent module.

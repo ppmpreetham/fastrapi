@@ -7,6 +7,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
 
+use super::utils::split_authorization;
 use crate::security::{HTTPAuthorizationCredentials, HTTPBasicCredentials};
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
@@ -40,13 +41,6 @@ pub(crate) fn challenge_error<'py>(
     challenge: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     not_authenticated(authenticate_headers(py, challenge)?.into_any())
-}
-
-fn split_authorization(header: &str) -> (&str, &str) {
-    match header.split_once(' ') {
-        Some((scheme, credentials)) => (scheme, credentials.trim()),
-        None => (header, ""),
-    }
 }
 
 fn auth_header(request: &Bound<'_, PyAny>) -> Option<String> {
