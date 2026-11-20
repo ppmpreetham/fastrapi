@@ -520,3 +520,110 @@ def test_oauth2_password_form_subclass_with_own_init_is_a_form_dependency():
         return app.openapi()["paths"], plain_body, login_status != 500
 
     both(run)
+
+
+def test_router_attribute_defaults():
+    def run(lib):
+        app = new_app(lib)
+        router = app.router
+        return (
+            router.dependency_overrides_provider is app,
+            lib.APIRouter().dependency_overrides_provider,
+            type(router.lifespan_context).__name__,
+            router.default.__name__,
+            type(router.generate_unique_id_function).__name__,
+            router.generate_unique_id_function.value.__name__,
+        )
+
+    both(run)
+
+
+def test_docs_paths_are_fixed_at_init():
+    def run(lib):
+        app = new_app(lib)
+        app.openapi_url = "/other.json"
+        app.docs_url = None
+        with _client(lib, app) as client:
+            return [client.get(path).status_code for path in ["/openapi.json", "/other.json", "/docs", "/redoc"]]
+
+    both(run)
+
+
+def test_mount_and_websocket_paths_register_like_starlette():
+    def run(lib):
+        app = new_app(lib)
+        app.mount("/s", 5)
+        app.mount("", new_app(lib))
+
+        @app.websocket("ws")
+        async def ws(websocket): ...
+
+        app.add_api_websocket_route("w", ws)
+        lib.APIRouter().websocket("r")(ws)
+        return [route.path for route in app.routes if type(route).__name__ == "APIWebSocketRoute"]
+
+    both(run)
+
+
+def test_router_dependencies_are_copied_at_registration():
+    def run(lib):
+        calls = []
+        app = new_app(lib, dependencies=[lib.Depends(lambda: calls.append("app"))])
+
+        @app.get("/a")
+        def a():
+            return calls
+
+        app.router.dependencies.append(lib.Depends(lambda: calls.append("late")))
+
+        @app.get("/b")
+        def b():
+            return calls
+
+        with _client(lib, app) as client:
+            first = client.get("/a").json()
+            calls.clear()
+            return first, client.get("/b").json()
+
+    both(run)
+
+
+@pytest.mark.parametrize("marker", ["Query", "Header", "Cookie", "Body", "Form"])
+def test_field_before_marker_in_annotated_is_kept(marker):
+    from pydantic import Field
+
+    def run(lib):
+        app = new_app(lib)
+        info = Field(alias="al", description="dd", title="TT", deprecated=True, json_schema_extra={"x-y": 1})
+
+        @app.post("/p")
+        def p(a: Annotated[int, info, getattr(lib, marker)()] = 0):
+            return a
+
+        return app.openapi()
+
+    both(run)
+
+
+def test_marker_attribute_placeholders():
+    def run(lib):
+        query = lib.params.Query()
+        datastructures = importlib.import_module(f"{lib.__name__}.datastructures")
+        return type(query.example).__name__, query.example is datastructures._Unset, query._attributes_set
+
+    both(run)
+
+
+def test_openapi_metadata_is_normalised_by_the_models():
+    def run(lib):
+        app = new_app(
+            lib,
+            terms_of_service="http://tos",
+            contact={"url": "http://c.com", "name": "n"},
+            license_info={"url": "http://l.com", "name": "MIT"},
+            openapi_tags=[{"name": "x", "externalDocs": {"url": "http://docs"}}],
+            openapi_external_docs={"url": "http://docs", "description": "d"},
+        )
+        return json.dumps(app.openapi())
+
+    both(run)

@@ -239,6 +239,18 @@ fn merge_callbacks(base: Option<&JsonValue>, extra: Option<&JsonValue>) -> Optio
     }
 }
 
+/// The markers of several dependency lists in order, read now: FastAPI copies them at registration.
+pub(crate) fn chained_markers(
+    py: Python<'_>,
+    layers: &[Option<&Py<PyAny>>],
+) -> PyResult<Vec<Py<PyAny>>> {
+    let lists = layers
+        .iter()
+        .map(|layer| collect_dependency_markers(py, *layer))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(lists.into_iter().flatten().collect())
+}
+
 pub fn validate_dependencies(py: Python<'_>, dependencies: Option<&Py<PyAny>>) -> PyResult<()> {
     let markers = collect_dependency_markers(py, dependencies)?;
     if !markers.is_empty() {
@@ -289,11 +301,8 @@ pub fn flatten_router(
             acc
         });
 
-        let mut chain_deps = level.dependencies;
-        chain_deps.extend(collect_dependency_markers(
-            py,
-            router.dependencies.as_ref(),
-        )?);
+        // the routes and the includes of the router copied its dependencies at registration.
+        let chain_deps = level.dependencies;
 
         let mut chain_cache: HashMap<Vec<String>, Vec<DependencyNode>> = HashMap::new();
         let chain_security = if chain_deps.is_empty() {
@@ -392,9 +401,7 @@ pub fn flatten_router(
                 });
 
             let mut sub_deps = chain_deps.clone();
-            if let Some(deps) = sub.dependencies.as_ref() {
-                sub_deps.extend(collect_dependency_markers(py, Some(deps))?);
-            }
+            sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
 
             let sub_callbacks = sub.callbacks.as_ref().and_then(|callbacks| {
                 parse_callbacks_to_json(

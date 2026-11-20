@@ -8,12 +8,16 @@ use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
 use pyo3::exceptions::{PyAssertionError, PyAttributeError, PyDeprecationWarning, PyTypeError};
 use pyo3::types::{PyDict, PyList, PyType, PyTypeMethods as _};
 
+use super::tree::chained_markers;
 use crate::engine::app::{CheckDir, frontend_mount};
 use crate::engine::config::FrontendMount;
+use crate::ffi::compat::{DefaultPlaceholder, py_helpers};
+use crate::ffi::routing::GENERATE_UNIQUE_ID;
 use parking_lot::Mutex;
 use pyo3::Bound;
 use pyo3::prelude::{Py, PyAny, PyAnyMethods, PyErr, PyResult, Python, pyclass, pymethods};
 use pyo3::sync::PyOnceLock;
+use pyo3::{PyTraverseError, PyVisit};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -57,7 +61,6 @@ pub struct PyAPIRouter {
     #[pyo3(get)]
     pub include_in_schema: bool,
     pub default_response_class: Option<Py<PyAny>>,
-    #[pyo3(get)]
     pub generate_unique_id_function: Option<Py<PyAny>>,
     pub route_class: Option<Py<PyAny>>,
 
@@ -74,7 +77,6 @@ pub struct PyAPIRouter {
     pub callbacks: Option<Py<PyAny>>,
     #[pyo3(get)]
     pub redirect_slashes: bool,
-    #[pyo3(get)]
     pub default: Option<Py<PyAny>>,
     #[pyo3(get)]
     pub dependency_overrides_provider: Option<Py<PyAny>>,
@@ -389,7 +391,7 @@ impl PyAPIRouter {
 
     #[pyo3(signature = (path, app, name=None))]
     fn mount(&self, path: String, app: Py<PyAny>, name: Option<String>) -> PyResult<()> {
-        super::ensure_routed_path(&path)?;
+        let path = super::mount_path(path)?;
         self.ensure_mutable()?;
         self.mounts.lock().push((path, app, name));
         self.touch();
@@ -438,7 +440,7 @@ impl PyAPIRouter {
             Some(class) => Ok(class.clone_ref(py)),
             None => Py::new(
                 py,
-                crate::ffi::compat::DefaultPlaceholder::new(
+                DefaultPlaceholder::new(
                     py.get_type::<fastrapi_http::responses::PyJSONResponse>()
                         .into_any()
                         .unbind(),
@@ -489,10 +491,45 @@ impl PyAPIRouter {
         if let Some(lifespan) = slf.borrow().lifespan.lock().as_ref() {
             return Ok(lifespan.clone_ref(py));
         }
-        Ok(crate::ffi::compat::py_helpers(py)?
-            .getattr("default_lifespan")?
+        Ok(py_helpers(py)?
+            .getattr("_DefaultLifespan")?
             .call1((slf,))?
             .unbind())
+    }
+
+    /// Like Starlette, a router without a `default` app uses its `not_found` method.
+    #[getter(default)]
+    fn default_app<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        match &slf.borrow().default {
+            Some(default) => Ok(default.bind(slf.py()).clone()),
+            None => slf.getattr("not_found"),
+        }
+    }
+
+    /// Like FastAPI, an unset function is a `DefaultPlaceholder` of `generate_unique_id`.
+    #[getter]
+    fn generate_unique_id_function(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.generate_unique_id_function {
+            Some(function) => Ok(function.clone_ref(py)),
+            None => Py::new(
+                py,
+                DefaultPlaceholder::new(GENERATE_UNIQUE_ID.get(py)?.clone().unbind()),
+            )
+            .map(Py::into_any),
+        }
+    }
+
+    /// The app is the provider of its router, so the garbage collector must see this reference cycle.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "pyo3 passes the visitor by value"
+    )]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.dependency_overrides_provider)
+    }
+
+    fn __clear__(&mut self) {
+        self.dependency_overrides_provider = None;
     }
 
     #[setter]
@@ -678,6 +715,11 @@ impl PyAPIRouter {
 
         let dependencies_owned = dependencies.map(|d| d.clone().unbind());
         super::tree::validate_dependencies(py, dependencies_owned.as_ref())?;
+        // like FastAPI, the dependencies of this router at include time come first.
+        let dependencies = chained_markers(
+            py,
+            &[self.dependencies.as_ref(), dependencies_owned.as_ref()],
+        )?;
         let included = router.borrow();
         self.startup_handlers.lock().extend(
             included
@@ -707,7 +749,7 @@ impl PyAPIRouter {
                 .as_ref()
                 .map(|lifespan| lifespan.clone_ref(py));
             let merged = match original {
-                Some(original) => crate::ffi::compat::py_helpers(py)?
+                Some(original) => py_helpers(py)?
                     .getattr("merge_lifespan_context")?
                     .call1((original, nested))?
                     .unbind(),
@@ -721,7 +763,7 @@ impl PyAPIRouter {
             router: router.clone().unbind(),
             prefix: prefix.to_owned(),
             tags: tag_vec,
-            dependencies: dependencies_owned,
+            dependencies,
             responses: responses.map(|r| r.clone().unbind()),
             deprecated,
             include_in_schema,
@@ -769,7 +811,7 @@ pub struct SubRouterMount {
     pub router: Py<PyAPIRouter>,
     pub prefix: String,
     pub tags: Vec<String>,
-    pub dependencies: Option<Py<PyAny>>,
+    pub dependencies: Vec<Py<PyAny>>,
     pub responses: Option<Py<PyAny>>,
     pub deprecated: Option<bool>,
     pub include_in_schema: bool,

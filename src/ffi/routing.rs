@@ -24,7 +24,11 @@ fastrapi_pyutil::cached_py_import!(
     "fastrapi.datastructures",
     "DefaultPlaceholder"
 );
-fastrapi_pyutil::cached_py_import!(GENERATE_UNIQUE_ID, "fastrapi.utils", "generate_unique_id");
+fastrapi_pyutil::cached_py_import!(
+    pub(crate) GENERATE_UNIQUE_ID,
+    "fastrapi.utils",
+    "generate_unique_id"
+);
 fastrapi_pyutil::cached_py_import!(JSON_RESPONSE, "fastrapi.responses", "JSONResponse");
 use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
 use pyo3::Bound;

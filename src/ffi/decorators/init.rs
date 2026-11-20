@@ -3,6 +3,7 @@
 //! It then adds the HTTP route or the WebSocket route to the router.
 
 use super::router::PyAPIRouter;
+use super::tree::chained_markers;
 use ahash::AHashSet;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::ParameterSource;
@@ -17,8 +18,8 @@ use fastrapi_routing::analysis::{
     ParsedRouteMetadata, parse_route_metadata, parse_websocket_signature,
 };
 use fastrapi_routing::dependencies::{
-    DependencyNode, OverrideCache, collect_dependency_markers, merge_dependencies,
-    parse_dependencies, parse_external_dependencies,
+    DependencyNode, OverrideCache, merge_dependencies, parse_dependencies,
+    parse_external_dependencies,
 };
 use fastrapi_routing::route::{
     ExecutionMode, ExecutionPlan, PayloadSpec, RouteEntry, RouteHandler, ValidationRules,
@@ -308,6 +309,15 @@ pub(crate) fn ensure_routed_path(path: &str) -> PyResult<()> {
         ));
     }
     ensure_path_template(path)
+}
+
+/// Starlette's `Mount` also takes the empty path, which is the root path.
+pub(crate) fn mount_path(path: String) -> PyResult<String> {
+    if path.is_empty() {
+        return Ok("/".to_owned());
+    }
+    ensure_routed_path(&path)?;
+    Ok(path)
 }
 
 /// Starlette's `compile_path` rejects an unknown convertor and a parameter name that appears twice.
@@ -729,6 +739,7 @@ impl PyAPIRouter {
             .map(Bound::unbind)
             .or_else(|| self.route_class.clone());
         let router_unique_id_fn = self.generate_unique_id_function.clone();
+        let router_dependencies = self.dependencies.clone();
 
         let decorator = move |args: &Bound<'_, PyTuple>,
                               _kwargs: Option<&Bound<'_, PyDict>>|
@@ -737,9 +748,13 @@ impl PyAPIRouter {
             let func: Bound<'_, PyAny> = args.get_item(0)?;
 
             let mut metadata = parse_route_metadata(py, &func, &path_for_closure)?;
-            if let Some(dependencies) = &opts.dependencies {
+            // like FastAPI, the route copies the dependencies of the router when it is added.
+            let markers = chained_markers(
+                py,
+                &[router_dependencies.as_ref(), opts.dependencies.as_ref()],
+            )?;
+            if !markers.is_empty() {
                 let path_param_names = extract_path_param_names(&path_for_closure);
-                let markers = collect_dependency_markers(py, Some(dependencies))?;
                 let external = parse_external_dependencies(py, &markers, &path_param_names)?;
                 metadata.dependencies = merge_dependencies(external, metadata.dependencies);
             }
@@ -1006,10 +1021,8 @@ impl PyAPIRouter {
         dependencies: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         self.ensure_mutable()?;
-        if !path.starts_with('/') {
-            return Err(PyValueError::new_err("WebSocket path must start with '/'"));
-        }
         let websockets = Arc::clone(&self.websocket_entries);
+        let router_dependencies = self.dependencies.clone();
         let frozen = Arc::clone(&self.frozen);
         let revision = Arc::clone(&self.revision);
         let closure = move |args: &Bound<'_, PyTuple>,
@@ -1021,8 +1034,9 @@ impl PyAPIRouter {
             let path_param_names = extract_path_param_names(&path);
             super::tree::ensure_unfrozen(&frozen)?;
             let mut nodes = parse_dependencies(py, func.bind(py), &path_param_names)?;
-            if let Some(dependencies) = &dependencies {
-                let markers = collect_dependency_markers(py, Some(dependencies))?;
+            let markers =
+                chained_markers(py, &[router_dependencies.as_ref(), dependencies.as_ref()])?;
+            if !markers.is_empty() {
                 let external = parse_external_dependencies(py, &markers, &path_param_names)?;
                 nodes = merge_dependencies(external, nodes);
             }

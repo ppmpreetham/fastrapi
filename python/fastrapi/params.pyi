@@ -1,6 +1,8 @@
 from collections.abc import Sequence
 from typing import Any, final
 
+from fastrapi.datastructures import DefaultPlaceholder
+
 @final
 class Body:
     def __new__(cls, /, default: Any |None = None, *, default_factory: Any |None = None, annotation: Any |None = None, embed: bool |None = ..., media_type: str = ..., alias: str |None = None, alias_priority: int |None = None, validation_alias: Any |None = None, serialization_alias: str |None = None, title: str |None = None, description: str |None = None, gt: float |None = None, ge: float |None = None, lt: float |None = None, le: float |None = None, min_length: int |None = None, max_length: int |None = None, pattern: str |None = None, regex: str |None = None, discriminator: str |None = None, strict: bool |None = None, multiple_of: float |None = None, allow_inf_nan: bool |None = None, max_digits: int |None = None, decimal_places: int |None = None, examples: Any |None = None, example: Any |None = None, openapi_examples: Any |None = None, deprecated: Any |None = None, include_in_schema: bool = True, json_schema_extra: Any |None = None, **_extra) -> Body: ...
@@ -850,6 +852,4 @@ class Security(Depends):
 class Undefined:
     def __new__(self, /) -> Undefined: ...
 
-@final
-class Unset:
-    def __new__(self, /) -> Unset: ...
+_Unset: DefaultPlaceholder

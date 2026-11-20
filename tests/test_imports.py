@@ -49,10 +49,10 @@ def test_all_params_import():
     """Test all parameter classes"""
     from fastrapi.params import (
         Query, Path, Body, Header, Cookie, Form, File,
-        Depends, Security, Unset, Undefined
+        Depends, Security, _Unset, Undefined
     )
     assert all(cls is not None for cls in [Query, Path, Body, Header, Cookie, Form, File, 
-                                           Depends, Security, Unset, Undefined])
+                                           Depends, Security, _Unset, Undefined])
 
 
 def test_app_creation():

@@ -231,6 +231,8 @@ mod fastrapi {
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
             crate::ffi::compat::register_default_placeholder(m)?;
             let py = m.py();
+            // the params source imports `_Unset` before the parent registers its submodules.
+            fastrapi_pyutil::imports::register_module(py, "fastrapi.datastructures", m)?;
             m.add(
                 "UploadFile",
                 fastrapi_http::upload_file::upload_file_type(py)?,

@@ -182,6 +182,7 @@ pub(crate) fn register_default_placeholder(module: &Bound<'_, PyModule>) -> PyRe
     let py = module.py();
     module.add_class::<DefaultPlaceholder>()?;
     module.add_function(wrap_pyfunction!(default_placeholder, module)?)?;
+    module.add("_Unset", DefaultPlaceholder::new(py.None()))?;
     let default_type = py
         .import("typing")?
         .getattr("TypeVar")?

@@ -64,7 +64,7 @@ class TestConstruction:
         assert r.dependencies == []
         assert r.responses == {}
         assert type(r.default_response_class).__name__ == "DefaultPlaceholder"
-        assert r.generate_unique_id_function is None
+        assert type(r.generate_unique_id_function).__name__ == "DefaultPlaceholder"
 
     def test_with_prefix(self):
         r = APIRouter(prefix="/api/v1")
@@ -135,10 +135,9 @@ class TestDecorators:
 
         assert callable(ws)
 
-    def test_websocket_path_must_start_with_slash(self):
+    def test_websocket_path_without_slash_registers_like_fastapi(self):
         r = APIRouter()
-        with pytest.raises(ValueError):
-            r.websocket("ws-no-slash")
+        assert callable(r.websocket("ws-no-slash"))
 
     def test_decorators_stack_independently(self):
         r = APIRouter()

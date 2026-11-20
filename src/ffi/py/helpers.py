@@ -158,26 +158,39 @@ def merge_lifespan_context(original, nested):
     return merged_lifespan
 
 
-def handlers_lifespan(on_startup, on_shutdown):
+async def _run_handlers(handlers):
     import inspect
 
+    for handler in handlers or []:
+        result = handler()
+        if inspect.isawaitable(result):
+            await result
+
+
+def handlers_lifespan(on_startup, on_shutdown):
     @asynccontextmanager
     async def lifespan(app):
-        for handler in on_startup or []:
-            result = handler()
-            if inspect.isawaitable(result):
-                await result
+        await _run_handlers(on_startup)
         yield None
-        for handler in on_shutdown or []:
-            result = handler()
-            if inspect.isawaitable(result):
-                await result
+        await _run_handlers(on_shutdown)
 
     return lifespan
 
 
-def default_lifespan(router):
-    return handlers_lifespan(router.on_startup, router.on_shutdown)
+class _DefaultLifespan:
+    """The lifespan of a router without one: it runs the `on_startup` and `on_shutdown` handlers, as in FastAPI."""
+
+    def __init__(self, router):
+        self._router = router
+
+    async def __aenter__(self):
+        await _run_handlers(self._router.on_startup)
+
+    async def __aexit__(self, *exc_info):
+        await _run_handlers(self._router.on_shutdown)
+
+    def __call__(self, app):
+        return self
 
 
 def request_endpoint(endpoint):
@@ -318,13 +331,14 @@ def create_model_field(name, type_, default=PydanticUndefined, field_info=None, 
     return ModelField(mode=mode, name=name, field_info=field_info)
 
 
-def docs_routes(app):
+def docs_routes(app, openapi_path, docs_path, oauth2_redirect_path, redoc_path):
+    """The routes FastAPI adds in `setup()`: the paths are fixed at init, the handlers read the app."""
     from starlette.routing import Route
 
     from fastrapi.openapi.docs import get_redoc_html, get_swagger_ui_html, get_swagger_ui_oauth2_redirect_html
     from fastrapi.responses import JSONResponse
 
-    if not app.openapi_url:
+    if not openapi_path:
         return []
 
     def openapi_url(request):
@@ -350,13 +364,13 @@ def docs_routes(app):
     async def redoc_html(request):
         return get_redoc_html(openapi_url=openapi_url(request), title=f"{app.title} - ReDoc")
 
-    routes = [Route(app.openapi_url, openapi, include_in_schema=False)]
-    if app.docs_url:
-        routes.append(Route(app.docs_url, swagger_ui_html, include_in_schema=False))
-        if app.swagger_ui_oauth2_redirect_url:
-            routes.append(Route(app.swagger_ui_oauth2_redirect_url, swagger_ui_redirect, include_in_schema=False))
-    if app.redoc_url:
-        routes.append(Route(app.redoc_url, redoc_html, include_in_schema=False))
+    routes = [Route(openapi_path, openapi, include_in_schema=False)]
+    if docs_path:
+        routes.append(Route(docs_path, swagger_ui_html, include_in_schema=False))
+    if oauth2_redirect_path:
+        routes.append(Route(oauth2_redirect_path, swagger_ui_redirect, include_in_schema=False))
+    if redoc_path:
+        routes.append(Route(redoc_path, redoc_html, include_in_schema=False))
     return routes
 
 
