@@ -34,6 +34,13 @@ class Dependant:
     path: Optional[str] = None
     scope: Optional[Literal["function", "request"]] = None
 
+    # The four properties below are the rules of FastAPI's public `Dependant`. They stay in Python because
+    # this tree is a different data model from the Rust route plan (`fastrapi-routing`, `dependencies/`): the
+    # cache key here is FastAPI's public tuple of the callable, the scopes and the scope name, and callers of
+    # `solve_dependencies` can read and fill `dependency_cache` with it. The Rust plan has one node for each
+    # key and no run-time cache, and its key holds an object address and string scopes only. A registered
+    # route never uses this code. Change the two together: the Rust owners are `CacheKey` in `node.rs`, and
+    # `oauth_scopes` and `extract_and_flatten` in `plan.rs`.
     @property
     def oauth_scopes(self):
         scopes = list(self.parent_oauth_scopes or [])
@@ -304,16 +311,10 @@ async def request_body_to_args(body_fields, received_body, embed_body_fields):
     return values, errors
 
 
-def _sync_resolve(call):
-    resolve = getattr(call, "_resolve", None)
-    if resolve is None or inspect.isfunction(getattr(type(call), "__call__", None)):
-        return call
-    return resolve
-
-
 async def _call_dependency(call, values, stack):
     from fastrapi.params import is_async_gen_callable, is_coroutine_callable, is_gen_callable
 
+    # `_sync_resolve` is the Rust rule of the route plan. Rust adds it to this module when it loads it.
     call = _sync_resolve(call)
     if is_async_gen_callable(call):
         return await stack.enter_async_context(asynccontextmanager(call)(**values))

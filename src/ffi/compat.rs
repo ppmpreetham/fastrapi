@@ -5,6 +5,7 @@ use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::exceptions::deprecation_warning_type;
 use fastrapi_openapi::schema::native_operation_id;
 pub(crate) use fastrapi_pyutil::imports::python_source_module;
+use fastrapi_routing::dependencies::register_shared_rules;
 use pyo3::Bound;
 use pyo3::prelude::*;
 use pyo3::types::IntoPyDict;
@@ -18,13 +19,14 @@ static PY_DEPENDANT_MODULE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::P
 pub(crate) fn py_dependant(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     PY_DEPENDANT_MODULE
         .get_or_try_init(py, || {
-            python_source_module(
+            let module = python_source_module(
                 py,
                 PY_DEPENDANT,
                 c"fastrapi/dependencies/_dependant.py",
                 c"fastrapi.dependencies._dependant",
-            )
-            .map(Bound::unbind)
+            )?;
+            register_shared_rules(&module)?;
+            Ok::<_, PyErr>(module.unbind())
         })
         .map(|module| module.bind(py).clone())
 }
