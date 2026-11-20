@@ -1,0 +1,115 @@
+//! The model of a dependency plan.
+//! A plan has one node for each dependency call, and the cache key says when two calls are the same node.
+
+use crate::route::ParsedParameter;
+use fastrapi_pyutil::call::CallLayout;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyString};
+use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock};
+
+fastrapi_pyutil::cached_py_import!(CONTEXT_MANAGER, "contextlib", "contextmanager");
+fastrapi_pyutil::cached_py_import!(ASYNC_CONTEXT_MANAGER, "contextlib", "asynccontextmanager");
+
+/// The `scope` of a `Depends` marker: when the teardown of a generator dependency runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DependencyScope {
+    Function,
+    Request,
+}
+
+impl DependencyScope {
+    pub(super) fn of(value: &Bound<'_, PyAny>) -> Option<Self> {
+        match value.extract::<&str>().ok()? {
+            "function" => Some(Self::Function),
+            "request" => Some(Self::Request),
+            _ => None,
+        }
+    }
+}
+
+/// What FastAPI caches a dependency value by: the callable, its sorted scopes when it uses scopes, and its computed scope.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    call: u64,
+    scopes: Vec<String>,
+    scope: Option<DependencyScope>,
+}
+
+impl CacheKey {
+    pub(super) fn new(
+        call: u64,
+        scopes: Option<&[String]>,
+        scope: Option<DependencyScope>,
+    ) -> Self {
+        let mut scopes = scopes.map(<[String]>::to_vec).unwrap_or_default();
+        scopes.sort_unstable();
+        scopes.dedup();
+        Self {
+            call,
+            scopes,
+            scope,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum InjectionType {
+    Dependency(usize),
+    Parameter(Box<ParsedParameter>),
+    Request,
+    Response,
+    SecurityScopes,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Dependency graph nodes track multiple execution properties as booleans"
+)]
+#[derive(Clone, Debug)]
+pub struct DependencyNode {
+    pub cache_key: CacheKey,
+    /// The dependency as the user declared it, used for caching, overrides and `OpenAPI`.
+    pub func: Py<PyAny>,
+    /// The callable the executor invokes, which is a security scheme's sync `_resolve`.
+    pub call: Py<PyAny>,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_async_generator: bool,
+    /// The position of this node in the flattened plan.
+    pub index: usize,
+    pub bindings: SmallVec<[Py<PyString>; 1]>,
+    pub scopes: Arc<[String]>,
+    pub use_cache: bool,
+    pub function_scope: bool,
+    pub is_top_level: bool,
+    pub injection_plan: Vec<(Py<PyString>, InjectionType)>,
+    pub needs_request_object: bool,
+    pub context_factory: Arc<OnceLock<Py<PyAny>>>,
+    pub call_layout: Option<Arc<CallLayout>>,
+}
+
+impl DependencyNode {
+    pub(super) fn context_factory<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
+        if self.context_factory.get().is_none() {
+            let decorator = if self.is_async_generator {
+                &ASYNC_CONTEXT_MANAGER
+            } else {
+                &CONTEXT_MANAGER
+            };
+            let factory = decorator.get(py)?.call1((self.func.bind(py),))?;
+            _ = self.context_factory.set(factory.unbind());
+        }
+        self.context_factory
+            .get()
+            .map(|factory| factory.bind(py))
+            .ok_or_else(|| PyRuntimeError::new_err("dependency context factory is missing"))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_sync_callable(&self) -> bool {
+        !self.is_async && !self.is_async_generator
+    }
+}
