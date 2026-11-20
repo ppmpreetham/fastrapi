@@ -10,6 +10,37 @@ use std::sync::Arc;
 use crate::ffi::decorators::PyAPIRouter;
 use fastrapi_http::middleware::MiddlewareContainer;
 
+/// The documentation paths that FastAPI registers once, in `setup()` when the app is created.
+#[derive(Clone, Debug, Default)]
+pub struct DocsPaths {
+    pub openapi: Option<String>,
+    pub docs: Option<String>,
+    pub oauth2_redirect: Option<String>,
+    pub redoc: Option<String>,
+}
+
+impl DocsPaths {
+    /// Like FastAPI, the pages need the schema, the redirect needs Swagger UI and empty paths are off.
+    #[must_use]
+    pub fn new(
+        openapi: Option<&str>,
+        docs: Option<&str>,
+        oauth2_redirect: Option<&str>,
+        redoc: Option<&str>,
+    ) -> Self {
+        let set = |path: Option<&str>| path.filter(|path| !path.is_empty()).map(str::to_owned);
+        let openapi = set(openapi);
+        let page = |path| openapi.as_ref().and_then(|_| set(path));
+        let docs = page(docs);
+        Self {
+            oauth2_redirect: docs.as_ref().and_then(|_| set(oauth2_redirect)),
+            redoc: page(redoc),
+            docs,
+            openapi,
+        }
+    }
+}
+
 /// A sub-`FastrAPI` app that `app.mount("/api", sub_api)` attaches at a path prefix.
 #[derive(Clone)]
 pub struct SubAppMount {
@@ -199,4 +230,5 @@ pub struct FastrAPI {
     pub(crate) asgi: crate::engine::server::asgi_app::AsgiCell,
     pub(crate) stack_override: Option<Py<PyAny>>,
     pub(crate) docs_routes: pyo3::sync::PyOnceLock<Py<PyList>>,
+    pub(crate) docs_paths: DocsPaths,
 }

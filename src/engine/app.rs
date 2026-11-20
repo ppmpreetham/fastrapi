@@ -2,7 +2,9 @@
 //! These methods add routes, mounts, middleware, exception handlers and routers to the app.
 //! They also start the server and build the OpenAPI schema.
 
-use super::config::{AsgiMount, FastrAPI, FrontendMount, HostMount, StaticMount, SubAppMount};
+use super::config::{
+    AsgiMount, DocsPaths, FastrAPI, FrontendMount, HostMount, StaticMount, SubAppMount,
+};
 use super::server::serve::{serve, serve_with_reload};
 use crate::engine::exception_dispatch::invalidate_handler_cache;
 use crate::engine::server::asgi_app::new_asgi_cell;
@@ -17,7 +19,7 @@ use parking_lot::Mutex;
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyAny, PyCFunction, PyDict, PyList, PyMapping, PyTuple};
-use pyo3::{Bound, intern};
+use pyo3::{Bound, PyTraverseError, PyVisit, intern};
 use std::env::var_os;
 use std::num::NonZero;
 use std::path::Path;
@@ -144,9 +146,16 @@ impl FastrAPI {
         let py = slf.py();
         let app = slf.borrow();
         let docs = app.docs_routes.get_or_try_init(py, || {
+            let paths = &app.docs_paths;
             crate::ffi::compat::py_helpers(py)?
                 .getattr(intern!(py, "docs_routes"))?
-                .call1((slf,))?
+                .call1((
+                    slf,
+                    paths.openapi.as_deref(),
+                    paths.docs.as_deref(),
+                    paths.oauth2_redirect.as_deref(),
+                    paths.redoc.as_deref(),
+                ))?
                 .cast_into::<PyList>()
                 .map(Bound::unbind)
                 .map_err(PyErr::from)
@@ -470,6 +479,7 @@ impl FastrAPI {
         router_options.set_item(intern!(py, "deprecated"), deprecated)?;
         router_options.set_item(intern!(py, "include_in_schema"), include_in_schema)?;
         router_options.set_item(intern!(py, "callbacks"), callbacks.as_ref())?;
+        router_options.set_item(intern!(py, "dependencies"), dependencies.as_ref())?;
         let base_router = new_api_router(py, Some(&router_options))?.unbind();
         if let Some(routes) = &routes {
             crate::ffi::openapi::add_route_objects(py, &base_router.borrow(py), routes.bind(py))?;
@@ -485,6 +495,12 @@ impl FastrAPI {
             })
             .unwrap_or_else(|_| py.None());
 
+        let docs_paths = DocsPaths::new(
+            openapi_url.as_deref(),
+            docs_url.as_deref(),
+            swagger_ui_oauth2_redirect_url.as_deref(),
+            redoc_url.as_deref(),
+        );
         Ok(Self {
             debug,
             state,
@@ -567,10 +583,33 @@ impl FastrAPI {
             asgi: new_asgi_cell(),
             stack_override: None,
             docs_routes: pyo3::sync::PyOnceLock::new(),
+            docs_paths,
             openapi_version: "3.1.0".to_string(),
             telemetry: telemetry_config(py, telemetry)?,
             router: base_router,
         })
+    }
+
+    /// Like FastAPI, the app is the dependency overrides provider of its router.
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) {
+        slf.borrow()
+            .router
+            .bind(slf.py())
+            .borrow_mut()
+            .dependency_overrides_provider = Some(slf.clone().into_any().unbind());
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "pyo3 passes the visitor by value"
+    )]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.router)
     }
 
     #[pyo3(signature = (middleware_class, *args, **kwargs))]
@@ -649,7 +688,7 @@ impl FastrAPI {
         app: &Bound<'_, PyAny>,
         name: Option<String>,
     ) -> PyResult<()> {
-        crate::ffi::decorators::ensure_routed_path(&path)?;
+        let path = decorators::mount_path(path)?;
 
         let normalized_path = if path.len() > 1 {
             path.trim_end_matches('/').to_string()
@@ -683,11 +722,7 @@ impl FastrAPI {
             });
             return Ok(());
         }
-        if !app.is_callable() {
-            return Err(PyTypeError::new_err(
-                "mounted app must be an ASGI application",
-            ));
-        }
+        // like Starlette, any object mounts and a request fails if it is not an ASGI app.
         self.asgi_mounts.push(AsgiMount {
             path: normalized_path,
             app: Arc::new(app.clone().unbind()),

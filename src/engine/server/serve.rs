@@ -180,8 +180,6 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
     let router = build_router(
         py,
         app_state,
-        app_config.docs_url.as_deref(),
-        app_config.openapi_url.as_deref(),
         &app_config,
         custom_openapi,
         telemetry.is_some_and(|telemetry| telemetry.operation_spans(py)),
@@ -276,8 +274,8 @@ pub(crate) fn serve(
         telemetry,
     } = prepare_app(py, app)?;
     let app_config = app.bind(py).borrow();
-    let docs_url_for_log = app_config.docs_url.clone();
-    let redoc_url = app_config.redoc_url.clone();
+    let docs_url_for_log = app_config.docs_paths.docs.clone();
+    let redoc_url = app_config.docs_paths.redoc.clone();
     let scalar_url = app_config.scalar_url.clone();
     let elements_url = app_config.elements_url.clone();
     drop(app_config);

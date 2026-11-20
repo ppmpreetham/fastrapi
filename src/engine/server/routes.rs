@@ -61,8 +61,6 @@ use pyo3::types::{PyDict, PyTuple};
 pub(crate) fn build_router(
     py: Python,
     app_state: &'static AppState,
-    docs_url: Option<&str>,
-    openapi_url: Option<&str>,
     app_config: &FastrAPI,
     custom_openapi: Option<JsonValue>,
     operation_spans: bool,
@@ -71,16 +69,6 @@ pub(crate) fn build_router(
     merge_declared_middlewares(py, app_config, &mut middlewares)?;
 
     let base_router = app_config.router.bind(py);
-    {
-        let mut base_mut = base_router.borrow_mut();
-        if base_mut
-            .dependencies
-            .as_ref()
-            .is_none_or(|deps| deps.bind(py).len().is_ok_and(|len| len == 0))
-        {
-            base_mut.dependencies.clone_from(&app_config.dependencies);
-        }
-    }
     if let Some(handlers) = &app_config.exception_handlers
         && let Ok(dict) = handlers.bind(py).cast::<PyDict>()
     {
@@ -170,15 +158,7 @@ pub(crate) fn build_router(
         frozen_router,
         host_apps,
     );
-    let app = register_docs_endpoints(
-        app,
-        py,
-        app_state,
-        app_config,
-        docs_url,
-        openapi_url,
-        custom_openapi,
-    )?;
+    let app = register_docs_endpoints(app, py, app_state, app_config, custom_openapi)?;
     let app = nest_sub_apps(py, app, app_state, app_config)?;
     middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
 }
@@ -334,15 +314,7 @@ fn sub_app_router(
     let mut state = AppState::of(py, event_loop, app, &config);
     state.mount_prefix = mount_prefix.into();
     let state = state.leak();
-    build_router(
-        py,
-        state,
-        config.docs_url.as_deref(),
-        config.openapi_url.as_deref(),
-        &config,
-        custom_openapi,
-        false,
-    )
+    build_router(py, state, &config, custom_openapi, false)
 }
 
 fn mark_mounted(request: &mut Request, prefix: &str) {
@@ -424,7 +396,8 @@ fn register_routes(
     });
 
     let mut ws_groups: Vec<(&str, Vec<Arc<WsRouteState>>)> = Vec::new();
-    for ws in ws_routes {
+    // like Starlette, a path without the leading `/` is registered but never matches.
+    for ws in ws_routes.iter().filter(|ws| ws.path.starts_with('/')) {
         let (param_segments, segment_count) = ws_param_segments(&ws.path);
         let state = Arc::new(WsRouteState {
             handler: Arc::new(ws.handler.clone_ref(py)),
@@ -650,11 +623,11 @@ pub(crate) fn register_docs_endpoints(
     py: Python<'_>,
     state: &'static AppState,
     app_config: &FastrAPI,
-    docs_url: Option<&str>,
-    openapi_url: Option<&str>,
     custom_openapi: Option<JsonValue>,
 ) -> PyResult<Router> {
-    let Some(openapi_url) = openapi_url else {
+    // like FastAPI, the paths are the ones of init and the pages read the current settings.
+    let paths = &app_config.docs_paths;
+    let Some(openapi_path) = paths.openapi.as_deref() else {
         return register_metrics_endpoint(app, app_config);
     };
     let openapi_json = match custom_openapi {
@@ -681,7 +654,7 @@ pub(crate) fn register_docs_endpoints(
             )
         }
     });
-    for path in root_paths(state, openapi_url) {
+    for path in root_paths(state, openapi_path) {
         app = app.route(&path, openapi_route.clone());
     }
     // A mounted app's schema is under its mount path, like the root path of FastAPI's scope.
@@ -690,9 +663,10 @@ pub(crate) fn register_docs_endpoints(
     } else {
         &*state.root_path
     };
+    let openapi_url = app_config.openapi_url.as_deref().unwrap_or(openapi_path);
     let spec_url = format!("{root_path}{openapi_url}");
     let title = &app_config.title;
-    if let Some(docs) = docs_url {
+    if let Some(docs) = &paths.docs {
         let swagger_ui_parameters = app_config
             .swagger_ui_parameters
             .as_ref()
@@ -719,11 +693,11 @@ pub(crate) fn register_docs_endpoints(
             Ok(html) => app = html_route(app, state, docs, html),
             Err(err) => log_python_error(py, "Swagger UI page setup failed", &err),
         }
-        if let Some(redirect) = &app_config.swagger_ui_oauth2_redirect_url {
-            app = html_route(app, state, redirect, docs::OAUTH2_REDIRECT_HTML.to_owned());
-        }
     }
-    if let Some(redoc) = &app_config.redoc_url {
+    if let Some(redirect) = &paths.oauth2_redirect {
+        app = html_route(app, state, redirect, docs::OAUTH2_REDIRECT_HTML.to_owned());
+    }
+    if let Some(redoc) = &paths.redoc {
         let html = docs::redoc_page(
             &spec_url,
             &format!("{title} - ReDoc"),
