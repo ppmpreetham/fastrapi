@@ -14,7 +14,6 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::{Stream, StreamExt};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use smart_default::SmartDefault;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -204,13 +203,4 @@ pub async fn compress(
         Some(_) => config.buffered(response, accepts_gzip).await,
         None => config.streamed(response, accepts_gzip),
     }
-}
-
-pub fn parse_gzip_params(kwargs: &Bound<'_, PyDict>) -> PyResult<GZipMiddleware> {
-    kwargs
-        .py()
-        .get_type::<GZipMiddleware>()
-        .call((), Some(kwargs))?
-        .extract()
-        .map_err(Into::into)
 }

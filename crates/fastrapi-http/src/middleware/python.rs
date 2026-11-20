@@ -9,6 +9,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use fastrapi_pyutil::call::is_coroutine_code;
 use fastrapi_pyutil::imports::INSPECT;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
@@ -46,16 +47,11 @@ pub struct PyMiddleware {
 impl PyMiddleware {
     pub fn new(py: Python<'_>, func: Py<PyAny>) -> Self {
         let bound = func.bind(py);
-        let code = bound.getattr(intern!(py, "__code__")).or_else(|_| {
+        let is_async = is_async_code(
             bound
-                .getattr(intern!(py, "__call__"))
-                .and_then(|c| c.getattr(intern!(py, "__code__")))
-        });
-        let is_async = code
-            .and_then(|c| c.getattr(intern!(py, "co_flags")))
-            .ok()
-            .and_then(|flags| flags.extract::<u32>().ok())
-            .is_some_and(|f| (f & 0x80) != 0);
+                .getattr(intern!(py, "__code__"))
+                .or_else(|_| call_code(bound)),
+        );
 
         let kind = match Self::call_param_count(py, bound) {
             Some(count) if count >= 2 => PyMiddlewareKind::CallNext,
@@ -98,16 +94,9 @@ impl PyMiddleware {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if obj.is_instance_of::<PyType>() && Self::call_param_count(py, obj) == Some(3) {
-            let is_async = obj
-                .getattr(intern!(py, "__call__"))
-                .ok()
-                .and_then(|call| call.getattr(intern!(py, "__code__")).ok())
-                .and_then(|code| code.getattr(intern!(py, "co_flags")).ok())
-                .and_then(|flags| flags.extract::<u32>().ok())
-                .is_some_and(|f| (f & 0x80) != 0);
             return Ok(Self {
                 func: obj.clone().unbind(),
-                is_async,
+                is_async: is_async_code(call_code(obj)),
                 kind: PyMiddlewareKind::Asgi,
                 init_kwargs: kwargs.map(|kw| kw.clone().unbind()),
                 init_args: args.clone().unbind(),
@@ -143,14 +132,7 @@ impl PyMiddleware {
             PyMiddlewareKind::Context
         };
 
-        let is_async = instance
-            .get_type()
-            .getattr(intern!(py, "__call__"))
-            .ok()
-            .and_then(|call| call.getattr(intern!(py, "__code__")).ok())
-            .and_then(|code| code.getattr(intern!(py, "co_flags")).ok())
-            .and_then(|flags| flags.extract::<u32>().ok())
-            .is_some_and(|f| (f & 0x80) != 0);
+        let is_async = is_async_code(call_code(instance.get_type().as_any()));
 
         Ok(Self {
             func: instance.unbind(),
@@ -160,6 +142,20 @@ impl PyMiddleware {
             init_args: PyTuple::empty(py).unbind(),
         })
     }
+}
+
+/// The code object of the `__call__` method of `owner`.
+fn call_code<'py>(owner: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = owner.py();
+    owner
+        .getattr(intern!(py, "__call__"))?
+        .getattr(intern!(py, "__code__"))
+}
+
+/// Whether `code` is the code object of an `async def`. A lookup that failed gives `false`.
+fn is_async_code(code: PyResult<Bound<'_, PyAny>>) -> bool {
+    code.and_then(|code| is_coroutine_code(&code))
+        .unwrap_or(false)
 }
 
 fn context_error(err: &PyErr) -> Response {

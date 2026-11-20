@@ -22,14 +22,12 @@ mod session;
 mod trustedhost;
 
 pub use call_next::PyDownstreamResponse;
-pub use cors::{CORSMiddleware, CorsPolicy, cors, parse_cors_params};
-pub use gzip::{GZipMiddleware, compress, parse_gzip_params};
+pub use cors::{CORSMiddleware, CorsPolicy, cors};
+pub use gzip::{GZipMiddleware, compress};
 pub use httpsredirect::{HTTPSRedirectMiddleware, parse_https_redirect_params};
 pub use registry::{DeclaredLayer, MiddlewareContainer};
-pub use session::{
-    PySession, SessionHandle, SessionMiddleware, SessionPolicy, parse_session_params, session,
-};
-pub use trustedhost::{TrustedHostMiddleware, parse_trusted_host_params};
+pub use session::{PySession, SessionHandle, SessionMiddleware, SessionPolicy, session};
+pub use trustedhost::TrustedHostMiddleware;
 mod python;
 
 pub use python::{

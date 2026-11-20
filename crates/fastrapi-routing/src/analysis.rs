@@ -12,6 +12,7 @@ use fastrapi_http::response_type::ResponseType;
 use fastrapi_http::responses::{
     PyFileResponse, PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyRedirectResponse,
 };
+use fastrapi_pyutil::call::is_coroutine_code;
 use fastrapi_pyutil::json::SerializationHint;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyString, PyTuple};
@@ -141,8 +142,7 @@ fn never_suspends(py: Python<'_>, func: &Bound<'_, PyAny>) -> bool {
             return Ok(false);
         }
         let code = func.getattr(intern!(py, "__code__"))?;
-        let flags: u32 = code.getattr(intern!(py, "co_flags"))?.extract()?;
-        if flags & 0x80 == 0 {
+        if !is_coroutine_code(&code)? {
             return Ok(false);
         }
         let globals = func.getattr(intern!(py, "__globals__"))?;

@@ -9,7 +9,11 @@ use super::server::serve::{serve, serve_with_reload};
 use crate::engine::exception_dispatch::invalidate_handler_cache;
 use crate::engine::server::asgi_app::new_asgi_cell;
 use crate::ffi::decorators;
-use crate::ffi::decorators::{PyAPIRouter, collect_router_routes, new_api_router};
+use crate::ffi::decorators::{
+    LifespanEvent, PyAPIRouter, collect_router_routes, ensure_host_pattern, new_api_router,
+    walk_routers,
+};
+use fastrapi_core::path::join_path;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer, PyMiddleware};
 use fastrapi_http::staticfiles::PyStaticFiles;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
@@ -61,12 +65,11 @@ fastrapi_pyutil::cached_py_import!(
     "BaseHTTPMiddleware"
 );
 
-fn is_startup_event(event_type: &str) -> PyResult<bool> {
-    match event_type {
-        "startup" => Ok(true),
-        "shutdown" => Ok(false),
-        _ => Err(PyAssertionError::new_err(())),
-    }
+/// The real path of `path`, as Python's `os.path.realpath` gives it.
+fn realpath(py: Python<'_>, path: &Path) -> PyResult<String> {
+    py.import(intern!(py, "os.path"))?
+        .call_method1(intern!(py, "realpath"), (path,))?
+        .extract()
 }
 
 fn telemetry_config(py: Python<'_>, overrides: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyDict>> {
@@ -105,33 +108,25 @@ fn telemetry_config(py: Python<'_>, overrides: Option<Bound<'_, PyAny>>) -> PyRe
 
 impl FastrAPI {
     pub(crate) fn apply_router_mounts(&mut self, py: Python<'_>) -> PyResult<()> {
-        let root = self.router.bind(py).borrow().clone();
-        let mut stack = vec![(root, String::new())];
         let mut mounts = Vec::new();
         let mut hosts = Vec::new();
-        while let Some((router, prefix)) = stack.pop() {
-            let full_prefix = fastrapi_core::path::join_path(&prefix, &router.prefix);
+        let frontend_mounts = &mut self.frontend_mounts;
+        walk_routers(py, &self.router.bind(py).borrow(), |router, full_prefix| {
             for (path, app, name) in router.mounts.lock().drain(..) {
                 let path = if full_prefix.is_empty() || full_prefix == "/" {
                     path
                 } else {
-                    fastrapi_core::path::join_path(&full_prefix, &path)
+                    join_path(full_prefix, &path)
                 };
                 mounts.push((path, app, name));
             }
             hosts.extend(router.hosts.lock().drain(..));
             for mut frontend in router.frontends.lock().drain(..) {
-                frontend.path = fastrapi_core::path::join_path(&full_prefix, &frontend.path);
-                self.frontend_mounts.push(frontend);
+                frontend.path = join_path(full_prefix, &frontend.path);
+                frontend_mounts.push(frontend);
             }
-            for sub in router.sub_routers.lock().iter() {
-                let sub_router = sub.router.bind(py).borrow().clone();
-                stack.push((
-                    sub_router,
-                    fastrapi_core::path::join_path(&full_prefix, &sub.prefix),
-                ));
-            }
-        }
+            Ok(None::<()>)
+        })?;
         for (path, app, name) in mounts {
             self.mount(path, app.bind(py), name)?;
         }
@@ -218,13 +213,12 @@ impl FastrAPI {
     fn push_event_handler(
         &mut self,
         py: Python<'_>,
-        startup: bool,
+        event: LifespanEvent,
         func: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let target = if startup {
-            &mut self.on_startup
-        } else {
-            &mut self.on_shutdown
+        let target = match event {
+            LifespanEvent::Startup => &mut self.on_startup,
+            LifespanEvent::Shutdown => &mut self.on_shutdown,
         };
         let list = match target.as_ref() {
             Some(value) => value.bind(py).cast::<PyList>()?.clone(),
@@ -248,16 +242,11 @@ pub(crate) fn frontend_mount(
     }
     let check_dir = check_dir.resolve(py, &directory)?;
     if check_dir {
-        let realpath = |path: &Path| -> PyResult<String> {
-            py.import(intern!(py, "os.path"))?
-                .call_method1(intern!(py, "realpath"), (path,))?
-                .extract()
-        };
         if !directory.is_dir() {
             return Err(PyRuntimeError::new_err(format!(
                 "Frontend directory '{}' does not exist. Resolved absolute path: '{}'",
                 directory.display(),
-                realpath(&directory)?
+                realpath(py, &directory)?
             )));
         }
         if let Some(file) = fallback
@@ -268,7 +257,7 @@ pub(crate) fn frontend_mount(
             return Err(PyRuntimeError::new_err(format!(
                 "Frontend fallback file '{file}' does not exist in directory '{}'. Resolved absolute directory: '{}'",
                 directory.display(),
-                realpath(&directory)?
+                realpath(py, &directory)?
             )));
         }
     }
@@ -305,10 +294,7 @@ impl CheckDir {
             return Ok(true);
         }
         if !directory.is_dir() {
-            let realpath: String = py
-                .import(intern!(py, "os.path"))?
-                .call_method1(intern!(py, "realpath"), (directory,))?
-                .extract()?;
+            let realpath = realpath(py, directory)?;
             PyErr::warn(
                 py,
                 &py.get_type::<pyo3::exceptions::PyUserWarning>(),
@@ -743,11 +729,11 @@ impl FastrAPI {
         crate::ffi::decorators::warn_on_event_deprecated(py)?;
         let event_type = event_type.to_owned();
         let decorator = move |args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>| {
-            let startup = is_startup_event(&event_type)?;
+            let event = LifespanEvent::try_from(event_type.as_str())?;
             let func = args.get_item(0)?.unbind();
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 slf.borrow_mut(py)
-                    .push_event_handler(py, startup, func.bind(py))?;
+                    .push_event_handler(py, event, func.bind(py))?;
                 Ok(func)
             })
         };
@@ -762,9 +748,7 @@ impl FastrAPI {
         app: &Bound<'_, PyAny>,
         name: Option<String>,
     ) -> PyResult<()> {
-        if host.starts_with('/') {
-            return Err(PyValueError::new_err("Host must not start with '/'"));
-        }
+        ensure_host_pattern(&host)?;
         let owned = app
             .clone()
             .into_any()

@@ -308,15 +308,6 @@ asgi_middleware!(
     ]
 );
 
-pub fn parse_session_params(kwargs: &Bound<'_, PyDict>) -> PyResult<SessionMiddleware> {
-    kwargs
-        .py()
-        .get_type::<SessionMiddleware>()
-        .call((), Some(kwargs))?
-        .extract()
-        .map_err(Into::into)
-}
-
 struct TimestampSigner {
     key: [u8; 20],
 }

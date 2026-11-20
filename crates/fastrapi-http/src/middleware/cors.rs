@@ -13,7 +13,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use regex::Regex;
 use smart_default::SmartDefault;
 use std::collections::BTreeSet;
@@ -112,15 +111,6 @@ asgi_middleware!(
         "max_age"
     ]
 );
-
-pub fn parse_cors_params(kwargs: &Bound<'_, PyDict>) -> PyResult<CORSMiddleware> {
-    kwargs
-        .py()
-        .get_type::<CORSMiddleware>()
-        .call((), Some(kwargs))?
-        .extract()
-        .map_err(Into::into)
-}
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct CorsPolicy {

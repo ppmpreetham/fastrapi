@@ -5,15 +5,16 @@
 use std::sync::Arc;
 
 use fastrapi_pyutil::lazy::LazyPyAttr;
+use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple, PyType};
 
 use super::PyMiddleware;
-use super::cors::{CORSMiddleware, CorsPolicy, parse_cors_params};
-use super::gzip::{GZipMiddleware, parse_gzip_params};
+use super::cors::{CORSMiddleware, CorsPolicy};
+use super::gzip::GZipMiddleware;
 use super::httpsredirect::{HTTPSRedirectMiddleware, parse_https_redirect_params};
-use super::session::{SessionMiddleware, parse_session_params};
-use super::trustedhost::{TrustedHostMiddleware, parse_trusted_host_params};
+use super::session::SessionMiddleware;
+use super::trustedhost::TrustedHostMiddleware;
 
 /// A middleware layer, in the order the application declared it.
 /// A built-in layer keeps its own configuration, so adding one twice keeps both.
@@ -54,6 +55,19 @@ fastrapi_pyutil::cached_py_import!(
     "SessionMiddleware"
 );
 
+/// The configuration of a built-in middleware: its class is called with the keyword arguments.
+fn configured<'py, T>(kwargs: &Bound<'py, PyDict>) -> PyResult<T>
+where
+    T: PyTypeInfo + for<'a> FromPyObject<'a, 'py>,
+{
+    kwargs
+        .py()
+        .get_type::<T>()
+        .call((), Some(kwargs))?
+        .extract()
+        .map_err(Into::into)
+}
+
 impl DeclaredLayer {
     /// The native layer for a built-in middleware class and its keyword arguments.
     /// The class is matched by identity: fastrapi's own class or the Starlette class it
@@ -64,12 +78,14 @@ impl DeclaredLayer {
             Ok(class.is(&native) || class.is(starlette.get(py)?))
         };
         let layer = if is(py.get_type::<CORSMiddleware>(), &STARLETTE_CORS)? {
-            Self::Cors(Arc::new(CorsPolicy::new(&parse_cors_params(kwargs)?)?))
+            Self::Cors(Arc::new(CorsPolicy::new(&configured::<CORSMiddleware>(
+                kwargs,
+            )?)?))
         } else if is(
             py.get_type::<TrustedHostMiddleware>(),
             &STARLETTE_TRUSTED_HOST,
         )? {
-            Self::TrustedHost(parse_trusted_host_params(kwargs)?)
+            Self::TrustedHost(configured(kwargs)?)
         } else if is(
             py.get_type::<HTTPSRedirectMiddleware>(),
             &STARLETTE_HTTPS_REDIRECT,
@@ -77,9 +93,9 @@ impl DeclaredLayer {
             parse_https_redirect_params(kwargs)?;
             Self::HttpsRedirect
         } else if is(py.get_type::<GZipMiddleware>(), &STARLETTE_GZIP)? {
-            Self::GZip(parse_gzip_params(kwargs)?)
+            Self::GZip(configured(kwargs)?)
         } else if is(py.get_type::<SessionMiddleware>(), &STARLETTE_SESSION)? {
-            Self::Session(parse_session_params(kwargs)?)
+            Self::Session(configured(kwargs)?)
         } else {
             return Ok(None);
         };

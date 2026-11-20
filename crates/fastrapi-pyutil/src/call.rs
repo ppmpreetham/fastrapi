@@ -4,6 +4,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFunction, PyString, PyTuple};
 use smallvec::SmallVec;
 
+/// The `CO_COROUTINE` flag of a code object. Python sets it for an `async def` function.
+const CO_COROUTINE: u32 = 0x80;
+
+/// Whether `code` is the code object of an `async def` function.
+pub fn is_coroutine_code(code: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let flags: u32 = code.getattr(intern!(code.py(), "co_flags"))?.extract()?;
+    Ok(flags & CO_COROUTINE != 0)
+}
+
 #[derive(Debug)]
 pub struct CallLayout {
     names: Box<[Py<PyString>]>,
