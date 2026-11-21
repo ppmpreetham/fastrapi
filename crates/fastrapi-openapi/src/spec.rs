@@ -110,7 +110,7 @@ pub fn build_openapi_spec(
         &mut security_schemes,
         &mut operation_ids,
         settings,
-    );
+    )?;
 
     if let Some(webhooks) = app.webhooks
         && let Some(wh_collected) = collect(py, webhooks.bind(py))
@@ -125,7 +125,7 @@ pub fn build_openapi_spec(
                 app_responses: None,
                 ..settings
             },
-        );
+        )?;
         spec.webhooks = (!wh_paths.is_empty()).then_some(wh_paths);
     }
     operation_ids.warn(py)?;

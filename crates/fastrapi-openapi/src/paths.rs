@@ -145,6 +145,26 @@ fn route_object<'py>(
         .ok()
 }
 
+/// The operation id that a `generate_unique_id_function` gives. Like FastAPI, an error of the
+/// function is raised.
+fn custom_operation_id(
+    py: Python<'_>,
+    route: &RouteEntry,
+    handler: &RouteHandler,
+    function: &Py<PyAny>,
+) -> PyResult<Option<String>> {
+    // the route object is internal to fastrapi: without it, the native id is used.
+    let Some(route_object) = route_object(py, route, handler) else {
+        return Ok(None);
+    };
+    // an id that is not a string is ignored, and the native id is used.
+    Ok(function
+        .bind(py)
+        .call1((route_object,))?
+        .extract::<String>()
+        .ok())
+}
+
 pub fn apply_route_overrides(route: &Bound<'_, PyAny>, entry: &mut RouteEntry) {
     let text = |name: &str| {
         route
@@ -378,11 +398,6 @@ fn marker_media_type(py: Python<'_>, param: &ParsedParameter) -> Option<String> 
         .ok()
 }
 
-fn marker_class(py: Python<'_>, param: &ParsedParameter) -> Option<String> {
-    let marker = param.param_object.as_ref()?.bind(py).get_type();
-    Some(marker.name().ok()?.to_string())
-}
-
 fn body_field_schema(
     py: Python<'_>,
     param: &ParsedParameter,
@@ -406,7 +421,7 @@ fn field_schema(
     default: Option<JsonValue>,
 ) -> JsonValue {
     let title = marker_title(py, param);
-    if param.is_file || marker_class(py, param).as_deref() == Some("File") {
+    if param.is_file {
         let binary = json!({ "type": "string", "contentMediaType": "application/octet-stream" });
         let mut schema = if param.is_list {
             json!({ "type": "array", "items": binary })
@@ -651,14 +666,9 @@ fn build_request_body(
     if body_params.is_empty() || matches!(route.method, HttpMethod::OPTIONS | HttpMethod::TRACE) {
         return None;
     }
-    let is_file = |param: &&ParsedParameter| {
-        param.is_file || marker_class(py, param).as_deref() == Some("File")
-    };
-    let is_form = |param: &&ParsedParameter| {
-        is_file(param) || marker_class(py, param).as_deref() == Some("Form")
-    };
-    let has_file = body_params.iter().any(is_file);
-    let has_form = body_params.iter().any(is_form);
+    // the parameter flags come from the marker type, and a file marker is also a form marker.
+    let has_file = body_params.iter().any(|param| param.is_file);
+    let has_form = body_params.iter().any(|param| param.is_form);
     let default_media_type = if has_file {
         "multipart/form-data"
     } else if has_form {
@@ -688,7 +698,7 @@ fn build_request_body(
         schemas.insert(wrapper_name.clone(), wrapper);
         let media_types: Vec<String> = body_params
             .iter()
-            .filter(|param| !has_form || is_form(param))
+            .filter(|param| !has_form || param.is_form)
             .filter_map(|param| marker_media_type(py, param))
             .collect();
         let media_type = if has_file
@@ -845,7 +855,7 @@ pub fn build_paths_from_routes(
     security_schemes: &mut IndexMap<String, JsonValue>,
     operation_ids: &mut OperationIds,
     settings: PathSettings<'_>,
-) -> IndexMap<String, PathItem> {
+) -> PyResult<IndexMap<String, PathItem>> {
     let mut paths: IndexMap<String, PathItem> = IndexMap::new();
     let mut registry = SchemaRegistry::default();
 
@@ -886,24 +896,16 @@ pub fn build_paths_from_routes(
             .generate_unique_id_function
             .as_ref()
             .or(settings.generate_unique_id_function);
-        let operation_id = route.operation_id.clone().unwrap_or_else(|| {
-            unique_id_function
-                .and_then(|function| {
-                    let route_obj = route_object(py, route, &handler)?;
-                    function
-                        .bind(py)
-                        .call1((route_obj,))
-                        .ok()?
-                        .extract::<String>()
-                        .ok()
-                })
-                .unwrap_or_else(|| {
-                    native_operation_id(
-                        &route.name,
-                        &strip_path_convertors(&route.path),
-                        route.method.as_ref(),
-                    )
-                })
+        let custom_id = match (&route.operation_id, unique_id_function) {
+            (None, Some(function)) => custom_operation_id(py, route, &handler, function)?,
+            _ => None,
+        };
+        let operation_id = route.operation_id.clone().or(custom_id).unwrap_or_else(|| {
+            native_operation_id(
+                &route.name,
+                &strip_path_convertors(&route.path),
+                route.method.as_ref(),
+            )
         });
 
         operation_ids.record(py, &operation_id, &handler.execution.func);
@@ -1114,6 +1116,7 @@ pub fn build_paths_from_routes(
             parameters: None,
         });
 
+        // the operation holds only strings and json values, so its conversion cannot fail.
         let mut operation_val = to_owned_value(&operation).unwrap_or_else(|_| json!({}));
 
         let combined_responses = match (settings.app_responses, route.responses.as_ref()) {
@@ -1121,6 +1124,7 @@ pub fn build_paths_from_routes(
             (Some(only), None) | (None, Some(only)) => Some(only.bind(py).clone()),
             (Some(app_level), Some(route_level)) => {
                 let merged = PyDict::new(py);
+                // the keys come from a dict, so they are hashable and the update cannot fail.
                 if let Ok(app_level) = app_level.bind(py).cast::<PyDict>() {
                     _ = merged.update(app_level.as_mapping());
                 }
@@ -1157,23 +1161,26 @@ pub fn build_paths_from_routes(
             add_validation_error(responses, schemas);
         }
 
-        let own_callbacks = route.callback_routes.as_ref().and_then(|callbacks| {
-            let mut callback_schemas = IndexMap::new();
-            let document = callbacks_document(
-                py,
-                callbacks.bind(py),
-                settings.collect,
-                &mut callback_schemas,
-            );
-            // Like FastAPI, a callback's own 422 adds no components.
-            for (name, schema) in callback_schemas
-                .into_iter()
-                .filter(|(name, _)| !VALIDATION_ERROR_SCHEMAS.contains(&name.as_str()))
-            {
-                schemas.entry(name).or_insert(schema);
+        let own_callbacks = match &route.callback_routes {
+            Some(callbacks) => {
+                let mut callback_schemas = IndexMap::new();
+                let document = callbacks_document(
+                    py,
+                    callbacks.bind(py),
+                    settings.collect,
+                    &mut callback_schemas,
+                )?;
+                // Like FastAPI, a callback's own 422 adds no components.
+                for (name, schema) in callback_schemas
+                    .into_iter()
+                    .filter(|(name, _)| !VALIDATION_ERROR_SCHEMAS.contains(&name.as_str()))
+                {
+                    schemas.entry(name).or_insert(schema);
+                }
+                document
             }
-            document
-        });
+            None => None,
+        };
         let callbacks = match (route.callbacks.clone(), own_callbacks) {
             (Some(mut inherited), Some(own)) => {
                 deep_merge_json(&mut inherited, own);
@@ -1223,7 +1230,7 @@ pub fn build_paths_from_routes(
     for schema in schemas.values_mut() {
         substitute(schema, &resolved);
     }
-    paths
+    Ok(paths)
 }
 
 #[must_use]
@@ -1255,7 +1262,7 @@ pub fn parse_callbacks_to_json(
     py: Python<'_>,
     callbacks_bound: &Bound<'_, PyAny>,
     collect: RouteCollector,
-) -> Option<JsonValue> {
+) -> PyResult<Option<JsonValue>> {
     callbacks_document(py, callbacks_bound, collect, &mut IndexMap::new())
 }
 
@@ -1266,7 +1273,7 @@ fn callbacks_document(
     callbacks_bound: &Bound<'_, PyAny>,
     collect: RouteCollector,
     schemas: &mut IndexMap<String, JsonValue>,
-) -> Option<JsonValue> {
+) -> PyResult<Option<JsonValue>> {
     let mut callbacks_map = Object::new();
     let mut dummy_security = IndexMap::new();
     let settings = PathSettings {
@@ -1291,7 +1298,7 @@ fn callbacks_document(
                             &mut dummy_security,
                             &mut OperationIds::default(),
                             settings,
-                        );
+                        )?;
 
                         for (path, path_item) in paths {
                             let value = to_owned_value(&path_item).unwrap_or_else(|_| json!({}));
@@ -1316,7 +1323,7 @@ fn callbacks_document(
                     &mut dummy_security,
                     &mut OperationIds::default(),
                     settings,
-                );
+                )?;
                 for (path, path_item) in paths {
                     let value = to_owned_value(&path_item).unwrap_or_else(|_| json!({}));
                     if is_router {
@@ -1337,9 +1344,5 @@ fn callbacks_document(
         }
     }
 
-    if callbacks_map.is_empty() {
-        None
-    } else {
-        Some(JsonValue::Object(Box::new(callbacks_map)))
-    }
+    Ok((!callbacks_map.is_empty()).then(|| JsonValue::Object(Box::new(callbacks_map))))
 }

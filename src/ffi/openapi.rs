@@ -22,7 +22,6 @@ pub(crate) const METHODS_WITH_BODY: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "
 #[pyo3(signature = (*, title, version, openapi_version="3.1.0", summary=None, description=None,
     routes, webhooks=None, tags=None, servers=None, terms_of_service=None, contact=None,
     license_info=None, separate_input_output_schemas=true, external_docs=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn get_openapi(
     py: Python<'_>,
     title: &str,
@@ -145,7 +144,6 @@ pub(crate) fn add_route_objects(
             let mut entry = handle.get().entry.clone();
             fastrapi_openapi::paths::apply_route_overrides(&route, &mut entry);
             router.route_entries.lock().push(entry);
-            router.touch();
             continue;
         }
         let (Ok(path), Ok(endpoint)) = (
