@@ -5,16 +5,16 @@ use super::node::{DependencyNode, InjectionType};
 use crate::request_data::{Errors, request_param_value};
 use crate::security::PySecurityScopes;
 use fastrapi_http::request_input::RequestInput;
-use fastrapi_pyutil::call::CallArgs;
+use fastrapi_pyutil::call::{ArgName, CallArgs};
 use pyo3::PyTypeInfo;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyString};
+use pyo3::types::PyAny;
 use smallvec::{SmallVec, smallvec};
 
 pub(super) type SharedPyObject = Py<PyAny>;
 
-pub type ResolvedDependency = (Py<PyString>, SharedPyObject);
+pub type ResolvedDependency = (ArgName, SharedPyObject);
 pub type ResolvedDependencies = SmallVec<[ResolvedDependency; 4]>;
 pub type ResultRegistry = SmallVec<[Option<SharedPyObject>; 8]>;
 
@@ -66,22 +66,21 @@ pub(super) fn dependency_args(
     let mut errors = Errors::new(py);
 
     for (arg_name, injection_type) in &dep.injection_plan {
-        let py_arg_name = arg_name.bind(py);
         match injection_type {
             InjectionType::Dependency(target_idx) => {
                 if let Some(cached_val) = &results_registry[*target_idx] {
-                    final_kwargs.set(py_arg_name, cached_val.bind(py))?;
+                    final_kwargs.set(py, arg_name, cached_val.bind(py))?;
                 }
             }
             InjectionType::Parameter(parameter) => {
                 if let Some(value) = request_param_value(py, parameter, request_input, &mut errors)?
                 {
-                    final_kwargs.set(py_arg_name, value)?;
+                    final_kwargs.set(py, arg_name, value)?;
                 }
             }
             InjectionType::Request => {
                 if let Some(req) = request {
-                    final_kwargs.set(py_arg_name, req.bind(py))?;
+                    final_kwargs.set(py, arg_name, req.bind(py))?;
                 }
             }
             InjectionType::SecurityScopes => {
@@ -91,11 +90,11 @@ pub(super) fn dependency_args(
                         scopes: dep.scopes.clone(),
                     },
                 )?;
-                final_kwargs.set(py_arg_name, py_scopes)?;
+                final_kwargs.set(py, arg_name, py_scopes)?;
             }
             InjectionType::Response => {
                 if let Some(response) = response {
-                    final_kwargs.set(py_arg_name, response.bind(py))?;
+                    final_kwargs.set(py, arg_name, response.bind(py))?;
                 }
             }
         }

@@ -2,10 +2,10 @@
 //! A plan has one node for each dependency call, and the cache key says when two calls are the same node.
 
 use crate::route::ParsedParameter;
-use fastrapi_pyutil::call::CallLayout;
+use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyString};
+use pyo3::types::PyAny;
 use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 
@@ -79,12 +79,12 @@ pub struct DependencyNode {
     pub is_async_generator: bool,
     /// The position of this node in the flattened plan.
     pub index: usize,
-    pub bindings: SmallVec<[Py<PyString>; 1]>,
+    pub bindings: SmallVec<[ArgName; 1]>,
     pub scopes: Arc<[String]>,
     pub use_cache: bool,
     pub function_scope: bool,
     pub is_top_level: bool,
-    pub injection_plan: Vec<(Py<PyString>, InjectionType)>,
+    pub injection_plan: Vec<(ArgName, InjectionType)>,
     pub needs_request_object: bool,
     pub context_factory: Arc<OnceLock<Py<PyAny>>>,
     pub call_layout: Option<Arc<CallLayout>>,
@@ -99,6 +99,7 @@ impl DependencyNode {
                 &CONTEXT_MANAGER
             };
             let factory = decorator.get(py)?.call1((self.func.bind(py),))?;
+            // a second thread can set the factory first; both factories are equal, so the first stays.
             _ = self.context_factory.set(factory.unbind());
         }
         self.context_factory

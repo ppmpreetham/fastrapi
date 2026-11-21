@@ -220,3 +220,20 @@ def test_invalid_cors_config_raises():
     app = fastrapi.FastrAPI()
     with pytest.raises(ValueError):
         app.add_middleware(fastrapi.middleware.cors.CORSMiddleware, allow_origin_regex="(")
+
+
+def test_error_in_context_middleware_gives_starlette_server_error():
+    app = fastrapi.FastrAPI()
+
+    @app.middleware("http")
+    def failing(ctx):
+        raise RuntimeError("boom")
+
+    @app.get("/")
+    def root():
+        return 1
+
+    response = TestClient(app, raise_server_exceptions=False).get("/")
+    # the same response as Starlette's ServerErrorMiddleware.
+    assert (response.status_code, response.text) == (500, "Internal Server Error")
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"

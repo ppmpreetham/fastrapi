@@ -12,7 +12,7 @@ use fastrapi_http::response_type::ResponseType;
 use fastrapi_http::responses::{
     PyFileResponse, PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyRedirectResponse,
 };
-use fastrapi_pyutil::call::is_coroutine_code;
+use fastrapi_pyutil::call::{ArgName, is_coroutine_code};
 use fastrapi_pyutil::json::SerializationHint;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyString, PyTuple};
@@ -25,8 +25,8 @@ pub struct ParsedRouteMetadata {
     pub response_type: ResponseType,
     pub serialization_hint: SerializationHint,
     pub body_param_names: Vec<Py<PyString>>,
-    pub request_param: Option<Py<PyString>>,
-    pub response_param: Option<Py<PyString>>,
+    pub request_param: Option<ArgName>,
+    pub response_param: Option<ArgName>,
     pub dependencies: Vec<DependencyNode>,
     pub parsed_params: Vec<ParsedParameter>,
     pub is_async: bool,
@@ -177,7 +177,7 @@ pub fn parse_route_metadata(
     let mut param_validators = Vec::new();
     let mut body_param_names = Vec::new();
     let mut parsed_params = Vec::new();
-    let mut request_param: Option<Py<PyString>> = None;
+    let mut request_param: Option<ArgName> = None;
     let mut response_param = None;
 
     {
@@ -202,11 +202,11 @@ pub fn parse_route_metadata(
                 .filter(|a| !params::is_inspect_empty(py, a));
             if let Some(ann) = &raw_ann {
                 if dependencies::is_response_annotation(py, ann) {
-                    response_param = Some(PyString::intern(py, &param_name).unbind());
+                    response_param = Some(ArgName::intern(py, &param_name));
                     continue;
                 }
                 if is_request_annotation(py, ann) {
-                    request_param = Some(PyString::intern(py, &param_name).unbind());
+                    request_param = Some(ArgName::intern(py, &param_name));
                     continue;
                 }
             }

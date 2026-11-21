@@ -8,6 +8,7 @@ use crate::kernel_params::ParamKernel;
 use crate::route::{EmptyDefault, FastKind, ModelKey, ModelPresence, ParamModel, ParsedParameter};
 use fastrapi_core::params::{ParameterConstraints, ParameterSource};
 use fastrapi_http::upload_file::PyUploadFile;
+use fastrapi_pyutil::call::ArgName;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyString, PyTuple};
 use pyo3::{Bound, intern};
@@ -115,10 +116,10 @@ fn injected_parameter(
     param_name: &str,
     source: ParameterSource,
 ) -> ParsedParameter {
-    let name_py = PyString::intern(py, param_name).unbind();
+    let name_py = ArgName::intern(py, param_name);
     ParsedParameter {
         name: param_name.to_owned(),
-        alias_py: name_py.clone_ref(py),
+        alias_py: name_py.bind(py).clone().unbind(),
         name_py,
         external_name: param_name.to_owned(),
         alias_choices: None,
@@ -202,7 +203,7 @@ pub fn parse_parameter_spec(
 
     Ok(ParsedParameter {
         name: param_name.to_owned(),
-        name_py: PyString::intern(py, param_name).unbind(),
+        name_py: ArgName::intern(py, param_name),
         alias_py: PyString::intern(py, &external_name).unbind(),
         header_name,
         source,

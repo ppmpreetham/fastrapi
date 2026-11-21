@@ -627,3 +627,40 @@ def test_openapi_metadata_is_normalised_by_the_models():
         return json.dumps(app.openapi())
 
     both(run)
+
+
+@pytest.mark.parametrize("lib", [fastrapi, fastapi], ids=["fastrapi", "fastapi"])
+def test_dependencies_that_are_not_iterable_raise_type_error(lib):
+    def on_route():
+        app = new_app(lib)
+        app.get("/x", dependencies=5)(lambda: 1)
+
+    def on_include():
+        app = new_app(lib)
+        router = lib.APIRouter()
+        router.get("/x")(lambda: 1)
+        app.include_router(router, dependencies=5)
+
+    assert error_of(on_route)[0] is TypeError
+    assert error_of(on_include)[0] is TypeError
+
+
+@pytest.mark.parametrize("lib", [fastrapi, fastapi], ids=["fastrapi", "fastapi"])
+def test_error_of_generate_unique_id_function_is_raised(lib):
+    def boom(route):
+        raise ValueError("boom")
+
+    # FastAPI raises when the route is added, fastrapi when the document is built.
+    def run():
+        app = new_app(lib)
+        app.get("/x", generate_unique_id_function=boom)(lambda: 1)
+        app.openapi()
+
+    assert error_of(run) == (ValueError, "boom")
+
+
+def test_route_decorator_signature_lists_all_options():
+    import inspect
+
+    parameters = inspect.signature(fastrapi.FastrAPI().get).parameters
+    assert {"strict_content_type", "route_class_override"} <= set(parameters)

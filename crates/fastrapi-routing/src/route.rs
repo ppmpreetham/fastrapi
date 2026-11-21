@@ -8,7 +8,7 @@ use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::{ParameterConstraints, ParameterSource};
 use fastrapi_core::security::RouteSecurityRequirement;
 use fastrapi_http::response_type::ResponseFormatter;
-use fastrapi_pyutil::call::CallLayout;
+use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 use smallvec::SmallVec;
@@ -62,7 +62,7 @@ pub struct ParamModel {
 #[derive(Clone, Debug)]
 pub struct ParsedParameter {
     pub name: String,
-    pub name_py: Py<PyString>,
+    pub name_py: ArgName,
     pub external_name: String,
     pub alias_choices: Option<Box<[(String, Py<PyString>)]>>,
     pub alias_py: Py<PyString>,
@@ -136,8 +136,8 @@ pub struct PayloadSpec {
     pub dependency_needs_response: bool,
     pub has_generators: bool,
     pub has_async_dependencies: bool,
-    pub request_param: Option<Py<PyString>>,
-    pub response_param: Option<Py<PyString>>,
+    pub request_param: Option<ArgName>,
+    pub response_param: Option<ArgName>,
     pub dependency_overrides: Option<Py<PyAny>>,
     pub body_param_names: Vec<Py<PyString>>,
     pub body_param_indices: SmallVec<[usize; 4]>,

@@ -3,7 +3,7 @@
 use super::node::{DependencyNode, InjectionType};
 use crate::security::{OAuth2PasswordRequestForm, describe_scheme};
 use fastrapi_core::security::SecurityKind;
-use fastrapi_pyutil::call::CallLayout;
+use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyAny, PyFunction, PyModule, PyString, PyType};
@@ -37,10 +37,7 @@ pub(super) fn adapt_security_schemes(py: Python<'_>, nodes: &mut [DependencyNode
         let native_scheme = describe_scheme(py, node.func.bind(py))
             .is_some_and(|spec| !matches!(spec.kind, SecurityKind::Model { .. }));
         if native_scheme || is_form || is_form_type {
-            node.injection_plan = vec![(
-                PyString::intern(py, "request").unbind(),
-                InjectionType::Request,
-            )];
+            node.injection_plan = vec![(ArgName::intern(py, "request"), InjectionType::Request)];
             node.needs_request_object = true;
         }
         if native_scheme && let Ok(Some(resolve)) = sync_resolve(node.func.bind(py)) {

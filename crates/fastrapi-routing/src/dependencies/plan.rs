@@ -10,6 +10,7 @@ use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::PyDependencyScopeError;
 use fastrapi_http::responses::PyResponse;
+use fastrapi_pyutil::call::ArgName;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -206,15 +207,21 @@ pub fn merge_dependencies(
 }
 
 /// The entries of a `dependencies=[...]` argument. Like FastAPI, which reads `.dependency` of each,
-/// a plain callable raises `AttributeError`.
+/// a plain callable raises `AttributeError`, and a value that is not iterable raises `TypeError`.
 pub fn collect_dependency_markers(
     py: Python<'_>,
     dependencies: Option<&Py<PyAny>>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let markers: Vec<_> = dependencies
-        .and_then(|deps| deps.bind(py).try_iter().ok())
-        .map(|iter| iter.flatten().map(Bound::unbind).collect())
-        .unwrap_or_default();
+    let Some(dependencies) = dependencies
+        .map(|dependencies| dependencies.bind(py))
+        .filter(|dependencies| !dependencies.is_none())
+    else {
+        return Ok(Vec::new());
+    };
+    let markers = dependencies
+        .try_iter()?
+        .map(|marker| marker.map(Bound::unbind))
+        .collect::<PyResult<Vec<_>>>()?;
     let keys = ParserKeys::new(py);
     for marker in &markers {
         marker.bind(py).getattr(keys.dependency)?;
@@ -271,7 +278,7 @@ fn extract_and_flatten(
                 let node = &mut flat_plan[idx];
                 node.is_top_level = true;
                 node.bindings
-                    .extend(parent_param_name.map(|name| PyString::intern(py, name).unbind()));
+                    .extend(parent_param_name.map(|name| ArgName::intern(py, name)));
             }
             return Ok((idx, uses_scopes));
         }
@@ -307,7 +314,7 @@ fn extract_and_flatten(
     let uses_scopes = calls_use_scopes || !own_scopes.is_empty();
     let injection_plan = injection_plan
         .into_iter()
-        .map(|(name, injection)| (PyString::intern(py, &name).unbind(), injection))
+        .map(|(name, injection)| (ArgName::intern(py, &name), injection))
         .collect();
     let is_async = params::CallableKind::Coroutine.matches(func)?;
 
@@ -322,7 +329,7 @@ fn extract_and_flatten(
         index: node_index,
         bindings: parent_param_name
             .filter(|_| is_top_level)
-            .map(|name| PyString::intern(py, name).unbind())
+            .map(|name| ArgName::intern(py, name))
             .into_iter()
             .collect(),
         scopes: security_scopes.into(),

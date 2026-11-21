@@ -207,7 +207,7 @@ fn password_form(request: &Bound<'_, PyRequest>, strict: bool) -> PyResult<Passw
     let password = required("password")?;
     if !errors.is_empty() {
         return Err(PyErr::from_value(
-            request_validation_error_type(py)?.call1((errors,))?,
+            request_validation_error_type(py).call1((errors,))?,
         ));
     }
     Ok(PasswordForm {

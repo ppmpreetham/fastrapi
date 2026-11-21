@@ -251,9 +251,11 @@ fn has_validation_handler(py: Python<'_>, input: &RequestInput<'_>) -> bool {
     else {
         return false;
     };
-    request_validation_error_type(py)
+    registry
+        .bind(py)
+        .get_item(request_validation_error_type(py))
         .ok()
-        .and_then(|class| registry.bind(py).get_item(class).ok().flatten())
+        .flatten()
         .is_some_and(|handler| !is_default_handler(&handler))
 }
 
@@ -974,7 +976,7 @@ fn apply_python_document<'py>(
             object.and_then(|object| object.get_item(name).ok().flatten())
         });
         if let Some(value) = resolve(py, param, value, loc, errors)? {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
     }
     Ok(())
@@ -1002,7 +1004,7 @@ fn apply_json_body<'py>(
             JsonBody::Absent => resolve(py, param, None, Loc::Source(&param.source), errors)?,
         };
         if let Some(value) = value {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
         return Ok(());
     }
@@ -1026,12 +1028,12 @@ fn apply_json_body<'py>(
     for param in params {
         let (found, loc) = choose(param, |name| object.and_then(|object| object.get(name)));
         if let Some(converted) = found.and_then(|value| fast_json(py, param, value)) {
-            kwargs.set(param.name_py.bind(py), converted)?;
+            kwargs.set(py, &param.name_py, converted)?;
             continue;
         }
         let raw = found.map(|value| json_value_to_py(py, value)).transpose()?;
         if let Some(value) = resolve(py, param, raw, loc, errors)? {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
     }
     Ok(())
@@ -1076,14 +1078,14 @@ fn apply_form_body<'py>(
             resolve(py, param, raw, Loc::Source(&param.source), errors)?
         };
         if let Some(value) = value {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
         return Ok(());
     }
     for param in params {
         if let Some(model) = param.model.as_ref().filter(|_| !param.embed) {
             if let Some(value) = form_model_param(py, param, model, fields, errors)? {
-                kwargs.set(param.name_py.bind(py), value)?;
+                kwargs.set(py, &param.name_py, value)?;
             }
             continue;
         }
@@ -1093,12 +1095,12 @@ fn apply_form_body<'py>(
                 .map(SmallVec::as_slice)
         });
         if let Some(value) = values.and_then(|values| form_fast(py, param, values)) {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
             continue;
         }
         let raw = form_param_value(py, param, values)?;
         if let Some(value) = resolve(py, param, raw, loc, errors)? {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
     }
     Ok(())
@@ -1187,14 +1189,14 @@ pub fn apply_request_data(
 
     if let Some(name) = &handler.payload.request_param {
         let request = create_py_request(py, request_input, payload.map(|p| p.raw().clone()))?;
-        kwargs.set(name.bind(py), request)?;
+        kwargs.set(py, name, request)?;
     }
 
     let mut errors = Errors::new(py);
     for &index in &handler.payload.request_param_indices {
         let param = &handler.payload.parsed_params[index];
         if let Some(value) = request_param_value(py, param, request_input, &mut errors)? {
-            kwargs.set(param.name_py.bind(py), value)?;
+            kwargs.set(py, &param.name_py, value)?;
         }
     }
 
