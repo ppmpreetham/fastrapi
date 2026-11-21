@@ -521,11 +521,11 @@ fn default_handlers(py: Python<'_>) -> PyResult<[(Bound<'_, PyAny>, Bound<'_, Py
             module.getattr(intern!(py, "http_exception_handler"))?,
         ),
         (
-            request_validation_error_type(py)?.clone().into_any(),
+            request_validation_error_type(py).clone().into_any(),
             module.getattr(intern!(py, "request_validation_exception_handler"))?,
         ),
         (
-            websocket_validation_error_type(py)?.clone().into_any(),
+            websocket_validation_error_type(py).clone().into_any(),
             module.getattr(intern!(
                 py,
                 "websocket_request_validation_exception_handler"
@@ -561,25 +561,19 @@ pub fn http_exception_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
         .map(|class| class.bind(py))
 }
 
-pub fn request_validation_error_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
-    Ok(rust_type::<PyRequestValidationError>(
-        py,
-        &REQUEST_VALIDATION_ERROR,
-    ))
+#[must_use]
+pub fn request_validation_error_type(py: Python<'_>) -> &Bound<'_, PyType> {
+    rust_type::<PyRequestValidationError>(py, &REQUEST_VALIDATION_ERROR)
 }
 
-pub fn websocket_validation_error_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
-    Ok(rust_type::<PyWebSocketRequestValidationError>(
-        py,
-        &WEBSOCKET_VALIDATION_ERROR,
-    ))
+#[must_use]
+pub fn websocket_validation_error_type(py: Python<'_>) -> &Bound<'_, PyType> {
+    rust_type::<PyWebSocketRequestValidationError>(py, &WEBSOCKET_VALIDATION_ERROR)
 }
 
-pub fn deprecation_warning_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
-    Ok(rust_type::<PyFastAPIDeprecationWarning>(
-        py,
-        &DEPRECATION_WARNING,
-    ))
+#[must_use]
+pub fn deprecation_warning_type(py: Python<'_>) -> &Bound<'_, PyType> {
+    rust_type::<PyFastAPIDeprecationWarning>(py, &DEPRECATION_WARNING)
 }
 
 fn raised(result: PyResult<Bound<'_, PyAny>>) -> PyErr {
@@ -677,10 +671,7 @@ pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
 
 pub fn validation_error_response(value: &Bound<'_, PyAny>) -> Option<Response> {
     let py = value.py();
-    if !value
-        .is_instance(request_validation_error_type(py).ok()?)
-        .ok()?
-    {
+    if !value.is_instance(request_validation_error_type(py)).ok()? {
         return None;
     }
     let content = PyDict::new(py);

@@ -2,13 +2,14 @@
 //! It supports three middleware types: context functions, starlette-style `call_next` functions, and ASGI classes.
 //! It also contains the `Headers` class that Python middleware reads.
 
+use crate::exceptions::plain_server_error;
 use crate::request::{complete_scope, http_scope};
 use crate::request_input::RequestInput;
 use crate::response_convert::convert_auto_response;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use fastrapi_pyutil::call::is_coroutine_code;
 use fastrapi_pyutil::imports::INSPECT;
 use fastrapi_runtime::blocking::run_python;
@@ -160,7 +161,7 @@ fn is_async_code(code: PyResult<Bound<'_, PyAny>>) -> bool {
 
 fn context_error(err: &PyErr) -> Response {
     error!("Failed to build middleware context: {}", err);
-    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    plain_server_error()
 }
 
 fn build_request_context(
@@ -402,7 +403,7 @@ pub async fn execute_py_middlewares(
         match outcome {
             Ok((Ok(ctx), request)) => (Some(ctx), request),
             Ok((Err(resp), _)) => return resp,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(_) => return plain_server_error(),
         }
     } else {
         let outcome = Python::attach(|py| -> Result<Py<PyDict>, Response> {
@@ -419,7 +420,7 @@ pub async fn execute_py_middlewares(
     let chain = middlewares.async_chain();
     if !chain.is_empty() {
         let Some(current_ctx) = ctx.take() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return plain_server_error();
         };
 
         let outcome = async move {
@@ -453,7 +454,7 @@ pub async fn execute_py_middlewares(
                             }
                             Err(err) => {
                                 err.print(py);
-                                Some(middleware_execution_error())
+                                Some(plain_server_error())
                             }
                         });
                         if let Some(resp) = responded {
@@ -462,7 +463,7 @@ pub async fn execute_py_middlewares(
                     }
                     Err(err) => {
                         Python::attach(|py| err.print(py));
-                        return Err(middleware_execution_error());
+                        return Err(plain_server_error());
                     }
                 }
             }
@@ -488,14 +489,6 @@ pub async fn execute_py_middlewares(
     next.run(request).await
 }
 
-fn middleware_execution_error() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Middleware Execution Error",
-    )
-        .into_response()
-}
-
 fn run_sync_chain(
     py: Python<'_>,
     chain: &[Arc<PyMiddleware>],
@@ -511,7 +504,7 @@ fn run_sync_chain(
             }
             Err(err) => {
                 err.print(py);
-                return Err(middleware_execution_error());
+                return Err(plain_server_error());
             }
         }
     }

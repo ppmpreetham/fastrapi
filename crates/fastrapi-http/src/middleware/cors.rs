@@ -70,7 +70,6 @@ impl CORSMiddleware {
         ),
         text_signature = "(app=None, allow_origins=(), allow_methods=('GET',), allow_headers=(), allow_credentials=False, allow_origin_regex=None, allow_private_network=False, expose_headers=(), max_age=600)"
     )]
-    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn new(
         app: Option<&Bound<'_, PyAny>>,
         allow_origins: Vec<String>,
@@ -112,7 +111,10 @@ asgi_middleware!(
     ]
 );
 
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent option of the CORS policy"
+)]
 pub struct CorsPolicy {
     origins: Box<[String]>,
     origin_regex: Option<Regex>,

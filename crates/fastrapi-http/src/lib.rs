@@ -2,9 +2,18 @@
 //! It gives the Python classes for requests, responses, WebSockets, forms, files, exceptions, and middleware.
 //! These classes are compatible with FastAPI and starlette.
 
-#![allow(clippy::result_large_err)]
-#![allow(clippy::type_complexity)]
-#![allow(clippy::too_many_arguments)]
+#![expect(
+    clippy::result_large_err,
+    reason = "an error on the request path is a complete axum response"
+)]
+#![expect(
+    clippy::type_complexity,
+    reason = "the shared handler and callback types are written in full where they are used"
+)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "the pyo3 functions keep the keyword arguments of FastAPI and Starlette"
+)]
 
 mod macros;
 
