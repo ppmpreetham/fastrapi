@@ -4,6 +4,7 @@
 
 use super::router::PyAPIRouter;
 use super::tree::chained_markers;
+use crate::ffi::routing::parse_http_method;
 use ahash::AHashSet;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::ParameterSource;
@@ -35,7 +36,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyInt, PyString, PyTuple};
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
-use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
@@ -295,10 +295,35 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
 }
 
 /// The name of a tag: a `str`, or the value of an `Enum` member, as FastAPI's `tags: list[str | Enum]` allows.
-pub(crate) fn tag_name(tag: &Bound<'_, PyAny>) -> Option<String> {
+fn tag_name(tag: &Bound<'_, PyAny>) -> Option<String> {
     tag.extract()
         .ok()
         .or_else(|| tag.getattr("value").ok()?.extract().ok())
+}
+
+/// The names in a `tags` argument; a value that cannot be iterated gives no tags.
+pub(crate) fn parse_tags(tags: Option<&Bound<'_, PyAny>>) -> Vec<String> {
+    tags.and_then(|tags| tags.try_iter().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| tag_name(&item.ok()?))
+        .collect()
+}
+
+/// Adds each tag of `extra` that `base` does not have, in the order of `extra`.
+pub(crate) fn merge_tags<T>(
+    mut base: Vec<String>,
+    extra: impl IntoIterator<Item = T>,
+) -> Vec<String>
+where
+    T: AsRef<str> + Into<String>,
+{
+    for tag in extra {
+        if !base.iter().any(|known| known == tag.as_ref()) {
+            base.push(tag.into());
+        }
+    }
+    base
 }
 
 /// Starlette asserts that every routed path starts with `/`.
@@ -524,19 +549,10 @@ impl RouteOptions {
             .and_then(|x| parse_callbacks_to_json(py, x, super::router::collect_router_routes));
         let callback_routes = callback_routes.map(Bound::unbind);
 
-        let mut merged_tags = parent_tags.to_vec();
-        if let Some(kw) = kwargs
-            && let Ok(Some(tags_ref)) = kw.get_item("tags")
-            && let Ok(iter) = tags_ref.try_iter()
-        {
-            for item in iter.flatten() {
-                if let Some(tag) = tag_name(&item)
-                    && !merged_tags.contains(&tag)
-                {
-                    merged_tags.push(tag);
-                }
-            }
-        }
+        let merged_tags = merge_tags(
+            parent_tags.to_vec(),
+            parse_tags(extract_bound(kwargs, "tags").as_ref()),
+        );
 
         let resolved_deprecated = deprecated.filter(|&flag| flag).or(parent_deprecated);
 
@@ -1071,8 +1087,7 @@ impl PyAPIRouter {
             .unwrap_or_else(|| vec!["GET".to_owned()])
             .into_iter()
             .map(|method| {
-                let http_method = HttpMethod::from_str(&method.to_ascii_uppercase())
-                    .map_err(|_| PyValueError::new_err(format!("Invalid HTTP method: {method}")))?;
+                let http_method = parse_http_method(&method)?;
                 self.create_method_decorator_kw(py, http_method, path.to_owned(), kwargs)
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -1136,10 +1151,12 @@ impl PyAPIRouter {
             return Err(PyAssertionError::new_err(()));
         }
         for method in methods {
-            let http_method = HttpMethod::from_str(&method.to_ascii_uppercase())
-                .map_err(|_| PyValueError::new_err(format!("Invalid HTTP method: {method}")))?;
-            let decorator =
-                self.create_method_decorator_kw(py, http_method, path.to_owned(), Some(kwargs))?;
+            let decorator = self.create_method_decorator_kw(
+                py,
+                parse_http_method(&method)?,
+                path.to_owned(),
+                Some(kwargs),
+            )?;
             decorator.call1(py, (endpoint.clone(),))?;
         }
         Ok(())

@@ -14,6 +14,32 @@ fn register_asyncio_alias(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fastrapi_pyutil::imports::register_module(py, "fastrapi.asyncio", &asyncio)
 }
 
+/// Adds Starlette's `Middleware` and `BaseHTTPMiddleware` classes to `m`.
+fn add_starlette_middleware(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add(
+        "Middleware",
+        py.import("starlette.middleware")?.getattr("Middleware")?,
+    )?;
+    m.add(
+        "BaseHTTPMiddleware",
+        py.import("starlette.middleware.base")?
+            .getattr("BaseHTTPMiddleware")?,
+    )
+}
+
+/// Adds Starlette's `WebSocketState` to `m`, if Starlette has it.
+fn add_websocket_state(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    if let Ok(value) = m
+        .py()
+        .import("starlette.websockets")
+        .and_then(|module| module.getattr("WebSocketState"))
+    {
+        m.add("WebSocketState", value)?;
+    }
+    Ok(())
+}
+
 fn register_submodules_in_sys_modules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fn walk(
         module: &Bound<'_, PyModule>,
@@ -54,9 +80,6 @@ fn register_submodules_in_sys_modules(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod fastrapi {
     use pyo3::prelude::*;
     use pyo3::types::{PyList, PyModule};
-
-    #[pymodule_export]
-    use crate::engine::config::FastrAPI as FastAPI;
 
     #[pymodule_export]
     use crate::engine::config::FastrAPI;
@@ -117,8 +140,6 @@ mod fastrapi {
 
     #[pymodule]
     mod responses {
-        use pyo3::prelude::*;
-
         #[pymodule_export]
         use fastrapi_http::responses::{
             PyFileResponse as FileResponse, PyHTMLResponse as HTMLResponse,
@@ -128,12 +149,6 @@ mod fastrapi {
         };
         #[pymodule_export]
         use fastrapi_http::sse::PyEventSourceResponse as EventSourceResponse;
-
-        #[pymodule_init]
-        fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-            let py = m.py();
-            m.add("Response", py.get_type::<PyResponse>())
-        }
     }
 
     #[pymodule]
@@ -171,11 +186,6 @@ mod fastrapi {
         use pyo3::prelude::*;
 
         use crate::ffi::routing::register;
-        #[pymodule_export]
-        use crate::ffi::routing::{
-            PyAPIRoute as APIRoute, PyAPIWebSocketRoute as APIWebSocketRoute,
-            PyRouteContext as RouteContext, iter_route_contexts,
-        };
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -355,6 +365,7 @@ mod fastrapi {
 
     #[pymodule]
     mod middleware {
+        use crate::python_module::add_starlette_middleware;
         use pyo3::prelude::*;
 
         #[pymodule_export]
@@ -365,16 +376,7 @@ mod fastrapi {
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-            let py = m.py();
-            m.add(
-                "Middleware",
-                py.import("starlette.middleware")?.getattr("Middleware")?,
-            )?;
-            m.add(
-                "BaseHTTPMiddleware",
-                py.import("starlette.middleware.base")?
-                    .getattr("BaseHTTPMiddleware")?,
-            )?;
+            add_starlette_middleware(m)?;
             crate::ffi::compat::add_lazy_attributes(m, &[crate::ffi::compat::WSGI_MIDDLEWARE])
         }
 
@@ -428,6 +430,7 @@ mod fastrapi {
 
     #[pymodule]
     mod websocket {
+        use crate::python_module::add_websocket_state;
         use fastrapi_http::exceptions::{PyWebSocketDisconnect, websocket_exception_type};
         use pyo3::prelude::*;
 
@@ -442,13 +445,7 @@ mod fastrapi {
                 py.get_type::<PyWebSocketDisconnect>(),
             )?;
             m.add("WebSocketException", websocket_exception_type(py)?)?;
-            if let Ok(value) = py
-                .import("starlette.websockets")
-                .and_then(|module| module.getattr("WebSocketState"))
-            {
-                m.add("WebSocketState", value)?;
-            }
-            Ok(())
+            add_websocket_state(m)
         }
     }
 
@@ -478,8 +475,7 @@ mod fastrapi {
             "__call__",
             crate::ffi::compat::py_helpers(py)?.getattr("asgi_call")?,
         )?;
-        m.add("FastAPI", &app)?;
-        m.add("FastrAPI", app)?;
+        m.add("FastAPI", app)?;
         m.add("Response", py.get_type::<PyResponse>())?;
         crate::ffi::compat::register_virtual_bases(
             py,
@@ -506,15 +502,7 @@ mod fastrapi {
                 ),
             ],
         )?;
-        m.add(
-            "Middleware",
-            py.import("starlette.middleware")?.getattr("Middleware")?,
-        )?;
-        m.add(
-            "BaseHTTPMiddleware",
-            py.import("starlette.middleware.base")?
-                .getattr("BaseHTTPMiddleware")?,
-        )?;
+        super::add_starlette_middleware(m)?;
         crate::ffi::compat::add_lazy_attributes(
             m,
             &[
@@ -546,12 +534,7 @@ mod fastrapi {
             "WebSocketDisconnect",
             py.get_type::<PyWebSocketDisconnect>(),
         )?;
-        if let Ok(value) = py
-            .import("starlette.websockets")
-            .and_then(|module| module.getattr("WebSocketState"))
-        {
-            websockets.add("WebSocketState", value)?;
-        }
+        super::add_websocket_state(&websockets)?;
         m.add_submodule(&websockets)?;
         let logger = PyModule::new(py, "logger")?;
         logger.add(

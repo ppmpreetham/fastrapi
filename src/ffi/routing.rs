@@ -101,14 +101,15 @@ fn match_result<'py>(py: Python<'py>, member: &str) -> PyResult<Bound<'py, PyAny
 /// For example, starlette gives `["GET"]`.
 fn validate_http_methods(methods: &Bound<'_, PyAny>) -> PyResult<()> {
     for method in methods.try_iter()? {
-        let method: String = method?.extract()?;
-        if HttpMethod::from_str(&method.to_ascii_uppercase()).is_err() {
-            return Err(PyValueError::new_err(format!(
-                "Invalid HTTP method: {method}"
-            )));
-        }
+        parse_http_method(&method?.extract::<String>()?)?;
     }
     Ok(())
+}
+
+/// Reads the name of an HTTP method in any letter case. An unknown name is a `ValueError`.
+pub(crate) fn parse_http_method(method: &str) -> PyResult<HttpMethod> {
+    HttpMethod::from_str(&method.to_ascii_uppercase())
+        .map_err(|_| PyValueError::new_err(format!("Invalid HTTP method: {method}")))
 }
 
 #[pyclass(name = "APIRoute", module = "fastrapi.routing", subclass, dict)]

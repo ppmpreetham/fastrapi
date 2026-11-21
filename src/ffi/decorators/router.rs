@@ -5,9 +5,12 @@ use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::PyFastAPIError;
 use fastrapi_pyutil::subclass::NativeSubclass;
 use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
-use pyo3::exceptions::{PyAssertionError, PyAttributeError, PyDeprecationWarning, PyTypeError};
+use pyo3::exceptions::{
+    PyAssertionError, PyAttributeError, PyDeprecationWarning, PyTypeError, PyValueError,
+};
 use pyo3::types::{PyDict, PyList, PyType, PyTypeMethods as _};
 
+use super::init::parse_tags;
 use super::tree::chained_markers;
 use crate::engine::app::{CheckDir, frontend_mount};
 use crate::engine::config::FrontendMount;
@@ -145,17 +148,45 @@ fn ensure_valid_prefix(prefix: &str) -> PyResult<()> {
 /// The `APIRouter` class users see, which is also a Starlette `Router`.
 type EventHandlers = Arc<Mutex<Vec<Py<PyAny>>>>;
 
-/// FastAPI asserts that the event type is `startup` or `shutdown`.
+/// The two events of the deprecated `on_event` API.
+#[derive(Clone, Copy)]
+pub(crate) enum LifespanEvent {
+    Startup,
+    Shutdown,
+}
+
+impl TryFrom<&str> for LifespanEvent {
+    type Error = PyErr;
+
+    /// FastAPI asserts that the event type is `startup` or `shutdown`.
+    fn try_from(event_type: &str) -> PyResult<Self> {
+        match event_type {
+            "startup" => Ok(Self::Startup),
+            "shutdown" => Ok(Self::Shutdown),
+            _ => Err(PyAssertionError::new_err(())),
+        }
+    }
+}
+
 fn register_event_handler(
     startup: &EventHandlers,
     shutdown: &EventHandlers,
     event_type: &str,
     func: Py<PyAny>,
 ) -> PyResult<()> {
-    match event_type {
-        "startup" => startup.lock().push(func),
-        "shutdown" => shutdown.lock().push(func),
-        _ => return Err(PyAssertionError::new_err(())),
+    match LifespanEvent::try_from(event_type)? {
+        LifespanEvent::Startup => startup,
+        LifespanEvent::Shutdown => shutdown,
+    }
+    .lock()
+    .push(func);
+    Ok(())
+}
+
+/// A host pattern must not start with `/`.
+pub(crate) fn ensure_host_pattern(host: &str) -> PyResult<()> {
+    if host.starts_with('/') {
+        return Err(PyValueError::new_err("Host must not start with '/'"));
     }
     Ok(())
 }
@@ -334,14 +365,6 @@ impl PyAPIRouter {
         strict_content_type: Option<bool>,
     ) -> PyResult<Self> {
         ensure_valid_prefix(&prefix)?;
-        let tag_vec = tags
-            .and_then(|obj| obj.try_iter().ok())
-            .map(|iter| {
-                iter.filter_map(|item| super::tag_name(&item.ok()?))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         super::tree::validate_dependencies(py, dependencies.as_ref())?;
         let dependencies = match dependencies.filter(|deps| !deps.is_none(py)) {
             Some(deps) => py.get_type::<PyList>().call1((deps,))?,
@@ -365,7 +388,7 @@ impl PyAPIRouter {
 
         let router = Self {
             prefix,
-            tags: tag_vec,
+            tags: parse_tags(tags),
             dependencies: Some(dependencies.unbind()),
             responses: Some(responses),
             deprecated,
@@ -419,11 +442,7 @@ impl PyAPIRouter {
 
     #[pyo3(signature = (host, app, name=None))]
     fn host(&self, host: String, app: Py<PyAny>, name: Option<String>) -> PyResult<()> {
-        if host.starts_with('/') {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Host must not start with '/'",
-            ));
-        }
+        ensure_host_pattern(&host)?;
         self.ensure_mutable()?;
         self.hosts.lock().push((host, app, name));
         self.touch();
@@ -706,13 +725,6 @@ impl PyAPIRouter {
         }
         self.ensure_mutable()?;
 
-        let tag_vec: Vec<String> = tags
-            .and_then(|t| t.try_iter().ok())
-            .into_iter()
-            .flatten()
-            .filter_map(|item| super::tag_name(&item.ok()?))
-            .collect();
-
         let dependencies_owned = dependencies.map(|d| d.clone().unbind());
         super::tree::validate_dependencies(py, dependencies_owned.as_ref())?;
         // like FastAPI, the dependencies of this router at include time come first.
@@ -762,7 +774,7 @@ impl PyAPIRouter {
         self.sub_routers.lock().push(SubRouterMount {
             router: router.clone().unbind(),
             prefix: prefix.to_owned(),
-            tags: tag_vec,
+            tags: parse_tags(tags),
             dependencies,
             responses: responses.map(|r| r.clone().unbind()),
             deprecated,

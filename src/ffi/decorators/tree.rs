@@ -1,7 +1,10 @@
 //! The flattening of a tree of `APIRouter` objects into one list of routes.
 //! It applies the prefixes and the dependencies of the parent routers to each route.
 
+use super::init::{merge_tags, security_requirements};
+use super::router::collect_router_routes;
 use crate::ffi::decorators::PyAPIRouter;
+use crate::ffi::openapi::add_route_objects;
 use fastrapi_core::path::{extract_path_param_names, join_path};
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_openapi::document::deep_merge_json;
@@ -79,6 +82,68 @@ fn fill_path(py: Python<'_>, template: &str, params: &Bound<'_, PyDict>) -> PyRe
     Ok(filled)
 }
 
+/// Visits `root` and each router it includes, with the full path prefix of each router.
+/// The walk stops at the first value that `visit` returns.
+pub(crate) fn walk_routers<T>(
+    py: Python<'_>,
+    root: &PyAPIRouter,
+    mut visit: impl FnMut(&PyAPIRouter, &str) -> PyResult<Option<T>>,
+) -> PyResult<Option<T>> {
+    let mut stack = vec![(root.clone(), String::new())];
+    while let Some((router, prefix)) = stack.pop() {
+        let full_prefix = join_path(&prefix, &router.prefix);
+        if let Some(found) = visit(&router, &full_prefix)? {
+            return Ok(Some(found));
+        }
+        for sub in router.sub_routers.lock().iter() {
+            stack.push((
+                sub.router.bind(py).borrow().clone(),
+                join_path(&full_prefix, &sub.prefix),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// The URL of the route of `router` that has this name and exactly these path parameters.
+fn named_url_path(
+    router: &PyAPIRouter,
+    full_prefix: &str,
+    name: &str,
+    params: &HashMap<String, String>,
+    path_params: &Bound<'_, PyDict>,
+) -> PyResult<Option<Py<PyAny>>> {
+    let py = path_params.py();
+    let mut candidates: Vec<(String, &str)> = router
+        .route_entries
+        .lock()
+        .iter()
+        .filter(|entry| entry.name == name)
+        .map(|entry| (entry.path.clone(), "http"))
+        .collect();
+    candidates.extend(
+        router
+            .websocket_entries
+            .lock()
+            .iter()
+            .filter(|entry| entry.name == name)
+            .map(|entry| (entry.path.clone(), "websocket")),
+    );
+    for (path, protocol) in candidates {
+        let template = join_path(full_prefix, &path);
+        let expected = extract_path_param_names(&template);
+        if expected.len() == params.len() && expected.iter().all(|param| params.contains_key(param))
+        {
+            let url_path = py
+                .import("starlette.datastructures")?
+                .getattr("URLPath")?
+                .call1((fill_path(py, &template, path_params)?, protocol))?;
+            return Ok(Some(url_path.unbind()));
+        }
+    }
+    Ok(None)
+}
+
 impl PyAPIRouter {
     pub(crate) fn url_path_for_name(
         &self,
@@ -91,41 +156,11 @@ impl PyAPIRouter {
         for (key, value) in path_params.iter() {
             params.insert(key.extract::<String>()?, value.str()?.to_string());
         }
-        let mut stack = vec![(self.clone(), String::new())];
-        while let Some((router, prefix)) = stack.pop() {
-            let full_prefix = join_path(&prefix, &router.prefix);
-            let mut candidates: Vec<(String, &str)> = router
-                .route_entries
-                .lock()
-                .iter()
-                .filter(|entry| entry.name == name)
-                .map(|entry| (entry.path.clone(), "http"))
-                .collect();
-            candidates.extend(
-                router
-                    .websocket_entries
-                    .lock()
-                    .iter()
-                    .filter(|entry| entry.name == name)
-                    .map(|entry| (entry.path.clone(), "websocket")),
-            );
-            for (path, protocol) in candidates {
-                let template = join_path(&full_prefix, &path);
-                let expected = extract_path_param_names(&template);
-                if expected.len() == params.len()
-                    && expected.iter().all(|param| params.contains_key(param))
-                {
-                    let url_path = py
-                        .import("starlette.datastructures")?
-                        .getattr("URLPath")?
-                        .call1((fill_path(py, &template, &path_params)?, protocol))?;
-                    return Ok(url_path.unbind());
-                }
-            }
-            for sub in router.sub_routers.lock().iter() {
-                let sub_router = sub.router.bind(py).borrow().clone();
-                stack.push((sub_router, join_path(&full_prefix, &sub.prefix)));
-            }
+        let found = walk_routers(py, self, |router, full_prefix| {
+            named_url_path(router, full_prefix, name, &params, &path_params)
+        })?;
+        if let Some(url_path) = found {
+            return Ok(url_path);
         }
         let no_match = py.import("starlette.routing")?.getattr("NoMatchFound")?;
         let params_dict = PyDict::new(py);
@@ -176,7 +211,7 @@ impl PyAPIRouter {
             return Ok(Vec::new());
         }
         let router = Self::default();
-        crate::ffi::openapi::add_route_objects(py, &router, routes.as_any())?;
+        add_route_objects(py, &router, routes.as_any())?;
         Ok(take(&mut *router.route_entries.lock()))
     }
 
@@ -294,12 +329,7 @@ pub fn flatten_router(
         let full_prefix = join_path(&level.prefix, &router.prefix);
         let strict_content_type = router.strict_content_type.or(level.strict_content_type);
 
-        let merged_tags = router.tags.iter().fold(level.tags, |mut acc, tag| {
-            if !acc.contains(tag) {
-                acc.push(tag.clone());
-            }
-            acc
-        });
+        let merged_tags = merge_tags(level.tags, &router.tags);
 
         // the routes and the includes of the router copied its dependencies at registration.
         let chain_deps = level.dependencies;
@@ -308,7 +338,7 @@ pub fn flatten_router(
         let chain_security = if chain_deps.is_empty() {
             Vec::new()
         } else {
-            super::init::security_requirements(
+            security_requirements(
                 py,
                 chain_nodes(py, &chain_deps, Vec::new(), &mut chain_cache)?,
             )
@@ -321,16 +351,7 @@ pub fn flatten_router(
             .map(|entry| (entry, false))
             .chain(low_priority_entries.into_iter().map(|entry| (entry, true)));
         for (mut entry, low_priority) in entries {
-            entry.tags = entry
-                .tags
-                .into_iter()
-                .fold(merged_tags.clone(), |mut acc, tag| {
-                    if !acc.contains(&tag) {
-                        acc.push(tag);
-                    }
-                    acc
-                });
-
+            entry.tags = merge_tags(merged_tags.clone(), entry.tags);
             entry.path = join_path(&full_prefix, &entry.path);
             entry.responses =
                 merge_responses(py, &[level_responses.as_ref(), entry.responses.as_ref()]);
@@ -390,30 +411,16 @@ pub fn flatten_router(
         for sub in subs {
             let sub_router = sub.router.bind(py).borrow().clone();
 
-            let sub_tags = sub
-                .tags
-                .into_iter()
-                .fold(merged_tags.clone(), |mut acc, tag| {
-                    if !acc.contains(&tag) {
-                        acc.push(tag);
-                    }
-                    acc
-                });
-
             let mut sub_deps = chain_deps.clone();
             sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
 
             let sub_callbacks = sub.callbacks.as_ref().and_then(|callbacks| {
-                parse_callbacks_to_json(
-                    py,
-                    callbacks.bind(py),
-                    super::router::collect_router_routes,
-                )
+                parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes)
             });
             stack.push(Level {
                 router: sub_router,
                 prefix: join_path(&full_prefix, &sub.prefix),
-                tags: sub_tags,
+                tags: merge_tags(merged_tags.clone(), sub.tags),
                 dependencies: sub_deps,
                 unique_id: sub
                     .generate_unique_id_function
