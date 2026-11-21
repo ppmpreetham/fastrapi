@@ -53,7 +53,6 @@ pub enum SecurityKind {
 
 #[derive(Clone, Debug)]
 pub struct CompiledSecurityScheme {
-    pub id: u32,
     pub name: String,
     pub description: Option<String>,
     pub scopes: Option<simd_json::OwnedValue>,

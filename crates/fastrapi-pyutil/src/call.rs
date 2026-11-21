@@ -13,9 +13,35 @@ pub fn is_coroutine_code(code: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(flags & CO_COROUTINE != 0)
 }
 
+/// The name of an argument: a Python string that is always interned.
+///
+/// The only constructor interns the text, so two equal names are the same object. `CallArgs`
+/// uses this to find a name by pointer alone. Make the names at startup, not for each request.
+#[derive(Clone, Debug)]
+pub struct ArgName(Py<PyString>);
+
+impl ArgName {
+    #[must_use]
+    pub fn intern(py: Python<'_>, name: &str) -> Self {
+        Self(PyString::intern(py, name).unbind())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
+        self.0.bind(py)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self(self.0.clone_ref(py))
+    }
+}
+
 #[derive(Debug)]
 pub struct CallLayout {
-    names: Box<[Py<PyString>]>,
+    names: Box<[ArgName]>,
 }
 
 impl CallLayout {
@@ -48,10 +74,8 @@ impl CallLayout {
             .iter()
             .take(argcount)
             .map(|name| {
-                name.cast::<PyString>()
-                    .ok()
-                    .and_then(|name| name.to_str().ok().map(|name| PyString::intern(py, name)))
-                    .map(Bound::unbind)
+                let name = name.cast_into::<PyString>().ok()?;
+                name.to_str().ok().map(|name| ArgName::intern(py, name))
             })
             .collect::<Option<Box<[_]>>>()?;
         (names.len() == argcount).then_some(Self { names })
@@ -60,11 +84,11 @@ impl CallLayout {
 
 /// The keyword arguments of one call, in the order they were set.
 ///
-/// Every name must be an interned string (`PyString::intern` or `intern!`), as `CallLayout`
-/// names are: equal names are then the same object, so a name is found by pointer alone.
+/// Every name is an `ArgName`, as `CallLayout` names are: equal names are the same object, so a
+/// name is found by pointer alone.
 #[derive(Default)]
 pub struct CallArgs {
-    entries: SmallVec<[(Py<PyString>, Py<PyAny>); 8]>,
+    entries: SmallVec<[(ArgName, Py<PyAny>); 8]>,
 }
 
 impl CallArgs {
@@ -73,40 +97,28 @@ impl CallArgs {
         Self::default()
     }
 
-    fn position(&self, name: &Bound<'_, PyString>) -> Option<usize> {
-        let found = self
-            .entries
+    fn position(&self, name: &ArgName) -> Option<usize> {
+        self.entries
             .iter()
-            .position(|(key, _)| key.as_ptr() == name.as_ptr());
-        debug_assert!(
-            found.is_some()
-                || !self.entries.iter().any(|(key, _)| {
-                    matches!(
-                        (key.bind(name.py()).to_str(), name.to_str()),
-                        (Ok(key), Ok(name)) if key == name
-                    )
-                }),
-            "CallArgs name is not interned"
-        );
-        found
+            .position(|(key, _)| key.0.as_ptr() == name.0.as_ptr())
     }
 
-    pub fn set<'py, V>(&mut self, name: &Bound<'py, PyString>, value: V) -> PyResult<()>
+    pub fn set<'py, V>(&mut self, py: Python<'py>, name: &ArgName, value: V) -> PyResult<()>
     where
         V: IntoPyObject<'py>,
     {
-        let value = value.into_bound_py_any(name.py())?.unbind();
+        let value = value.into_bound_py_any(py)?.unbind();
         match self.position(name) {
             Some(index) => self.entries[index].1 = value,
-            None => self.entries.push((name.clone().unbind(), value)),
+            None => self.entries.push((name.clone_ref(py), value)),
         }
         Ok(())
     }
 
     #[must_use]
-    pub fn get<'py>(&self, name: &Bound<'py, PyString>) -> Option<Bound<'py, PyAny>> {
+    pub fn get<'py>(&self, py: Python<'py>, name: &ArgName) -> Option<Bound<'py, PyAny>> {
         self.position(name)
-            .map(|index| self.entries[index].1.bind(name.py()).clone())
+            .map(|index| self.entries[index].1.bind(py).clone())
     }
 
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -131,10 +143,7 @@ impl CallArgs {
         {
             let ordered = names
                 .iter()
-                .map(|name| {
-                    self.position(name.bind(py))
-                        .map(|index| &self.entries[index].1)
-                })
+                .map(|name| self.position(name).map(|index| &self.entries[index].1))
                 .collect::<Option<SmallVec<[&Py<PyAny>; 8]>>>();
             if let Some(ordered) = ordered {
                 return match ordered.as_slice() {
