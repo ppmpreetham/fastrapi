@@ -352,7 +352,7 @@ fn generate_operation_id_for_path(
 ) -> PyResult<String> {
     PyErr::warn(
         py,
-        deprecation_warning_type(py)?,
+        deprecation_warning_type(py),
         c"fastapi.utils.generate_operation_id_for_path() was deprecated, it is not used internally, and will be removed soon",
         2,
     )?;

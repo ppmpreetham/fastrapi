@@ -23,7 +23,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::{PyTraverseError, PyVisit};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
 /// `APIRouter` class, used to group *path operations*, for example to structure
 /// an app in multiple files. It would then be included in the `FastAPI` app, or
@@ -71,7 +71,6 @@ pub struct PyAPIRouter {
     pub websocket_entries: Arc<Mutex<Vec<WebSocketEntry>>>,
     pub sub_routers: Arc<Mutex<Vec<SubRouterMount>>>,
     pub frozen: Arc<AtomicBool>,
-    pub revision: Arc<AtomicU64>,
     pub cached_flat: Arc<Mutex<Option<Arc<(Vec<RouteEntry>, Vec<WebSocketEntry>)>>>>,
     pub startup_handlers: Arc<Mutex<Vec<Py<PyAny>>>>,
     pub shutdown_handlers: Arc<Mutex<Vec<Py<PyAny>>>>,
@@ -114,17 +113,6 @@ impl PyAPIRouter {
                 Ok::<_, PyErr>(app.unbind())
             })
             .map(|app| app.bind(py).clone())
-    }
-
-    #[must_use]
-    pub fn with_callbacks(self, callbacks: Option<Py<PyAny>>) -> Self {
-        match callbacks {
-            Some(callbacks) => Self {
-                callbacks: Some(callbacks),
-                ..self
-            },
-            None => self,
-        }
     }
 }
 
@@ -244,7 +232,6 @@ impl Default for PyAPIRouter {
             websocket_entries: Arc::new(Mutex::new(Vec::new())),
             sub_routers: Arc::new(Mutex::new(Vec::new())),
             frozen: Arc::new(AtomicBool::new(false)),
-            revision: Arc::new(AtomicU64::new(0)),
             cached_flat: Arc::new(Mutex::new(None)),
             startup_handlers: Arc::new(Mutex::new(Vec::new())),
             shutdown_handlers: Arc::new(Mutex::new(Vec::new())),
@@ -417,7 +404,6 @@ impl PyAPIRouter {
         let path = super::mount_path(path)?;
         self.ensure_mutable()?;
         self.mounts.lock().push((path, app, name));
-        self.touch();
         Ok(())
     }
 
@@ -436,7 +422,6 @@ impl PyAPIRouter {
         self.ensure_mutable()?;
         let mount = frontend_mount(py, path, directory, fallback, check_dir)?;
         self.frontends.lock().push(mount);
-        self.touch();
         Ok(())
     }
 
@@ -445,12 +430,7 @@ impl PyAPIRouter {
         ensure_host_pattern(&host)?;
         self.ensure_mutable()?;
         self.hosts.lock().push((host, app, name));
-        self.touch();
         Ok(())
-    }
-
-    fn _mark_routes_changed(&self) {
-        self.touch();
     }
 
     #[getter]
@@ -770,7 +750,6 @@ impl PyAPIRouter {
             *self.lifespan.lock() = Some(merged);
         }
 
-        self.touch();
         self.sub_routers.lock().push(SubRouterMount {
             router: router.clone().unbind(),
             prefix: prefix.to_owned(),
@@ -832,6 +811,8 @@ pub struct SubRouterMount {
     pub callbacks: Option<Py<PyAny>>,
 }
 
+/// The routes of a router or of one route object. Like FastAPI, which documents only real
+/// routes, an object that gives no routes is ignored, so an error here gives `None`.
 pub(crate) fn collect_router_routes(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,

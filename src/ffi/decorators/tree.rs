@@ -178,10 +178,6 @@ impl PyAPIRouter {
         ensure_unfrozen(&self.frozen)
     }
 
-    pub(crate) fn touch(&self) {
-        self.revision.fetch_add(1, Ordering::Release);
-    }
-
     pub fn freeze(&self, py: Python<'_>) -> PyResult<()> {
         if self.frozen.load(Ordering::Acquire) && self.cached_flat.lock().is_some() {
             return Ok(());
@@ -414,9 +410,14 @@ pub fn flatten_router(
             let mut sub_deps = chain_deps.clone();
             sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
 
-            let sub_callbacks = sub.callbacks.as_ref().and_then(|callbacks| {
-                parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes)
-            });
+            let sub_callbacks = sub
+                .callbacks
+                .as_ref()
+                .map(|callbacks| {
+                    parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes)
+                })
+                .transpose()?
+                .flatten();
             stack.push(Level {
                 router: sub_router,
                 prefix: join_path(&full_prefix, &sub.prefix),

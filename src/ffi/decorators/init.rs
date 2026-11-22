@@ -2,7 +2,7 @@
 //! It reads the route options from the keyword arguments and analyzes the route handler.
 //! It then adds the HTTP route or the WebSocket route to the router.
 
-use super::router::PyAPIRouter;
+use super::router::{PyAPIRouter, collect_router_routes};
 use super::tree::chained_markers;
 use crate::ffi::routing::parse_http_method;
 use ahash::AHashSet;
@@ -36,7 +36,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyInt, PyString, PyTuple};
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 /// Reads a route option. A missing option and `None` both count as not given.
@@ -118,7 +117,6 @@ pub(crate) fn security_requirements(
             let spec = describe_scheme(py, bound)?;
             Some(RouteSecurityRequirement {
                 scheme: Arc::new(CompiledSecurityScheme {
-                    id: bound.as_ptr() as u32,
                     name: spec.name,
                     description: spec.description,
                     scopes: spec.scopes,
@@ -546,7 +544,9 @@ impl RouteOptions {
         let callback_routes = extract_bound(kwargs, "callbacks").filter(|routes| !routes.is_none());
         let callbacks = callback_routes
             .as_ref()
-            .and_then(|x| parse_callbacks_to_json(py, x, super::router::collect_router_routes));
+            .map(|routes| parse_callbacks_to_json(py, routes, collect_router_routes))
+            .transpose()?
+            .flatten();
         let callback_routes = callback_routes.map(Bound::unbind);
 
         let merged_tags = merge_tags(
@@ -749,7 +749,6 @@ impl PyAPIRouter {
         let path_for_closure = path;
         let routes = Arc::clone(&self.route_entries);
         let frozen = Arc::clone(&self.frozen);
-        let revision = Arc::clone(&self.revision);
         let router_route_class = extract_bound(kwargs, "route_class_override")
             .filter(|class| !class.is_none())
             .map(Bound::unbind)
@@ -977,7 +976,6 @@ impl PyAPIRouter {
                 .unwrap_or_default();
 
             super::tree::ensure_unfrozen(&frozen)?;
-            revision.fetch_add(1, Ordering::Release);
             // The entry is built first: `endpoint_description` calls Python, which must not run under the lock.
             let entry = RouteEntry {
                 method,
@@ -1040,7 +1038,6 @@ impl PyAPIRouter {
         let websockets = Arc::clone(&self.websocket_entries);
         let router_dependencies = self.dependencies.clone();
         let frozen = Arc::clone(&self.frozen);
-        let revision = Arc::clone(&self.revision);
         let closure = move |args: &Bound<'_, PyTuple>,
                             _kwargs: Option<&Bound<'_, PyDict>>|
               -> PyResult<Py<PyAny>> {
@@ -1070,7 +1067,6 @@ impl PyAPIRouter {
                 host: None,
             };
             websockets.lock().push(entry);
-            revision.fetch_add(1, Ordering::Release);
             Ok(func)
         };
         PyCFunction::new_closure(py, None, None, closure).map(Into::into)
