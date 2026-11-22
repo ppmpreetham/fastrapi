@@ -1,0 +1,246 @@
+//! The values of the JSON body parameters, and the selection of the body kind.
+
+use super::errors::{ErrorItem, Errors, Loc};
+use super::fast::fast_json;
+use super::form::{apply_form_body, form_dict, form_fields};
+use super::params::{choose, resolve};
+use crate::kernel_validation::{KernelOutcome, maybe_validate_with_kernel};
+use crate::params::json_error;
+use crate::pydantic::parse_json;
+use crate::route::{ParsedParameter, RouteHandler};
+use axum::http::HeaderMap;
+use axum::http::header::CONTENT_TYPE;
+use fastrapi_core::body::BodyPayload;
+use fastrapi_pyutil::call::CallArgs;
+use fastrapi_pyutil::json::json_value_to_py;
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyBytes, PyDict};
+use simd_json::prelude::ValueAsObject;
+use smallvec::SmallVec;
+
+fn is_json_content_type(headers: &HeaderMap, strict: bool) -> bool {
+    let Some(value) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+    else {
+        return !strict;
+    };
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    let Some((main, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    let sub = sub.trim().as_bytes();
+    main.trim().eq_ignore_ascii_case("application")
+        && (sub.eq_ignore_ascii_case(b"json")
+            || sub
+                .len()
+                .checked_sub(5)
+                .is_some_and(|start| sub[start..].eq_ignore_ascii_case(b"+json")))
+}
+
+#[derive(Clone, Copy)]
+enum JsonBody<'a> {
+    Absent,
+    Bytes(&'a [u8]),
+    Json(&'a [u8]),
+}
+
+fn json_body<'a>(
+    handler: &RouteHandler,
+    payload: Option<&'a BodyPayload>,
+    headers: &HeaderMap,
+) -> JsonBody<'a> {
+    match payload {
+        Some(BodyPayload::Json { raw }) if !raw.is_empty() => {
+            if is_json_content_type(headers, handler.payload.strict_content_type.unwrap_or(true)) {
+                // `json.loads` accepts a UTF-8 BOM.
+                JsonBody::Json(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw))
+            } else {
+                JsonBody::Bytes(raw)
+            }
+        }
+        _ => JsonBody::Absent,
+    }
+}
+
+fn json_document<'py>(
+    py: Python<'py>,
+    raw: &[u8],
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    json_error(py)?.call1((PyBytes::new(py, raw),))?.extract()
+}
+
+fn single_json_body<'py>(
+    py: Python<'py>,
+    handler: &RouteHandler,
+    param: &ParsedParameter,
+    raw: &[u8],
+    errors: &mut Errors<'py>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let kernel = param
+        .validator_index
+        .and_then(|index| handler.validation.param_validators.get(index))
+        .and_then(|validator| maybe_validate_with_kernel(py, validator, raw));
+    match kernel {
+        Some(KernelOutcome::Valid(value)) => return Ok(Some(value.into_bound(py))),
+        Some(KernelOutcome::Invalid(details))
+            if details.iter().all(|detail| detail.loc.len() > 1) =>
+        {
+            errors
+                .items
+                .extend(details.into_iter().map(ErrorItem::Kernel));
+            return Ok(None);
+        }
+        _ => {}
+    }
+    let loc = Loc::Source(&param.source);
+    if let Some(kernel) = &param.kernel
+        && let Ok(parsed) = pydantic_core_kernel::json::parse_json(raw)
+        && let Some(value) = kernel.validate(py, &parsed)
+    {
+        return Ok(Some(value));
+    }
+    let Some(validate_json) = &param.validate_json else {
+        return resolve(
+            py,
+            param,
+            Some(PyBytes::new(py, raw).into_any()),
+            loc,
+            errors,
+        );
+    };
+    if let Ok(value) = validate_json.bind(py).call1((PyBytes::new(py, raw),)) {
+        return Ok(Some(value));
+    }
+    // Validation failed, so the errors are built from the document `json.loads` gives, as FastAPI's are.
+    let (found, document) = json_document(py, raw)?;
+    if found.is_truthy()? {
+        errors.extend(&found)?;
+        return Ok(None);
+    }
+    resolve(py, param, Some(document), loc, errors)
+}
+
+/// Rare path: JSON that `simd_json` rejects but `json.loads` accepts (BOM, `1e999`, lone surrogates).
+fn apply_python_document<'py>(
+    py: Python<'py>,
+    params: &[&ParsedParameter],
+    raw: &[u8],
+    kwargs: &mut CallArgs,
+    errors: &mut Errors<'py>,
+) -> PyResult<()> {
+    let (found, document) = json_document(py, raw)?;
+    if found.is_truthy()? {
+        return errors.extend(&found);
+    }
+    let object = document.cast::<PyDict>().ok();
+    for param in params {
+        let (value, loc) = choose(param, |name| {
+            object.and_then(|object| object.get_item(name).ok().flatten())
+        });
+        if let Some(value) = resolve(py, param, value, loc, errors)? {
+            kwargs.set(py, &param.name_py, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_json_body<'py>(
+    py: Python<'py>,
+    handler: &RouteHandler,
+    params: &[&ParsedParameter],
+    body: JsonBody<'_>,
+    kwargs: &mut CallArgs,
+    errors: &mut Errors<'py>,
+) -> PyResult<()> {
+    if !handler.payload.body_embed {
+        let param = params[0];
+        let value = match body {
+            JsonBody::Json(raw) => single_json_body(py, handler, param, raw, errors)?,
+            JsonBody::Bytes(raw) => resolve(
+                py,
+                param,
+                Some(PyBytes::new(py, raw).into_any()),
+                Loc::Source(&param.source),
+                errors,
+            )?,
+            JsonBody::Absent => resolve(py, param, None, Loc::Source(&param.source), errors)?,
+        };
+        if let Some(value) = value {
+            kwargs.set(py, &param.name_py, value)?;
+        }
+        return Ok(());
+    }
+    let parsed = match body {
+        JsonBody::Json(raw) => {
+            let Some(parsed) = parse_json(py, raw) else {
+                return apply_python_document(py, params, raw, kwargs, errors);
+            };
+            Some(parsed)
+        }
+        JsonBody::Bytes(_) | JsonBody::Absent => None,
+    };
+    let object = parsed.as_ref().map(ValueAsObject::as_object);
+    if let Some(None) = object {
+        for param in params {
+            errors.missing(Loc::Field(param));
+        }
+        return Ok(());
+    }
+    let object = object.flatten();
+    for param in params {
+        let (found, loc) = choose(param, |name| object.and_then(|object| object.get(name)));
+        if let Some(converted) = found.and_then(|value| fast_json(py, param, value)) {
+            kwargs.set(py, &param.name_py, converted)?;
+            continue;
+        }
+        let raw = found.map(|value| json_value_to_py(py, value)).transpose()?;
+        if let Some(value) = resolve(py, param, raw, loc, errors)? {
+            kwargs.set(py, &param.name_py, value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn received_body<'py>(
+    py: Python<'py>,
+    handler: &RouteHandler,
+    payload: Option<&BodyPayload>,
+    headers: &HeaderMap,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if handler.payload.body_is_form {
+        let dict = PyDict::new(py);
+        form_dict(py, form_fields(payload), |_| false, &dict)?;
+        return Ok(Some(dict.into_any()));
+    }
+    Ok(match json_body(handler, payload, headers) {
+        JsonBody::Absent => None,
+        JsonBody::Bytes(raw) => Some(PyBytes::new(py, raw).into_any()),
+        JsonBody::Json(raw) => Some(json_document(py, raw)?.1),
+    })
+}
+
+pub(super) fn apply_body<'py>(
+    py: Python<'py>,
+    handler: &RouteHandler,
+    payload: Option<&BodyPayload>,
+    headers: &HeaderMap,
+    kwargs: &mut CallArgs,
+    errors: &mut Errors<'py>,
+) -> PyResult<()> {
+    let params: SmallVec<[&ParsedParameter; 4]> = handler
+        .payload
+        .body_param_indices
+        .iter()
+        .map(|&index| &handler.payload.parsed_params[index])
+        .collect();
+    if params.is_empty() {
+        return Ok(());
+    }
+    if handler.payload.body_is_form {
+        return apply_form_body(py, handler, &params, form_fields(payload), kwargs, errors);
+    }
+    let body = json_body(handler, payload, headers);
+    apply_json_body(py, handler, &params, body, kwargs, errors)
+}

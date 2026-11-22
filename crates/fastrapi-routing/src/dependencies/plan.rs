@@ -10,6 +10,7 @@ use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::PyDependencyScopeError;
 use fastrapi_http::responses::PyResponse;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::ArgName;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::intern;
@@ -19,7 +20,7 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-fastrapi_pyutil::cached_py_import!(STARLETTE_RESPONSE, "starlette.responses", "Response");
+cached_py_import!(STARLETTE_RESPONSE, "starlette.responses", "Response");
 
 struct ParserKeys<'py> {
     parameters: &'py Bound<'py, PyString>,
@@ -284,8 +285,6 @@ fn extract_and_flatten(
         }
     }
 
-    let signature = params::resolved_signature(func)?;
-    let parameters = signature.getattr(keys.parameters)?;
     let parent = Parent {
         func,
         depth,
@@ -293,29 +292,9 @@ fn extract_and_flatten(
         yields_in_request_scope: (is_generator || is_async_generator)
             && scope == Some(DependencyScope::Request),
     };
-    let (sub_deps, sub_deps_use_scopes) = flatten_sub_dependencies(
-        py,
-        keys,
-        &parameters,
-        path_param_names,
-        &parent,
-        flat_plan,
-        visited,
-    )?;
-
-    let (injection_plan, needs_request_object) =
-        build_injection_plan(py, &parameters, path_param_names, &sub_deps, keys)?;
-    let calls_use_scopes = sub_deps_use_scopes
-        || injection_plan
-            .iter()
-            .any(|(_, injection)| matches!(injection, InjectionType::SecurityScopes))
-        || describe_scheme(py, func).is_some();
-    visited.uses_scopes.insert(func_id, calls_use_scopes);
-    let uses_scopes = calls_use_scopes || !own_scopes.is_empty();
-    let injection_plan = injection_plan
-        .into_iter()
-        .map(|(name, injection)| (ArgName::intern(py, &name), injection))
-        .collect();
+    let plan = plan_parameters(py, keys, path_param_names, &parent, flat_plan, visited)?;
+    visited.uses_scopes.insert(func_id, plan.uses_scopes);
+    let uses_scopes = plan.uses_scopes || !own_scopes.is_empty();
     let is_async = params::CallableKind::Coroutine.matches(func)?;
 
     let node_index = flat_plan.len();
@@ -336,8 +315,8 @@ fn extract_and_flatten(
         use_cache,
         function_scope: options.scope == Some(DependencyScope::Function),
         is_top_level,
-        injection_plan,
-        needs_request_object,
+        injection_plan: plan.injection_plan,
+        needs_request_object: plan.needs_request_object,
         context_factory: Arc::new(OnceLock::new()),
         call_layout: None,
     });
@@ -361,6 +340,51 @@ struct Parent<'a, 'py> {
 }
 
 type SubDependencies = SmallVec<[(String, usize); 4]>;
+
+/// What the parameters of a callable give to its node.
+struct ParameterPlan {
+    injection_plan: Vec<(ArgName, InjectionType)>,
+    needs_request_object: bool,
+    /// Whether the callable uses scopes through its signature, its sub-dependencies or by being a security scheme.
+    uses_scopes: bool,
+}
+
+/// Flattens the sub-dependencies of `parent` and builds the injection plan of its parameters.
+fn plan_parameters(
+    py: Python<'_>,
+    keys: &ParserKeys<'_>,
+    path_param_names: &[String],
+    parent: &Parent<'_, '_>,
+    flat_plan: &mut Vec<DependencyNode>,
+    visited: &mut Visited,
+) -> PyResult<ParameterPlan> {
+    let signature = params::resolved_signature(parent.func)?;
+    let parameters = signature.getattr(keys.parameters)?;
+    let (sub_deps, sub_deps_use_scopes) = flatten_sub_dependencies(
+        py,
+        keys,
+        &parameters,
+        path_param_names,
+        parent,
+        flat_plan,
+        visited,
+    )?;
+    let (injection_plan, needs_request_object) =
+        build_injection_plan(py, &parameters, path_param_names, &sub_deps, keys)?;
+    let uses_scopes = sub_deps_use_scopes
+        || injection_plan
+            .iter()
+            .any(|(_, injection)| matches!(injection, InjectionType::SecurityScopes))
+        || describe_scheme(py, parent.func).is_some();
+    Ok(ParameterPlan {
+        injection_plan: injection_plan
+            .into_iter()
+            .map(|(name, injection)| (ArgName::intern(py, &name), injection))
+            .collect(),
+        needs_request_object,
+        uses_scopes,
+    })
+}
 
 /// Flattens the dependencies in the parameters of `parent`.
 /// Returns the parameter name and the node index of each one, and whether one of them uses scopes.
