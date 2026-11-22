@@ -67,7 +67,7 @@ pub(crate) async fn run_managed_handler(
                 response.setattr(intern!(py, "status_code"), 0u16)?;
                 response.setattr(intern!(py, "raw_headers"), PyList::empty(py))?;
                 if let Some(name) = &handler.payload.response_param {
-                    kwargs.set(name.bind(py), &response)?;
+                    kwargs.set(py, name, &response)?;
                 }
                 Some(response.unbind())
             } else {

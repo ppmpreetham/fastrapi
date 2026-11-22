@@ -163,7 +163,7 @@ pub(crate) fn request_object(
     payload: Option<&BodyPayload>,
 ) -> PyResult<Py<PyAny>> {
     if let Some(name) = &handler.payload.request_param
-        && let Some(existing) = kwargs.get(name.bind(py))
+        && let Some(existing) = kwargs.get(py, name)
     {
         return Ok(existing.unbind());
     }
@@ -213,7 +213,7 @@ pub(crate) fn inject_dependencies(
 ) -> PyResult<()> {
     values
         .into_iter()
-        .try_for_each(|(name, value)| kwargs.set(name.bind(py), value.bind(py)))
+        .try_for_each(|(name, value)| kwargs.set(py, &name, value.bind(py)))
 }
 
 /// Builds the request object when the dependencies need one.

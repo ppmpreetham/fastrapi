@@ -42,6 +42,7 @@ use axum::http::request::Parts;
 use fastrapi_core::path::host_without_port;
 use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, request_validation_error_type, websocket_validation_error,
+    websocket_validation_error_type,
 };
 use fastrapi_http::request::PyHTTPConnection;
 use fastrapi_http::request_input::{AsgiMount, RequestInput};
@@ -235,7 +236,7 @@ pub(crate) async fn ws_handler(
     let mut python_handler_future = match Python::attach(|py| {
         let kwargs = PyDict::new(py);
         for (name, value) in dependency_results {
-            kwargs.set_item(name, value.bind(py))?;
+            kwargs.set_item(name.bind(py), value.bind(py))?;
         }
         let mut errors = Errors::new(py);
         for param in route.params.iter() {
@@ -380,14 +381,15 @@ fastrapi_pyutil::cached_py_import!(
 
 fn websocket_error(py: Python<'_>, error: PyErr) -> PyErr {
     let value = error.value(py);
-    match request_validation_error_type(py) {
-        Ok(class) if value.is_instance(class).unwrap_or(false) => {
-            match value.call_method0(pyo3::intern!(py, "errors")) {
-                Ok(errors) => websocket_validation_error(py, errors),
-                Err(err) => err,
-            }
-        }
-        _ => error,
+    if !value
+        .is_instance(request_validation_error_type(py))
+        .unwrap_or(false)
+    {
+        return error;
+    }
+    match value.call_method0(pyo3::intern!(py, "errors")) {
+        Ok(errors) => websocket_validation_error(py, errors),
+        Err(err) => err,
     }
 }
 
@@ -437,8 +439,9 @@ async fn handle_error(
             if let Some((code, reason)) = websocket_exception_close(py, value) {
                 return Err(HandlerOutcome::Close(code, reason));
             }
-            if fastrapi_http::exceptions::websocket_validation_error_type(py)
-                .is_ok_and(|class| value.is_instance(class).unwrap_or(false))
+            if value
+                .is_instance(websocket_validation_error_type(py))
+                .unwrap_or(false)
             {
                 let reason = value
                     .call_method0(pyo3::intern!(py, "errors"))

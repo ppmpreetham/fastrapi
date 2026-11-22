@@ -62,7 +62,7 @@ pub(crate) fn dependency_failure(
 }
 
 fn is_request_validation_error(py: Python<'_>, err: &PyErr) -> bool {
-    request_validation_error_type(py).is_ok_and(|class| err.is_instance(py, class))
+    err.is_instance(py, request_validation_error_type(py))
 }
 
 fn combined_errors(py: Python<'_>, dependency: &PyErr, endpoint: &PyErr) -> PyResult<PyErr> {

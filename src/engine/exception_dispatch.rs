@@ -202,8 +202,8 @@ fn lookup_handler<'py>(
     let Ok(mro) = ty.getattr(intern!(py, "__mro__")) else {
         return None;
     };
-    let validation_error = request_validation_error_type(py).ok()?;
-    let websocket_validation_error = websocket_validation_error_type(py).ok()?;
+    let validation_error = request_validation_error_type(py);
+    let websocket_validation_error = websocket_validation_error_type(py);
     mro.try_iter().ok()?.find_map(|entry| {
         let entry = entry.ok()?;
         if let Ok(Some(handler)) = registry.get_item(&entry) {
