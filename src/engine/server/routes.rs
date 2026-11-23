@@ -86,8 +86,39 @@ pub(crate) fn build_router(
     base_ref.freeze(py)?;
     let base_flat = base_ref.flatten(py)?;
 
-    let mut routes = base_flat.0.clone();
-    let mut ws_routes = base_flat.1.clone();
+    let (routes, ws_routes) = served_routes(py, app_config, &base_flat, operation_spans);
+    let routes: &'static [RouteEntry] = Vec::leak(routes);
+    let frozen_router = build_frozen_router(routes);
+    _ = app_state.router.set(frozen_router);
+    install_custom_handlers(py, routes, frozen_router, app_state)?;
+
+    let host_apps = host_apps(py, app_state, app_config)?;
+    let app = Router::new();
+    let app = register_routes(
+        app,
+        py,
+        app_state,
+        app_config,
+        routes,
+        &ws_routes,
+        frozen_router,
+        host_apps,
+    );
+    let app = register_docs_endpoints(app, py, app_state, app_config, custom_openapi)?;
+    let app = nest_sub_apps(py, app, app_state, app_config)?;
+    middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
+}
+
+/// The routes that the server serves: the routes of the app, a copy of each route that has an
+/// encoded path, and the dependency overrides and the operation spans of the app.
+fn served_routes(
+    py: Python<'_>,
+    app_config: &FastrAPI,
+    flat: &(Vec<RouteEntry>, Vec<WebSocketEntry>),
+    operation_spans: bool,
+) -> (Vec<RouteEntry>, Vec<WebSocketEntry>) {
+    let mut routes = flat.0.clone();
+    let mut ws_routes = flat.1.clone();
     let encoded_routes: Vec<RouteEntry> = routes
         .iter()
         .filter_map(|route| {
@@ -123,8 +154,11 @@ pub(crate) fn build_router(
             route.handler = Arc::new(handler);
         }
     }
-    let routes: &'static [RouteEntry] = Vec::leak(routes);
+    (routes, ws_routes)
+}
 
+/// The router that matches a request to its handler. Each route knows the methods of its `APIRoute`.
+fn build_frozen_router(routes: &'static [RouteEntry]) -> &'static FrozenRouter<RouteHandler> {
     let mut route_methods: AHashMap<RouteKey<'_>, u8> = AHashMap::new();
     for route in routes {
         *route_methods.entry(RouteKey::of(route)).or_default() |= route.method.bit();
@@ -141,26 +175,7 @@ pub(crate) fn build_router(
             allow,
         );
     }
-    let frozen_router: &'static FrozenRouter<RouteHandler> =
-        Box::leak(Box::new(frozen_router_builder.build()));
-    _ = app_state.router.set(frozen_router);
-    install_custom_handlers(py, routes, frozen_router, app_state)?;
-
-    let host_apps = host_apps(py, app_state, app_config)?;
-    let app = Router::new();
-    let app = register_routes(
-        app,
-        py,
-        app_state,
-        app_config,
-        routes,
-        &ws_routes,
-        frozen_router,
-        host_apps,
-    );
-    let app = register_docs_endpoints(app, py, app_state, app_config, custom_openapi)?;
-    let app = nest_sub_apps(py, app, app_state, app_config)?;
-    middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
+    Box::leak(Box::new(frozen_router_builder.build()))
 }
 
 /// What the entries of one `APIRoute` share: fastrapi keeps an entry for each
@@ -331,7 +346,7 @@ fn mark_mounted(request: &mut Request, prefix: &str) {
 }
 
 fn register_routes(
-    mut app: Router,
+    app: Router,
     py: Python<'_>,
     app_state: &'static AppState,
     app_config: &FastrAPI,
@@ -341,6 +356,61 @@ fn register_routes(
     host_apps: &'static [HostApp],
 ) -> Router {
     let frontend_mounts = Arc::new(app_config.frontend_mounts.clone());
+    let app = register_direct_routes(app, app_state, routes, frozen_router);
+    let app = register_websocket_routes(app, py, app_state, ws_routes);
+    let app = register_mounts(app, py, app_state, app_config);
+
+    // A route registered directly in axum answers only its own methods, so a
+    // request for another method on its path goes through the frozen router too.
+    let unmatched = move |req: Request| async move {
+        let req = match dispatch_or_not_found(frozen_router, app_state, req).await {
+            Ok(response) => return response,
+            Err(req) => req,
+        };
+        let req = match serve_host_app(host_apps, req).await {
+            Ok(response) => return response,
+            Err(req) => req,
+        };
+        if let Some(redirect) = slash_redirect(frozen_router, app_state, &req) {
+            return redirect;
+        }
+        if !frontend_mounts.is_empty() {
+            // The mounts consume their request, and the 404 handler below needs the original.
+            let mut head = Request::new(Body::empty());
+            *head.method_mut() = req.method().clone();
+            *head.uri_mut() = req.uri().clone();
+            *head.headers_mut() = req.headers().clone();
+            if let Some(response) = serve_frontend_mounts(frontend_mounts.clone(), head).await {
+                return response;
+            }
+        }
+        match status_handler(app_state, StatusCode::NOT_FOUND, None, &req) {
+            Some(response) => resolve_pending_handler(response).await,
+            None => not_found_response(),
+        }
+    };
+    app.method_not_allowed_fallback(unmatched.clone())
+        .fallback(unmatched)
+}
+
+/// A route without a host, a rate limit, a custom handler or path parameters, on a path that
+/// no other route has. Such a route can be registered directly in axum.
+fn is_direct_route(route: &RouteEntry, shared_paths: &AHashSet<&str>) -> bool {
+    route.host.is_none()
+        && route.handler.execution.rate_limit_per_second.is_none()
+        && route.handler.execution.custom_handler.get().is_none()
+        && !route.path.contains('{')
+        && !shared_paths.contains(route.path.as_str())
+}
+
+/// Registers in axum the routes that need no request data: the cached routes and the routes
+/// without arguments.
+fn register_direct_routes(
+    mut app: Router,
+    app_state: &'static AppState,
+    routes: &'static [RouteEntry],
+    frozen_router: &'static FrozenRouter<RouteHandler>,
+) -> Router {
     // A path with several routes can't use the direct axum route: a request
     // for another method on it would get axum's 405 instead of running.
     let mut seen_paths = AHashSet::new();
@@ -356,45 +426,41 @@ fn register_routes(
     });
 
     app = group_and_register_routes(app, routes, &head_dispatch, |route| {
-        if route.host.is_none()
-            && route.handler.execution.rate_limit_per_second.is_none()
-            && route.handler.execution.custom_handler.get().is_none()
-            && route.handler.execution.cache_response
-            && !route.path.contains('{')
-            && !shared_paths.contains(route.path.as_str())
-            && matches!(
-                route.handler.execution.execution_mode,
-                ExecutionMode::SyncNoArgs
-            )
-        {
-            Some((
+        let execution = &route.handler.execution;
+        (is_direct_route(route, &shared_paths)
+            && execution.cache_response
+            && matches!(execution.execution_mode, ExecutionMode::SyncNoArgs))
+        .then(|| {
+            (
                 route.path.as_str(),
                 cached_method_router(route.method, &route.handler, app_state.event_loop),
-            ))
-        } else {
-            None
-        }
-    });
-
-    app = group_and_register_routes(app, routes, &head_dispatch, |route| {
-        if route.host.is_none()
-            && route.handler.execution.rate_limit_per_second.is_none()
-            && route.handler.execution.custom_handler.get().is_none()
-            && !route.handler.execution.cache_response
-            && !route.path.contains('{')
-            && !shared_paths.contains(route.path.as_str())
-            && matches!(
-                route.handler.execution.execution_mode,
-                ExecutionMode::SyncNoArgs | ExecutionMode::AsyncNoArgs
             )
-        {
-            let method_router = no_request_method_router(route.method, &route.handler, app_state);
-            Some((route.path.as_str(), method_router))
-        } else {
-            None
-        }
+        })
     });
 
+    group_and_register_routes(app, routes, &head_dispatch, |route| {
+        let execution = &route.handler.execution;
+        (is_direct_route(route, &shared_paths)
+            && !execution.cache_response
+            && matches!(
+                execution.execution_mode,
+                ExecutionMode::SyncNoArgs | ExecutionMode::AsyncNoArgs
+            ))
+        .then(|| {
+            (
+                route.path.as_str(),
+                no_request_method_router(route.method, &route.handler, app_state),
+            )
+        })
+    })
+}
+
+fn register_websocket_routes(
+    mut app: Router,
+    py: Python<'_>,
+    app_state: &'static AppState,
+    ws_routes: &[WebSocketEntry],
+) -> Router {
     let mut ws_groups: Vec<(&str, Vec<Arc<WsRouteState>>)> = Vec::new();
     // like Starlette, a path without the leading `/` is registered but never matches.
     for ws in ws_routes.iter().filter(|ws| ws.path.starts_with('/')) {
@@ -440,9 +506,18 @@ fn register_routes(
             )
         };
     }
+    app
+}
 
+/// Mounts the static directories and the ASGI apps.
+fn register_mounts(
+    app: Router,
+    py: Python<'_>,
+    app_state: &'static AppState,
+    app_config: &FastrAPI,
+) -> Router {
     let handlers = has_custom_handlers(py, app_state.event_loop).then_some(app_state.event_loop);
-    app = app_config
+    let app = app_config
         .static_mounts
         .iter()
         .cloned()
@@ -450,7 +525,7 @@ fn register_routes(
             add_static_mount(current_app, mount, handlers)
         });
     let max_body_size = app_state.max_body_size.unwrap_or(usize::MAX);
-    app = app_config
+    app_config
         .asgi_mounts
         .iter()
         .fold(app, |current_app, mount| {
@@ -469,39 +544,7 @@ fn register_routes(
                     async move { Ok::<_, std::convert::Infallible>(response.await) }
                 }),
             )
-        });
-
-    // A route registered directly in axum answers only its own methods, so a
-    // request for another method on its path goes through the frozen router too.
-    let unmatched = move |req: Request| async move {
-        let req = match dispatch_or_not_found(frozen_router, app_state, req).await {
-            Ok(response) => return response,
-            Err(req) => req,
-        };
-        let req = match serve_host_app(host_apps, req).await {
-            Ok(response) => return response,
-            Err(req) => req,
-        };
-        if let Some(redirect) = slash_redirect(frozen_router, app_state, &req) {
-            return redirect;
-        }
-        if !frontend_mounts.is_empty() {
-            // The mounts consume their request, and the 404 handler below needs the original.
-            let mut head = Request::new(Body::empty());
-            *head.method_mut() = req.method().clone();
-            *head.uri_mut() = req.uri().clone();
-            *head.headers_mut() = req.headers().clone();
-            if let Some(response) = serve_frontend_mounts(frontend_mounts.clone(), head).await {
-                return response;
-            }
-        }
-        match status_handler(app_state, StatusCode::NOT_FOUND, None, &req) {
-            Some(response) => resolve_pending_handler(response).await,
-            None => not_found_response(),
-        }
-    };
-    app.method_not_allowed_fallback(unmatched.clone())
-        .fallback(unmatched)
+        })
 }
 
 fn slash_redirect(
@@ -667,29 +710,7 @@ pub(crate) fn register_docs_endpoints(
     let spec_url = format!("{root_path}{openapi_url}");
     let title = &app_config.title;
     if let Some(docs) = &paths.docs {
-        let swagger_ui_parameters = app_config
-            .swagger_ui_parameters
-            .as_ref()
-            .map(|params| params.bind(py));
-        let init_oauth = app_config
-            .swagger_ui_init_oauth
-            .as_ref()
-            .map(|init| init.bind(py));
-        let oauth2_redirect_url = app_config
-            .swagger_ui_oauth2_redirect_url
-            .as_deref()
-            .map(|url| format!("{root_path}{url}"));
-        let page = docs::SwaggerPage {
-            openapi_url: &spec_url,
-            title: &format!("{title} - Swagger UI"),
-            swagger_js_url: docs::SWAGGER_JS_URL,
-            swagger_css_url: docs::SWAGGER_CSS_URL,
-            swagger_favicon_url: docs::FAVICON_URL,
-            oauth2_redirect_url: oauth2_redirect_url.as_deref(),
-            init_oauth,
-            swagger_ui_parameters,
-        };
-        match docs::swagger_ui_page(py, &page) {
+        match swagger_html(py, app_config, &spec_url, root_path) {
             Ok(html) => app = html_route(app, state, docs, html),
             Err(err) => log_python_error(py, "Swagger UI page setup failed", &err),
         }
@@ -717,6 +738,36 @@ pub(crate) fn register_docs_endpoints(
     }
 
     register_metrics_endpoint(app, app_config)
+}
+
+/// The Swagger UI page of the app, with the current settings of the app.
+fn swagger_html(
+    py: Python<'_>,
+    app_config: &FastrAPI,
+    spec_url: &str,
+    root_path: &str,
+) -> PyResult<String> {
+    let oauth2_redirect_url = app_config
+        .swagger_ui_oauth2_redirect_url
+        .as_deref()
+        .map(|url| format!("{root_path}{url}"));
+    let page = docs::SwaggerPage {
+        openapi_url: spec_url,
+        title: &format!("{} - Swagger UI", app_config.title),
+        swagger_js_url: docs::SWAGGER_JS_URL,
+        swagger_css_url: docs::SWAGGER_CSS_URL,
+        swagger_favicon_url: docs::FAVICON_URL,
+        oauth2_redirect_url: oauth2_redirect_url.as_deref(),
+        init_oauth: app_config
+            .swagger_ui_init_oauth
+            .as_ref()
+            .map(|init| init.bind(py)),
+        swagger_ui_parameters: app_config
+            .swagger_ui_parameters
+            .as_ref()
+            .map(|params| params.bind(py)),
+    };
+    docs::swagger_ui_page(py, &page)
 }
 
 pub(crate) fn custom_openapi_spec(py: Python<'_>, app: &Bound<'_, PyAny>) -> Option<JsonValue> {
