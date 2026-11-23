@@ -8,6 +8,7 @@ mod fast;
 mod form;
 mod params;
 
+pub use body::apply_dependency_body;
 pub use errors::{Errors, Rejection};
 pub use params::request_param_value;
 
@@ -55,7 +56,7 @@ pub fn apply_request_data(
     if errors.is_empty() {
         return Ok(());
     }
-    let body = || received_body(py, handler, payload, request_input.headers);
+    let body = || received_body(py, handler.payload.body, payload, request_input.headers);
     if handler.payload.dependencies.is_empty() && !handler.execution.operation_spans {
         Err(errors.reject(request_input, body))
     } else {

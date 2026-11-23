@@ -3,7 +3,7 @@
 use super::errors::{Errors, Loc};
 use super::fast::{fast_value, fast_values};
 use super::params::{choose, is_model_key, model_dict, resolve};
-use crate::route::{ModelPresence, ParamModel, ParsedParameter, RouteHandler};
+use crate::route::{ModelPresence, ParamModel, ParsedParameter};
 use ahash::AHashMap;
 use fastrapi_core::body::{BodyField, BodyPayload, FormText};
 use fastrapi_http::upload_file::PyUploadFile;
@@ -138,13 +138,13 @@ fn form_fast<'py>(
 
 pub(super) fn apply_form_body<'py>(
     py: Python<'py>,
-    handler: &RouteHandler,
+    embed: bool,
     params: &[&ParsedParameter],
     fields: Option<&FormFields>,
     kwargs: &mut CallArgs,
     errors: &mut Errors<'py>,
 ) -> PyResult<()> {
-    if !handler.payload.body_embed {
+    if !embed {
         let param = params[0];
         let value = if let Some(model) = &param.model {
             form_model_param(py, param, model, fields, errors)?
@@ -159,7 +159,7 @@ pub(super) fn apply_form_body<'py>(
         return Ok(());
     }
     for param in params {
-        if let Some(model) = param.model.as_ref().filter(|_| !param.embed) {
+        if let Some(model) = param.form_model() {
             if let Some(value) = form_model_param(py, param, model, fields, errors)? {
                 kwargs.set(py, &param.name_py, value)?;
             }

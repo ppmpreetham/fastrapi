@@ -2,10 +2,11 @@
 //! This module flattens the `Depends` and `Security` markers of a callable into nodes.
 //! It is the one owner of the cache key, the scope of a dependency and the security scopes of a node.
 
-use super::node::{CacheKey, DependencyNode, DependencyScope, InjectionType};
+use super::node::{BodyFields, CacheKey, DependencyNode, DependencyScope, InjectionType};
 use super::schemes::adapt_security_schemes;
 use crate::annotations::connection_kind;
 use crate::params;
+use crate::route::{ParsedParameter, embeds_body_fields};
 use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::PyDependencyScopeError;
@@ -503,6 +504,7 @@ fn build_injection_plan(
     keys: &ParserKeys<'_>,
 ) -> PyResult<(Vec<(String, InjectionType)>, bool)> {
     let mut plan = Vec::new();
+    let mut body_params = Vec::new();
     let mut needs_request_object = false;
     let parameters = parameters.call_method0(keys.items)?;
 
@@ -546,12 +548,30 @@ fn build_injection_plan(
             None => {
                 let parsed_param =
                     params::parse_parameter_spec(py, &name, &param, path_param_names)?;
-                plan.push((name, InjectionType::Parameter(Box::new(parsed_param))));
+                if parsed_param.source == ParameterSource::Body {
+                    body_params.push(parsed_param);
+                } else {
+                    plan.push((name, InjectionType::Parameter(Box::new(parsed_param))));
+                }
             }
         }
     }
 
+    plan.extend(body_injection(body_params));
     Ok((plan, needs_request_object))
+}
+
+/// The one injection of all the body fields of a node, named after its first field.
+fn body_injection(params: Vec<ParsedParameter>) -> Option<(String, InjectionType)> {
+    let name = params.first()?.name.clone();
+    let embed = embeds_body_fields(&params.iter().collect::<SmallVec<[_; 4]>>());
+    Some((
+        name,
+        InjectionType::Body(Box::new(BodyFields {
+            params: params.into_boxed_slice(),
+            embed,
+        })),
+    ))
 }
 
 fn is_connection_annotation(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> bool {

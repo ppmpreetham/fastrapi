@@ -55,16 +55,16 @@ use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 )]
 #[derive(Clone, Default)]
 pub struct OAuth2PasswordRequestForm {
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub grant_type: Option<String>,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub username: String,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub password: String,
     pub scope: String,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub client_id: Option<String>,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub client_secret: Option<String>,
 }
 
@@ -272,6 +272,18 @@ impl OAuth2PasswordRequestForm {
     #[getter]
     fn scopes(&self) -> Vec<&str> {
         self.scope.split_whitespace().collect()
+    }
+
+    /// A subclass with its own `__init__` sets the scopes as FastAPI's plain class does.
+    #[setter]
+    fn set_scopes(&mut self, scopes: Vec<String>) {
+        self.scope.clear();
+        for scope in scopes {
+            if !self.scope.is_empty() {
+                self.scope.push(' ');
+            }
+            self.scope.push_str(&scope);
+        }
     }
 
     fn __call__(&self, request: &Bound<'_, PyRequest>) -> PyResult<Self> {

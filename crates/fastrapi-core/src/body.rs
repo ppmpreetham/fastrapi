@@ -42,3 +42,21 @@ impl BodyPayload {
         }
     }
 }
+
+/// How a route reads its request body. It is the same for the endpoint and for its dependencies.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BodyRules {
+    /// the body is an object with one key for each field, as FastAPI's `embed_body_fields`.
+    pub embed: bool,
+    /// the body is form data.
+    pub form: bool,
+    /// a JSON body needs a JSON content type. `None` takes the default.
+    pub strict_content_type: Option<bool>,
+}
+
+/// The one request body and the rules of its route, which the dependencies with body fields read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BodyView<'a> {
+    pub payload: Option<&'a BodyPayload>,
+    pub rules: BodyRules,
+}

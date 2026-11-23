@@ -4,13 +4,15 @@ use super::errors::{ErrorItem, Errors, Loc};
 use super::fast::fast_json;
 use super::form::{apply_form_body, form_dict, form_fields};
 use super::params::{choose, resolve};
+use crate::dependencies::BodyFields;
 use crate::kernel_validation::{KernelOutcome, maybe_validate_with_kernel};
 use crate::params::json_error;
 use crate::pydantic::parse_json;
-use crate::route::{ParsedParameter, RouteHandler};
+use crate::route::{ParsedParameter, PydanticValidator, RouteHandler};
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
-use fastrapi_core::body::BodyPayload;
+use fastrapi_core::body::{BodyPayload, BodyRules};
+use fastrapi_http::request_input::RequestInput;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::json::json_value_to_py;
 use pyo3::prelude::*;
@@ -46,14 +48,21 @@ enum JsonBody<'a> {
     Json(&'a [u8]),
 }
 
+/// The rules and the validators that read one set of body fields.
+#[derive(Clone, Copy)]
+struct BodyReader<'a> {
+    rules: BodyRules,
+    validators: &'a [PydanticValidator],
+}
+
 fn json_body<'a>(
-    handler: &RouteHandler,
+    rules: BodyRules,
     payload: Option<&'a BodyPayload>,
     headers: &HeaderMap,
 ) -> JsonBody<'a> {
     match payload {
         Some(BodyPayload::Json { raw }) if !raw.is_empty() => {
-            if is_json_content_type(headers, handler.payload.strict_content_type.unwrap_or(true)) {
+            if is_json_content_type(headers, rules.strict_content_type.unwrap_or(true)) {
                 // `json.loads` accepts a UTF-8 BOM.
                 JsonBody::Json(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw))
             } else {
@@ -73,14 +82,14 @@ fn json_document<'py>(
 
 fn single_json_body<'py>(
     py: Python<'py>,
-    handler: &RouteHandler,
+    validators: &[PydanticValidator],
     param: &ParsedParameter,
     raw: &[u8],
     errors: &mut Errors<'py>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let kernel = param
         .validator_index
-        .and_then(|index| handler.validation.param_validators.get(index))
+        .and_then(|index| validators.get(index))
         .and_then(|validator| maybe_validate_with_kernel(py, validator, raw));
     match kernel {
         Some(KernelOutcome::Valid(value)) => return Ok(Some(value.into_bound(py))),
@@ -148,16 +157,16 @@ fn apply_python_document<'py>(
 
 fn apply_json_body<'py>(
     py: Python<'py>,
-    handler: &RouteHandler,
+    reader: BodyReader<'_>,
     params: &[&ParsedParameter],
     body: JsonBody<'_>,
     kwargs: &mut CallArgs,
     errors: &mut Errors<'py>,
 ) -> PyResult<()> {
-    if !handler.payload.body_embed {
+    if !reader.rules.embed {
         let param = params[0];
         let value = match body {
-            JsonBody::Json(raw) => single_json_body(py, handler, param, raw, errors)?,
+            JsonBody::Json(raw) => single_json_body(py, reader.validators, param, raw, errors)?,
             JsonBody::Bytes(raw) => resolve(
                 py,
                 param,
@@ -205,16 +214,16 @@ fn apply_json_body<'py>(
 
 pub(super) fn received_body<'py>(
     py: Python<'py>,
-    handler: &RouteHandler,
+    rules: BodyRules,
     payload: Option<&BodyPayload>,
     headers: &HeaderMap,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if handler.payload.body_is_form {
+    if rules.form {
         let dict = PyDict::new(py);
         form_dict(py, form_fields(payload), |_| false, &dict)?;
         return Ok(Some(dict.into_any()));
     }
-    Ok(match json_body(handler, payload, headers) {
+    Ok(match json_body(rules, payload, headers) {
         JsonBody::Absent => None,
         JsonBody::Bytes(raw) => Some(PyBytes::new(py, raw).into_any()),
         JsonBody::Json(raw) => Some(json_document(py, raw)?.1),
@@ -238,9 +247,55 @@ pub(super) fn apply_body<'py>(
     if params.is_empty() {
         return Ok(());
     }
-    if handler.payload.body_is_form {
-        return apply_form_body(py, handler, &params, form_fields(payload), kwargs, errors);
+    let reader = BodyReader {
+        rules: handler.payload.body,
+        validators: &handler.validation.param_validators,
+    };
+    read_body(py, &params, reader, payload, headers, kwargs, errors)
+}
+
+/// Sets the values of the body fields of a dependency, read from the one request body with the rules of its route.
+/// Like FastAPI's `request_body_to_args` for one dependency, the fields are also embedded when they alone need it.
+pub fn apply_dependency_body<'py>(
+    py: Python<'py>,
+    fields: &BodyFields,
+    input: &RequestInput<'_>,
+    kwargs: &mut CallArgs,
+    errors: &mut Errors<'py>,
+) -> PyResult<()> {
+    let view = input.body;
+    let reader = BodyReader {
+        rules: BodyRules {
+            embed: view.rules.embed || fields.embed,
+            ..view.rules
+        },
+        validators: &[],
+    };
+    let params: SmallVec<[&ParsedParameter; 4]> = fields.params.iter().collect();
+    read_body(
+        py,
+        &params,
+        reader,
+        view.payload,
+        input.headers,
+        kwargs,
+        errors,
+    )
+}
+
+fn read_body<'py>(
+    py: Python<'py>,
+    params: &[&ParsedParameter],
+    reader: BodyReader<'_>,
+    payload: Option<&BodyPayload>,
+    headers: &HeaderMap,
+    kwargs: &mut CallArgs,
+    errors: &mut Errors<'py>,
+) -> PyResult<()> {
+    if reader.rules.form {
+        let fields = form_fields(payload);
+        return apply_form_body(py, reader.rules.embed, params, fields, kwargs, errors);
     }
-    let body = json_body(handler, payload, headers);
-    apply_json_body(py, handler, &params, body, kwargs, errors)
+    let body = json_body(reader.rules, payload, headers);
+    apply_json_body(py, reader, params, body, kwargs, errors)
 }

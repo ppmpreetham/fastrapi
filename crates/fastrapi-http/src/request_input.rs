@@ -7,6 +7,7 @@ use axum::extract::ConnectInfo;
 use axum::http::header::COOKIE;
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue};
 use cookie::Cookie;
+use fastrapi_core::body::BodyView;
 use fastrapi_core::connection::PeerAddrs;
 use fastrapi_runtime::py_bridge::EventLoop;
 use parking_lot::Mutex;
@@ -63,6 +64,8 @@ pub struct RequestInput<'a> {
     pub cookies: OnceLock<SmallVec<[(&'a str, &'a str); 8]>>,
     pub server: Option<EventLoop>,
     pub background: OnceLock<Py<PyBackgroundTasks>>,
+    /// the request body, which only the routes that run dependencies set.
+    pub body: BodyView<'a>,
 }
 
 impl<'a> RequestInput<'a> {
@@ -85,6 +88,7 @@ impl<'a> RequestInput<'a> {
             cookies: OnceLock::new(),
             server,
             background: OnceLock::new(),
+            body: BodyView::default(),
         }
     }
 

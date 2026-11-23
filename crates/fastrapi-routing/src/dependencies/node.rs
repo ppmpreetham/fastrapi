@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
+use std::{mem, slice};
 
 fastrapi_pyutil::cached_py_import!(CONTEXT_MANAGER, "contextlib", "contextmanager");
 fastrapi_pyutil::cached_py_import!(ASYNC_CONTEXT_MANAGER, "contextlib", "asynccontextmanager");
@@ -54,10 +55,20 @@ impl CacheKey {
     }
 }
 
+/// The body fields that one dependency declares. The route reads them from its one request body.
+#[derive(Clone, Debug)]
+pub struct BodyFields {
+    pub params: Box<[ParsedParameter]>,
+    /// whether these fields alone go in an object, as FastAPI's `_should_embed_body_fields` of one dependency.
+    pub embed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum InjectionType {
     Dependency(usize),
     Parameter(Box<ParsedParameter>),
+    /// all the body fields of the node. Its argument name is the name of the first field, and each field sets its own argument.
+    Body(Box<BodyFields>),
     Request,
     Response,
     SecurityScopes,
@@ -91,6 +102,27 @@ pub struct DependencyNode {
 }
 
 impl DependencyNode {
+    /// The request parameters of this node: its own parameters and its body fields.
+    pub fn parameters(&self) -> impl Iterator<Item = &ParsedParameter> {
+        self.injection_plan
+            .iter()
+            .flat_map(|(_, injection)| match injection {
+                InjectionType::Parameter(param) => slice::from_ref(param.as_ref()),
+                InjectionType::Body(fields) => &fields.params[..],
+                _ => &[],
+            })
+    }
+
+    /// The body fields of this node, if it declares any.
+    fn body_fields(&self) -> Option<&BodyFields> {
+        self.injection_plan
+            .iter()
+            .find_map(|(_, injection)| match injection {
+                InjectionType::Body(fields) => Some(fields.as_ref()),
+                _ => None,
+            })
+    }
+
     pub(super) fn context_factory<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
         if self.context_factory.get().is_none() {
             let decorator = if self.is_async_generator {
@@ -112,5 +144,39 @@ impl DependencyNode {
     #[must_use]
     pub const fn is_sync_callable(&self) -> bool {
         !self.is_async && !self.is_async_generator
+    }
+}
+
+/// The body fields of the dependencies of a route: the fields of each node before those of its sub-dependencies,
+/// in the order of FastAPI's `_get_flat_body_params`. A node that two parents share gives its fields once.
+#[must_use]
+pub fn dependency_body_fields(plan: &[DependencyNode]) -> Vec<&ParsedParameter> {
+    let mut fields = Vec::new();
+    let mut seen = vec![false; plan.len()];
+    for node in plan.iter().filter(|node| node.is_top_level) {
+        collect_body_fields(plan, node.index, &mut seen, &mut fields);
+    }
+    fields
+}
+
+fn collect_body_fields<'a>(
+    plan: &'a [DependencyNode],
+    index: usize,
+    seen: &mut [bool],
+    fields: &mut Vec<&'a ParsedParameter>,
+) {
+    if mem::replace(&mut seen[index], true) {
+        return;
+    }
+    let node = &plan[index];
+    fields.extend(
+        node.body_fields()
+            .into_iter()
+            .flat_map(|body| body.params.iter()),
+    );
+    for (_, injection) in &node.injection_plan {
+        if let InjectionType::Dependency(child) = injection {
+            collect_body_fields(plan, *child, seen, fields);
+        }
     }
 }

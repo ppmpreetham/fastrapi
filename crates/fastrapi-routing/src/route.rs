@@ -1,9 +1,10 @@
 //! Data types that describe a route after the analysis.
 //! These types hold the parsed parameters, the validators, the execution plan, and the route entries for HTTP and WebSocket routes.
 
-use crate::dependencies::{DependencyNode, InjectionType, OverrideCache};
+use crate::dependencies::{DependencyNode, InjectionType, OverrideCache, dependency_body_fields};
 use crate::kernel_params::ParamKernel;
 use crate::kernel_validation::KernelFastPath;
+use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::{ParameterConstraints, ParameterSource};
 use fastrapi_core::security::RouteSecurityRequirement;
@@ -94,6 +95,40 @@ pub struct ParsedParameter {
     pub validator_index: Option<usize>,
 }
 
+impl ParsedParameter {
+    /// The model of a form parameter that is not embedded, as FastAPI's `_get_form_models`.
+    #[must_use]
+    pub fn form_model(&self) -> Option<&ParamModel> {
+        self.model
+            .as_deref()
+            .filter(|_| self.is_form && !self.embed)
+    }
+}
+
+/// Whether body fields go in an object with one key for each field, as FastAPI's `_should_embed_body_fields`.
+/// Two dependencies can declare the same field, so the fields count by name.
+#[must_use]
+pub fn embeds_body_fields(fields: &[&ParsedParameter]) -> bool {
+    let Some((first, rest)) = fields.split_first() else {
+        return false;
+    };
+    if rest.iter().any(|field| field.name != first.name) {
+        return true;
+    }
+    let first_model = first.form_model();
+    // dependencies can use the same parameter name for different form models.
+    if let Some(model) = first_model
+        && rest.iter().any(|field| {
+            field
+                .form_model()
+                .is_none_or(|other| !other.annotation.is(&model.annotation))
+        })
+    {
+        return true;
+    }
+    first.embed || (first.is_form && !first.is_pydantic_model && first_model.is_none())
+}
+
 #[derive(Clone)]
 pub struct PydanticValidator {
     pub name: String,
@@ -141,9 +176,9 @@ pub struct PayloadSpec {
     pub dependency_overrides: Option<Py<PyAny>>,
     pub body_param_names: Vec<Py<PyString>>,
     pub body_param_indices: SmallVec<[usize; 4]>,
-    pub body_embed: bool,
-    pub body_is_form: bool,
-    pub strict_content_type: Option<bool>,
+    pub body: BodyRules,
+    /// whether a dependency declares a body field, so the body is read for it.
+    pub dependency_reads_body: bool,
     pub request_param_indices: SmallVec<[usize; 8]>,
     pub needs_body: bool,
     pub override_cache: OverrideCache,
@@ -169,6 +204,28 @@ impl PayloadSpec {
             .iter()
             .any(|node| node.is_async || node.is_async_generator);
         self.all_deps_sync = deps.iter().all(DependencyNode::is_sync_callable);
+        self.refresh_body_rules();
+    }
+
+    /// The body fields of the endpoint, then those of its dependencies, as FastAPI's `_get_flat_body_params`.
+    #[must_use]
+    pub fn flat_body_params(&self) -> Vec<&ParsedParameter> {
+        self.body_param_indices
+            .iter()
+            .map(|&index| &self.parsed_params[index])
+            .chain(dependency_body_fields(&self.dependencies))
+            .collect()
+    }
+
+    /// Sets the body rules from all the body fields of the route, as FastAPI does when it adds the route.
+    fn refresh_body_rules(&mut self) {
+        let fields = self.flat_body_params();
+        let embed = embeds_body_fields(&fields);
+        let form = fields.iter().any(|field| field.is_form);
+        let dependency_reads_body = fields.len() > self.body_param_indices.len();
+        self.body.embed = embed;
+        self.body.form = form;
+        self.dependency_reads_body = dependency_reads_body;
     }
 }
 
@@ -242,6 +299,7 @@ pub enum ExecutionMode {
 impl RouteHandler {
     pub fn assign_execution_mode(&mut self) {
         self.payload.needs_body = !self.payload.body_param_indices.is_empty()
+            || self.payload.dependency_reads_body
             || self.payload.request_param.is_some()
             || self.payload.dependency_needs_request;
         let payload = &self.payload;
