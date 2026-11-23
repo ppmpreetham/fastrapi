@@ -2,10 +2,12 @@
 //! It applies the prefixes and the dependencies of the parent routers to each route.
 
 use super::init::{merge_tags, security_requirements};
+use super::router::SubRouterMount;
 use super::router::collect_router_routes;
 use crate::ffi::decorators::PyAPIRouter;
 use crate::ffi::openapi::add_route_objects;
 use fastrapi_core::path::{extract_path_param_names, join_path};
+use fastrapi_core::security::RouteSecurityRequirement;
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_openapi::document::deep_merge_json;
 use fastrapi_openapi::paths::parse_callbacks_to_json;
@@ -216,21 +218,179 @@ impl PyAPIRouter {
     }
 }
 
-type ChainDependencies = Vec<Py<pyo3::PyAny>>;
+type ChainDependencies = Vec<Py<PyAny>>;
+type ChainCache = HashMap<Vec<String>, Vec<DependencyNode>>;
 
+/// A router on the walk of the tree, with the settings that its parent routers give.
 #[must_use]
 struct Level {
     router: PyAPIRouter,
     prefix: String,
     tags: Vec<String>,
     dependencies: ChainDependencies,
-    unique_id: Option<Py<pyo3::PyAny>>,
-    responses: Option<Py<pyo3::PyAny>>,
+    unique_id: Option<Py<PyAny>>,
+    responses: Option<Py<PyAny>>,
     callbacks: Option<JsonValue>,
     include_in_schema: bool,
     deprecated: bool,
-    response_class: Option<Py<pyo3::PyAny>>,
+    response_class: Option<Py<PyAny>>,
     strict_content_type: Option<bool>,
+}
+
+impl Level {
+    fn root(router: &PyAPIRouter) -> Self {
+        Self {
+            router: router.clone(),
+            prefix: String::new(),
+            tags: Vec::new(),
+            dependencies: ChainDependencies::new(),
+            unique_id: None,
+            responses: None,
+            callbacks: None,
+            include_in_schema: true,
+            deprecated: false,
+            response_class: None,
+            strict_content_type: None,
+        }
+    }
+}
+
+/// A level together with the settings of its own router.
+struct Scope<'a> {
+    level: &'a Level,
+    full_prefix: String,
+    tags: Vec<String>,
+    responses: Option<Py<PyAny>>,
+    strict_content_type: Option<bool>,
+    chain_security: Vec<RouteSecurityRequirement>,
+}
+
+impl<'a> Scope<'a> {
+    fn enter(
+        py: Python<'_>,
+        level: &'a mut Level,
+        freeze: bool,
+        chain_cache: &mut ChainCache,
+    ) -> PyResult<Self> {
+        let responses = merge_responses(
+            py,
+            &[level.responses.as_ref(), level.router.responses.as_ref()],
+        );
+        if freeze {
+            level.router.mark_frozen();
+        }
+        let tags = merge_tags(take(&mut level.tags), &level.router.tags);
+        let level = &*level;
+        // the routes and the includes of the router copied its dependencies at registration.
+        let chain_security = if level.dependencies.is_empty() {
+            Vec::new()
+        } else {
+            security_requirements(
+                py,
+                chain_nodes(py, &level.dependencies, Vec::new(), chain_cache)?,
+            )
+        };
+        Ok(Self {
+            level,
+            full_prefix: join_path(&level.prefix, &level.router.prefix),
+            tags,
+            responses,
+            strict_content_type: level
+                .router
+                .strict_content_type
+                .or(level.strict_content_type),
+            chain_security,
+        })
+    }
+
+    /// A route of the router, with the settings of the parent routers applied.
+    fn route(
+        &self,
+        py: Python<'_>,
+        mut entry: RouteEntry,
+        chain_cache: &mut ChainCache,
+    ) -> PyResult<RouteEntry> {
+        let level = self.level;
+        entry.tags = merge_tags(self.tags.clone(), entry.tags);
+        entry.path = join_path(&self.full_prefix, &entry.path);
+        entry.responses = merge_responses(py, &[self.responses.as_ref(), entry.responses.as_ref()]);
+        if entry.generate_unique_id_function.is_none() {
+            entry.generate_unique_id_function = level
+                .unique_id
+                .as_ref()
+                .map(|function| function.clone_ref(py));
+        }
+        entry.include_in_schema &= level.include_in_schema;
+        if level.deprecated {
+            entry.deprecated = Some(true);
+        }
+        entry.callbacks = merge_callbacks(level.callbacks.as_ref(), entry.callbacks.as_ref());
+        if !entry.explicit_response_class
+            && let Some(class) = &level.response_class
+        {
+            entry.handler = with_response_class(py, &entry.handler, class);
+            entry.explicit_response_class = true;
+        }
+
+        if entry.handler.payload.strict_content_type.is_none()
+            && let Some(strict) = self.strict_content_type
+        {
+            entry.handler = with_strict_content_type(&entry.handler, strict);
+        }
+
+        if !level.dependencies.is_empty() {
+            entry.handler =
+                prepend_chain_dependencies(py, &entry.handler, &level.dependencies, chain_cache)?;
+            let mut security = self.chain_security.clone();
+            security.append(&mut entry.security);
+            entry.security = security;
+        }
+        Ok(entry)
+    }
+
+    /// The level of a router that the router of this level includes.
+    fn child(&self, py: Python<'_>, sub: SubRouterMount) -> PyResult<Level> {
+        let level = self.level;
+        let router = &level.router;
+        let sub_router = sub.router.bind(py).borrow().clone();
+
+        let mut sub_deps = level.dependencies.clone();
+        sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
+
+        let sub_callbacks = sub
+            .callbacks
+            .as_ref()
+            .map(|callbacks| parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes))
+            .transpose()?
+            .flatten();
+        Ok(Level {
+            router: sub_router,
+            prefix: join_path(&self.full_prefix, &sub.prefix),
+            tags: merge_tags(self.tags.clone(), sub.tags),
+            dependencies: sub_deps,
+            unique_id: sub
+                .generate_unique_id_function
+                .as_ref()
+                .or(router.generate_unique_id_function.as_ref())
+                .or(level.unique_id.as_ref())
+                .map(|function| function.clone_ref(py)),
+            responses: merge_responses(py, &[self.responses.as_ref(), sub.responses.as_ref()]),
+            callbacks: merge_callbacks(level.callbacks.as_ref(), sub_callbacks.as_ref()),
+            include_in_schema: level.include_in_schema
+                && router.include_in_schema
+                && sub.include_in_schema,
+            deprecated: level.deprecated
+                || sub.deprecated == Some(true)
+                || router.deprecated == Some(true),
+            response_class: sub
+                .default_response_class
+                .as_ref()
+                .or(router.default_response_class.as_ref())
+                .or(level.response_class.as_ref())
+                .map(|class| class.clone_ref(py)),
+            strict_content_type: self.strict_content_type,
+        })
+    }
 }
 
 fn with_strict_content_type(handler: &Arc<RouteHandler>, strict: bool) -> Arc<RouteHandler> {
@@ -250,7 +410,7 @@ pub(crate) fn response_class_type(py: Python<'_>, class: &Bound<'_, PyAny>) -> R
 fn with_response_class(
     py: Python<'_>,
     handler: &Arc<RouteHandler>,
-    class: &Py<pyo3::PyAny>,
+    class: &Py<PyAny>,
 ) -> Arc<RouteHandler> {
     let mut updated = (**handler).clone();
     updated.response.response_type = response_class_type(py, class.bind(py));
@@ -300,103 +460,32 @@ pub fn flatten_router(
     let mut ws_routes = Vec::new();
 
     let mut stack = Vec::with_capacity(16);
-    stack.push(Level {
-        router: root.clone(),
-        prefix: String::new(),
-        tags: Vec::new(),
-        dependencies: ChainDependencies::new(),
-        unique_id: None,
-        responses: None,
-        callbacks: None,
-        include_in_schema: true,
-        deprecated: false,
-        response_class: None,
-        strict_content_type: None,
-    });
+    stack.push(Level::root(root));
 
-    while let Some(level) = stack.pop() {
-        let router = level.router;
-        let level_responses =
-            merge_responses(py, &[level.responses.as_ref(), router.responses.as_ref()]);
-        if freeze {
-            router.mark_frozen();
-        }
+    while let Some(mut level) = stack.pop() {
+        let mut chain_cache = ChainCache::new();
+        let scope = Scope::enter(py, &mut level, freeze, &mut chain_cache)?;
+        let router = &scope.level.router;
+        let chain_deps = &scope.level.dependencies;
 
-        let full_prefix = join_path(&level.prefix, &router.prefix);
-        let strict_content_type = router.strict_content_type.or(level.strict_content_type);
-
-        let merged_tags = merge_tags(level.tags, &router.tags);
-
-        // the routes and the includes of the router copied its dependencies at registration.
-        let chain_deps = level.dependencies;
-
-        let mut chain_cache: HashMap<Vec<String>, Vec<DependencyNode>> = HashMap::new();
-        let chain_security = if chain_deps.is_empty() {
-            Vec::new()
-        } else {
-            security_requirements(
-                py,
-                chain_nodes(py, &chain_deps, Vec::new(), &mut chain_cache)?,
-            )
-        };
         let route_entries = router.route_entries.lock().clone();
         routes.reserve(route_entries.len());
         let low_priority_entries = router.low_priority_entries(py)?;
-        let entries = route_entries
-            .into_iter()
-            .map(|entry| (entry, false))
-            .chain(low_priority_entries.into_iter().map(|entry| (entry, true)));
-        for (mut entry, low_priority) in entries {
-            entry.tags = merge_tags(merged_tags.clone(), entry.tags);
-            entry.path = join_path(&full_prefix, &entry.path);
-            entry.responses =
-                merge_responses(py, &[level_responses.as_ref(), entry.responses.as_ref()]);
-            if entry.generate_unique_id_function.is_none() {
-                entry.generate_unique_id_function = level
-                    .unique_id
-                    .as_ref()
-                    .map(|function| function.clone_ref(py));
-            }
-            entry.include_in_schema &= level.include_in_schema;
-            if level.deprecated {
-                entry.deprecated = Some(true);
-            }
-            entry.callbacks = merge_callbacks(level.callbacks.as_ref(), entry.callbacks.as_ref());
-            if !entry.explicit_response_class
-                && let Some(class) = &level.response_class
-            {
-                entry.handler = with_response_class(py, &entry.handler, class);
-                entry.explicit_response_class = true;
-            }
-
-            if entry.handler.payload.strict_content_type.is_none()
-                && let Some(strict) = strict_content_type
-            {
-                entry.handler = with_strict_content_type(&entry.handler, strict);
-            }
-
-            if !chain_deps.is_empty() {
-                entry.handler =
-                    prepend_chain_dependencies(py, &entry.handler, &chain_deps, &mut chain_cache)?;
-                let mut security = chain_security.clone();
-                security.append(&mut entry.security);
-                entry.security = security;
-            }
-            if low_priority {
-                low_priority_routes.push(entry);
-            } else {
-                routes.push(entry);
-            }
+        for entry in route_entries {
+            routes.push(scope.route(py, entry, &mut chain_cache)?);
+        }
+        for entry in low_priority_entries {
+            low_priority_routes.push(scope.route(py, entry, &mut chain_cache)?);
         }
 
         let ws_entries = router.websocket_entries.lock().clone();
         let ws_chain: &[DependencyNode] = if chain_deps.is_empty() || ws_entries.is_empty() {
             &[]
         } else {
-            chain_nodes(py, &chain_deps, Vec::new(), &mut chain_cache)?
+            chain_nodes(py, chain_deps, Vec::new(), &mut chain_cache)?
         };
         ws_routes.extend(ws_entries.into_iter().map(|mut ws| {
-            ws.path = join_path(&full_prefix, &ws.path);
+            ws.path = join_path(&scope.full_prefix, &ws.path);
             if !ws_chain.is_empty() {
                 ws.deps = merge_dependencies(ws_chain.to_vec(), ws.deps.into_vec()).into();
             }
@@ -405,46 +494,7 @@ pub fn flatten_router(
 
         let subs = router.sub_routers.lock().clone();
         for sub in subs {
-            let sub_router = sub.router.bind(py).borrow().clone();
-
-            let mut sub_deps = chain_deps.clone();
-            sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
-
-            let sub_callbacks = sub
-                .callbacks
-                .as_ref()
-                .map(|callbacks| {
-                    parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes)
-                })
-                .transpose()?
-                .flatten();
-            stack.push(Level {
-                router: sub_router,
-                prefix: join_path(&full_prefix, &sub.prefix),
-                tags: merge_tags(merged_tags.clone(), sub.tags),
-                dependencies: sub_deps,
-                unique_id: sub
-                    .generate_unique_id_function
-                    .as_ref()
-                    .or(router.generate_unique_id_function.as_ref())
-                    .or(level.unique_id.as_ref())
-                    .map(|function| function.clone_ref(py)),
-                responses: merge_responses(py, &[level_responses.as_ref(), sub.responses.as_ref()]),
-                callbacks: merge_callbacks(level.callbacks.as_ref(), sub_callbacks.as_ref()),
-                include_in_schema: level.include_in_schema
-                    && router.include_in_schema
-                    && sub.include_in_schema,
-                deprecated: level.deprecated
-                    || sub.deprecated == Some(true)
-                    || router.deprecated == Some(true),
-                response_class: sub
-                    .default_response_class
-                    .as_ref()
-                    .or(router.default_response_class.as_ref())
-                    .or(level.response_class.as_ref())
-                    .map(|class| class.clone_ref(py)),
-                strict_content_type,
-            });
+            stack.push(scope.child(py, sub)?);
         }
     }
 
@@ -455,7 +505,7 @@ pub fn flatten_router(
 
 fn chain_nodes<'c>(
     py: Python<'_>,
-    chain: &[Py<pyo3::PyAny>],
+    chain: &[Py<PyAny>],
     path_param_names: Vec<String>,
     cache: &'c mut HashMap<Vec<String>, Vec<DependencyNode>>,
 ) -> PyResult<&'c [DependencyNode]> {
@@ -472,7 +522,7 @@ fn chain_nodes<'c>(
 fn prepend_chain_dependencies(
     py: Python<'_>,
     handler: &Arc<RouteHandler>,
-    chain: &[Py<pyo3::PyAny>],
+    chain: &[Py<PyAny>],
     cache: &mut HashMap<Vec<String>, Vec<DependencyNode>>,
 ) -> PyResult<Arc<RouteHandler>> {
     let path_param_names: Vec<String> = handler

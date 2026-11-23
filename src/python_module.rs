@@ -2,8 +2,25 @@
 //! This module exports the Python classes and functions and builds the submodules.
 //! It also adds the submodules to `sys.modules`, thus Python can import them by name.
 
+use crate::engine::config::FastrAPI;
+use crate::ffi::compat::{
+    TEST_CLIENT, add_lazy_attributes, py_helpers, register_types, register_virtual_bases,
+};
+use crate::ffi::decorators::api_router_type;
+use fastrapi_http::background::background_tasks_type;
+use fastrapi_http::exceptions::{
+    PyWebSocketDisconnect, exceptions_module, websocket_exception_type,
+};
+use fastrapi_http::form_data::PyFormData;
+use fastrapi_http::request::{PyHTTPConnection, PyRequest};
+use fastrapi_http::responses::PyResponse;
+use fastrapi_http::templating::PyJinja2Templates;
+use fastrapi_http::upload_file::upload_file_type;
+use fastrapi_http::websocket::PyWebSocket;
+use fastrapi_pyutil::imports::register_module;
+use fastrapi_routing::params::{PyDepends, PySecurity, params_module};
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyString};
+use pyo3::types::{PyList, PyModule, PyString};
 use std::collections::HashSet;
 
 fn register_asyncio_alias(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -11,7 +28,7 @@ fn register_asyncio_alias(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let asyncio = py.import("asyncio")?;
     m.add("asyncio", &asyncio)?;
 
-    fastrapi_pyutil::imports::register_module(py, "fastrapi.asyncio", &asyncio)
+    register_module(py, "fastrapi.asyncio", &asyncio)
 }
 
 /// Adds Starlette's `Middleware` and `BaseHTTPMiddleware` classes to `m`.
@@ -76,10 +93,130 @@ fn register_submodules_in_sys_modules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// Adds the classes and the attributes of the top-level module.
+fn add_core_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.setattr("__package__", "fastrapi")?;
+    m.add("BackgroundTasks", background_tasks_type(py)?)?;
+    m.add("APIRouter", api_router_type(py)?)?;
+    m.add("UploadFile", upload_file_type(py)?)?;
+    m.setattr("__path__", PyList::empty(py))?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    let app = py.get_type::<FastrAPI>();
+    app.setattr("__call__", py_helpers(py)?.getattr("asgi_call")?)?;
+    m.add("FastAPI", app)?;
+    m.add("Response", py.get_type::<PyResponse>())
+}
+
+/// Registers the fastrapi classes as virtual subclasses of the Starlette classes.
+fn register_starlette_bases(py: Python<'_>) -> PyResult<()> {
+    register_virtual_bases(
+        py,
+        &[
+            (
+                "starlette.requests",
+                "HTTPConnection",
+                py.get_type::<PyHTTPConnection>(),
+            ),
+            ("starlette.requests", "Request", py.get_type::<PyRequest>()),
+            (
+                "starlette.websockets",
+                "WebSocket",
+                py.get_type::<PyWebSocket>(),
+            ),
+            (
+                "starlette.datastructures",
+                "FormData",
+                py.get_type::<PyFormData>(),
+            ),
+        ],
+    )
+}
+
+/// Adds the `templating`, `testclient`, `applications`, `websockets`, `logger` and `types` submodules.
+fn add_plain_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("Jinja2Templates", py.get_type::<PyJinja2Templates>())?;
+    let templating = PyModule::new(py, "templating")?;
+    templating.add_class::<PyJinja2Templates>()?;
+    m.add_submodule(&templating)?;
+    let testclient = PyModule::new(py, "testclient")?;
+    add_lazy_attributes(&testclient, &[TEST_CLIENT])?;
+    m.add_submodule(&testclient)?;
+
+    let applications = PyModule::new(py, "applications")?;
+    applications.add("FastAPI", py.get_type::<FastrAPI>())?;
+    applications.add(
+        "AppType",
+        py.import("typing")?
+            .getattr("TypeVar")?
+            .call1(("AppType",))?,
+    )?;
+    m.add_submodule(&applications)?;
+    let websockets = PyModule::new(py, "websockets")?;
+    websockets.add("WebSocket", py.get_type::<PyWebSocket>())?;
+    websockets.add(
+        "WebSocketDisconnect",
+        py.get_type::<PyWebSocketDisconnect>(),
+    )?;
+    add_websocket_state(&websockets)?;
+    m.add_submodule(&websockets)?;
+    let logger = PyModule::new(py, "logger")?;
+    logger.add(
+        "logger",
+        py.import("logging")?
+            .getattr("getLogger")?
+            .call1(("fastapi",))?,
+    )?;
+    m.add_submodule(&logger)?;
+    let types = PyModule::new(py, "types")?;
+    register_types(&types)?;
+    m.add_submodule(&types)
+}
+
+/// Adds the `middleware.asyncexitstack` submodule.
+fn add_asyncexitstack_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let middleware_exit = PyModule::new(py, "asyncexitstack")?;
+    let exit_stack_middleware = py_helpers(py)?.getattr("AsyncExitStackMiddleware")?;
+    exit_stack_middleware.setattr("__module__", "fastrapi.middleware.asyncexitstack")?;
+    middleware_exit.add("AsyncExitStackMiddleware", exit_stack_middleware)?;
+    register_module(py, "fastrapi.middleware.asyncexitstack", &middleware_exit)?;
+    m.getattr("middleware")?
+        .setattr("__path__", PyList::empty(py))?;
+    m.getattr("middleware")?
+        .setattr("asyncexitstack", &middleware_exit)
+}
+
+/// Adds the `params` and `exceptions` submodules, and their top-level names.
+fn add_params_and_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let params = params_module(py)?;
+    params.add("Depends", py.get_type::<PyDepends>())?;
+    params.add("Security", py.get_type::<PySecurity>())?;
+    for name in ["Query", "Path", "Header", "Cookie", "Body", "Form", "File"] {
+        m.add(name, params.getattr(name)?)?;
+    }
+    m.add("params", params)?;
+    let exceptions = exceptions_module(py)?;
+    m.add("exceptions", exceptions)?;
+    m.add("HTTPException", exceptions.getattr("HTTPException")?)?;
+    m.add("WebSocketException", websocket_exception_type(py)?)
+}
+
 #[pymodule(gil_used = false)]
 mod fastrapi {
     use pyo3::prelude::*;
-    use pyo3::types::{PyList, PyModule};
+    use pyo3::types::PyModule;
+
+    use super::{
+        add_asyncexitstack_module, add_core_classes, add_params_and_exceptions,
+        add_plain_submodules, add_starlette_middleware, register_asyncio_alias,
+        register_starlette_bases, register_submodules_in_sys_modules,
+    };
+    use crate::ffi::compat::{TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes};
+    use crate::ffi::routing::register as register_routing;
+    use fastrapi_http::exceptions::exception_handlers_module;
 
     #[pymodule_export]
     use crate::engine::config::FastrAPI;
@@ -451,139 +588,19 @@ mod fastrapi {
 
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        use crate::ffi::routing;
-        use fastrapi_http::exceptions::{PyWebSocketDisconnect, websocket_exception_type};
-        use fastrapi_http::responses::PyResponse;
-        use fastrapi_http::templating::PyJinja2Templates;
-        use fastrapi_http::websocket::PyWebSocket;
-
         let py = m.py();
-        m.setattr("__package__", "fastrapi")?;
-        m.add(
-            "BackgroundTasks",
-            fastrapi_http::background::background_tasks_type(py)?,
-        )?;
-        m.add("APIRouter", crate::ffi::decorators::api_router_type(py)?)?;
-        m.add(
-            "UploadFile",
-            fastrapi_http::upload_file::upload_file_type(py)?,
-        )?;
-        m.setattr("__path__", PyList::empty(py))?;
-        m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-        let app = py.get_type::<crate::engine::config::FastrAPI>();
-        app.setattr(
-            "__call__",
-            crate::ffi::compat::py_helpers(py)?.getattr("asgi_call")?,
-        )?;
-        m.add("FastAPI", app)?;
-        m.add("Response", py.get_type::<PyResponse>())?;
-        crate::ffi::compat::register_virtual_bases(
-            py,
-            &[
-                (
-                    "starlette.requests",
-                    "HTTPConnection",
-                    py.get_type::<fastrapi_http::request::PyHTTPConnection>(),
-                ),
-                (
-                    "starlette.requests",
-                    "Request",
-                    py.get_type::<fastrapi_http::request::PyRequest>(),
-                ),
-                (
-                    "starlette.websockets",
-                    "WebSocket",
-                    py.get_type::<PyWebSocket>(),
-                ),
-                (
-                    "starlette.datastructures",
-                    "FormData",
-                    py.get_type::<fastrapi_http::form_data::PyFormData>(),
-                ),
-            ],
-        )?;
-        super::add_starlette_middleware(m)?;
-        crate::ffi::compat::add_lazy_attributes(
-            m,
-            &[
-                crate::ffi::compat::WSGI_MIDDLEWARE,
-                crate::ffi::compat::TEST_CLIENT,
-            ],
-        )?;
-
-        m.add("Jinja2Templates", py.get_type::<PyJinja2Templates>())?;
-        let templating = PyModule::new(py, "templating")?;
-        templating.add_class::<PyJinja2Templates>()?;
-        m.add_submodule(&templating)?;
-        let testclient = PyModule::new(py, "testclient")?;
-        crate::ffi::compat::add_lazy_attributes(&testclient, &[crate::ffi::compat::TEST_CLIENT])?;
-        m.add_submodule(&testclient)?;
-
-        let applications = PyModule::new(py, "applications")?;
-        applications.add("FastAPI", py.get_type::<crate::engine::config::FastrAPI>())?;
-        applications.add(
-            "AppType",
-            py.import("typing")?
-                .getattr("TypeVar")?
-                .call1(("AppType",))?,
-        )?;
-        m.add_submodule(&applications)?;
-        let websockets = PyModule::new(py, "websockets")?;
-        websockets.add("WebSocket", py.get_type::<PyWebSocket>())?;
-        websockets.add(
-            "WebSocketDisconnect",
-            py.get_type::<PyWebSocketDisconnect>(),
-        )?;
-        super::add_websocket_state(&websockets)?;
-        m.add_submodule(&websockets)?;
-        let logger = PyModule::new(py, "logger")?;
-        logger.add(
-            "logger",
-            py.import("logging")?
-                .getattr("getLogger")?
-                .call1(("fastapi",))?,
-        )?;
-        m.add_submodule(&logger)?;
-        let types = PyModule::new(py, "types")?;
-        crate::ffi::compat::register_types(&types)?;
-        m.add_submodule(&types)?;
-        let middleware_exit = PyModule::new(py, "asyncexitstack")?;
-        let exit_stack_middleware =
-            crate::ffi::compat::py_helpers(py)?.getattr("AsyncExitStackMiddleware")?;
-        exit_stack_middleware.setattr("__module__", "fastrapi.middleware.asyncexitstack")?;
-        middleware_exit.add("AsyncExitStackMiddleware", exit_stack_middleware)?;
-        fastrapi_pyutil::imports::register_module(
-            py,
-            "fastrapi.middleware.asyncexitstack",
-            &middleware_exit,
-        )?;
-        m.getattr("middleware")?
-            .setattr("__path__", PyList::empty(py))?;
-        m.getattr("middleware")?
-            .setattr("asyncexitstack", &middleware_exit)?;
-
-        let params = fastrapi_routing::params::params_module(py)?;
-        params.add(
-            "Depends",
-            py.get_type::<fastrapi_routing::params::PyDepends>(),
-        )?;
-        params.add(
-            "Security",
-            py.get_type::<fastrapi_routing::params::PySecurity>(),
-        )?;
-        for name in ["Query", "Path", "Header", "Cookie", "Body", "Form", "File"] {
-            m.add(name, params.getattr(name)?)?;
-        }
-        m.add("params", params)?;
-        let exceptions = fastrapi_http::exceptions::exceptions_module(py)?;
-        m.add("exceptions", exceptions)?;
-        m.add("HTTPException", exceptions.getattr("HTTPException")?)?;
-        m.add("WebSocketException", websocket_exception_type(py)?)?;
+        add_core_classes(m)?;
+        register_starlette_bases(py)?;
+        add_starlette_middleware(m)?;
+        add_lazy_attributes(m, &[WSGI_MIDDLEWARE, TEST_CLIENT])?;
+        add_plain_submodules(m)?;
+        add_asyncexitstack_module(m)?;
+        add_params_and_exceptions(m)?;
         create_status_submodule(m)?;
         openapi::register(m)?;
         register_pydantic_integration(m)?;
-        super::register_asyncio_alias(m)?;
-        routing::register(m)?;
+        register_asyncio_alias(m)?;
+        register_routing(m)?;
         encoders::register(m)?;
         register_compat_modules(m)?;
         m.add_function(wrap_pyfunction!(kernel_validation_count, m)?)?;
@@ -591,11 +608,8 @@ mod fastrapi {
         encoders::register(&encoders)?;
         encoders::register_tables(&encoders)?;
         m.add("encoders", encoders)?;
-        super::register_submodules_in_sys_modules(m)?;
-        m.add(
-            "exception_handlers",
-            fastrapi_http::exceptions::exception_handlers_module(py)?,
-        )?;
+        register_submodules_in_sys_modules(m)?;
+        m.add("exception_handlers", exception_handlers_module(py)?)?;
 
         Ok(())
     }
