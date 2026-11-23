@@ -21,10 +21,10 @@ use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::strip_path_convertors;
 use fastrapi_http::status::body_allowed;
-use fastrapi_routing::route::{ParsedParameter, RouteEntry, RouteHandler};
+use fastrapi_routing::route::{RouteEntry, RouteHandler};
 use fastrapi_routing::security::{OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict};
 use indexmap::IndexMap;
-use parameters::{operation_parameters, request_parameters, sorted_parameters};
+use parameters::{operation_parameters, sorted_parameters};
 use pyo3::exceptions::PyUserWarning;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -370,10 +370,7 @@ fn build_operation(
             )
         });
     let parameters = operation_parameters(py, &all_params, registry);
-    // Like FastAPI, the endpoint's own body fields come before those of its dependencies.
-    let body_params: Vec<&ParsedParameter> = request_parameters(handler)
-        .filter(|param| param.source == ParameterSource::Body)
-        .collect();
+    let body_params = handler.payload.flat_body_params();
     let request_body =
         build_request_body(py, route, &body_params, &operation_id, schemas, registry).or_else(
             || password_form.map(|strict| password_form_body(&operation_id, strict, schemas)),

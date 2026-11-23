@@ -6,7 +6,7 @@ use crate::schema::schema_title;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_routing::dependencies::InjectionType;
+use fastrapi_routing::dependencies::DependencyNode;
 use fastrapi_routing::params::is_unset;
 use fastrapi_routing::route::{ParsedParameter, RouteHandler};
 use pyo3::intern;
@@ -23,11 +23,7 @@ pub(super) fn request_parameters(handler: &RouteHandler) -> impl Iterator<Item =
             .payload
             .dependencies
             .iter()
-            .flat_map(|node| node.injection_plan.iter())
-            .filter_map(|(_, injection)| match injection {
-                InjectionType::Parameter(param) => Some(param.as_ref()),
-                _ => None,
-            }),
+            .flat_map(DependencyNode::parameters),
     )
 }
 

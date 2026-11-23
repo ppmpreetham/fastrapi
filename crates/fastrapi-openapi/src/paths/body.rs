@@ -9,7 +9,9 @@ use crate::schema::schema_title;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_pyutil::json::py_any_to_json;
 use fastrapi_routing::annotations::strip_optional;
-use fastrapi_routing::route::{ModelPresence, ParamModel, ParsedParameter, RouteEntry};
+use fastrapi_routing::route::{
+    ModelPresence, ParamModel, ParsedParameter, RouteEntry, embeds_body_fields,
+};
 use indexmap::IndexMap;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -98,13 +100,6 @@ const fn is_required(param: &ParsedParameter) -> bool {
     param.required || !param.has_default
 }
 
-fn form_model(param: &ParsedParameter) -> Option<&ParamModel> {
-    param
-        .model
-        .as_deref()
-        .filter(|_| param.is_form && !param.embed)
-}
-
 fn form_body_schema(
     py: Python<'_>,
     params: &[&ParsedParameter],
@@ -115,7 +110,7 @@ fn form_body_schema(
     let mut required: Vec<JsonValue> = Vec::new();
     let mut conditions = Vec::new();
     for param in params {
-        if let Some(model) = form_model(param) {
+        if let Some(model) = param.form_model() {
             push_form_model_conditions(py, param, model, registry, &mut conditions);
             continue;
         }
@@ -198,7 +193,11 @@ fn embedded_body_schema(
 ) -> JsonValue {
     let mut properties = Object::new();
     let mut required = Vec::new();
+    // two dependencies can declare the same field, and it is documented once.
     for param in params {
+        if properties.contains_key(param.external_name.as_str()) {
+            continue;
+        }
         properties.insert(
             param.external_name.clone(),
             embedded_field_schema(py, param, registry),
@@ -276,13 +275,10 @@ pub(super) fn build_request_body(
         "application/json"
     };
     let first = body_params[0];
-    let single_model_form = body_params.len() == 1
-        && has_form
-        && (first.is_pydantic_model || form_model(first).is_some());
-    let embed = body_params.len() > 1 || first.embed || (has_form && !single_model_form);
+    let embed = embeds_body_fields(body_params);
     let mut form_models = body_params
         .iter()
-        .filter_map(|param| form_model(param))
+        .filter_map(|param| param.form_model())
         .peekable();
     let composed = form_models.peek().is_some()
         && (embed || form_models.any(|model| model.presence.is_some()));
