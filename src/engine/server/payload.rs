@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use fastrapi_core::body::{BodyField, BodyPayload, FormText, UploadedFile};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::form::MISSING_BOUNDARY;
+use fastrapi_routing::dependencies::DependencyNode;
 use fastrapi_routing::route::ParsedParameter;
 use fastrapi_routing::route::RouteHandler;
 use futures_util::StreamExt;
@@ -42,7 +43,7 @@ pub(crate) async fn extract_payload(
     let raw = to_bytes(body, state.max_body_size.unwrap_or(usize::MAX))
         .await
         .map_err(|err| body_read_error_response(&err))?;
-    if !handler.payload.body_is_form {
+    if !handler.payload.body.form {
         return Ok((!raw.is_empty()).then_some(BodyPayload::Json { raw }));
     }
     let content_type = headers
@@ -212,11 +213,18 @@ impl MultipartRules<'_> {
         Constraints::new().size_limit(size_limit)
     }
 
+    /// The body fields of the endpoint and of its dependencies.
     fn body_params(&self) -> impl Iterator<Item = &ParsedParameter> {
-        self.handler
-            .payload
+        let payload = &self.handler.payload;
+        payload
             .parsed_params
             .iter()
+            .chain(
+                payload
+                    .dependencies
+                    .iter()
+                    .flat_map(DependencyNode::parameters),
+            )
             .filter(|param| param.source == ParameterSource::Body)
     }
 

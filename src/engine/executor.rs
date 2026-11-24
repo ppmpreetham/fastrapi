@@ -10,7 +10,7 @@ use super::pending_validation::{PendingValidation, dependency_failure};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use fastrapi_core::body::BodyPayload;
+use fastrapi_core::body::{BodyPayload, BodyView};
 use fastrapi_core::params::PathParamRange;
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_http::response_type::ResponseType;
@@ -95,6 +95,29 @@ pub(crate) fn build_request_input_from_parts<'a>(
             &parts.headers,
             &parts.extensions,
             Some(server),
+        )
+    }
+}
+
+/// The request input of a route that runs dependencies: its dependencies read their body fields from it.
+#[inline(always)]
+pub(crate) fn dependency_request_input<'a>(
+    parts: &'a Parts,
+    param_ranges: &[PathParamRange],
+    handler: &'a RouteHandler,
+    payload: Option<&'a BodyPayload>,
+    server: EventLoop,
+) -> RequestInput<'a> {
+    RequestInput {
+        body: BodyView {
+            payload,
+            rules: handler.payload.body,
+        },
+        ..build_request_input_from_parts(
+            parts,
+            param_ranges,
+            &handler.payload.path_param_names,
+            server,
         )
     }
 }
@@ -641,12 +664,8 @@ fn run_sync_route<const NEEDS_REQ: bool>(
     param_ranges: &[PathParamRange],
     payload: Option<&BodyPayload>,
 ) -> Response {
-    let request_input = build_request_input_from_parts(
-        request_parts,
-        param_ranges,
-        &handler.payload.path_param_names,
-        event_loop,
-    );
+    let request_input =
+        dependency_request_input(request_parts, param_ranges, handler, payload, event_loop);
     let section = GilSection {
         handler,
         request_input: &request_input,
@@ -694,10 +713,11 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
 ) -> Response {
-    let request_input = build_request_input_from_parts(
+    let request_input = dependency_request_input(
         &request_parts,
         &param_ranges,
-        &handler.payload.path_param_names,
+        handler,
+        payload.as_ref(),
         event_loop,
     );
     let setup = Python::attach(|py| -> Option<Result<HandlerRun, Response>> {
@@ -755,10 +775,11 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
 ) -> Response {
-    let request_input = build_request_input_from_parts(
+    let request_input = dependency_request_input(
         &request_parts,
         &param_ranges,
-        &handler.payload.path_param_names,
+        handler,
+        payload.as_ref(),
         event_loop,
     );
     let prep = Python::attach(|py| -> Option<Result<AsyncDepsPrep, Response>> {

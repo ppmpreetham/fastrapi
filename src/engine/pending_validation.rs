@@ -24,7 +24,8 @@ impl PendingValidation {
             Rejection::Python(err)
                 if (!handler.payload.dependencies.is_empty()
                     || handler.execution.operation_spans)
-                    && is_request_validation_error(py, &err) =>
+                    && is_request_validation_error(py, &err)
+                    && !is_body_decode_error(py, &err) =>
             {
                 Ok(Self(err))
             }
@@ -59,6 +60,23 @@ pub(crate) fn dependency_failure(
         Some(pending) => pending.after_dependency_error(py, dependency),
         None => dependency,
     }
+}
+
+/// Whether the error is a JSON body that does not decode. FastAPI reports it before any dependency runs,
+/// so the dependencies that read the body do not report it again.
+#[cold]
+fn is_body_decode_error(py: Python<'_>, err: &PyErr) -> bool {
+    let decode_error = |item: PyResult<Bound<'_, PyAny>>| {
+        item.and_then(|item| {
+            item.get_item(intern!(py, "type"))?
+                .eq(intern!(py, "json_invalid"))
+        })
+        .unwrap_or(false)
+    };
+    err.value(py)
+        .call_method0(intern!(py, "errors"))
+        .and_then(|errors| Ok(errors.try_iter()?.any(decode_error)))
+        .unwrap_or(false)
 }
 
 fn is_request_validation_error(py: Python<'_>, err: &PyErr) -> bool {

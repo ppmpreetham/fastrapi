@@ -3,7 +3,7 @@
 
 use super::deferred::{Cleanup, finish_request, with_cleanup};
 use super::executor::{
-    build_request_input_from_parts, inject_dependencies, kwargs_or_pending, request_object,
+    dependency_request_input, inject_dependencies, kwargs_or_pending, request_object,
 };
 use super::handler_errors::python_error_to_response_in;
 use super::pending_validation::dependency_failure;
@@ -38,12 +38,7 @@ pub(crate) async fn run_managed_handler(
     payload: Option<BodyPayload>,
     sync_to_threadpool: bool,
 ) -> Response {
-    let input = build_request_input_from_parts(
-        &parts,
-        &ranges,
-        &handler.payload.path_param_names,
-        event_loop,
-    );
+    let input = dependency_request_input(&parts, &ranges, handler, payload.as_ref(), event_loop);
     let dependencies = Python::attach(|py| Operation::start(py, handler, "dependencies"));
     let setup = Python::attach(|py| -> Result<_, Response> {
         let (mut kwargs, pending) = kwargs_or_pending(py, handler, &input, payload.as_ref())?;
