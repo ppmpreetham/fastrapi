@@ -585,7 +585,25 @@ def _is_json(field_info: FieldInfo) -> bool:
     return any(type(item) is Json for item in field_info.metadata)
 
 
-def analyze(param_name: str, parameter: inspect.Parameter, is_path_param: bool, upload: tuple) -> FieldSpec:
+def route_alias(field_info: FieldInfo, path_param_names: Sequence[str]) -> FieldInfo:
+    """picks the `AliasChoices` choice of a path parameter that the route path names, as FastAPI does."""
+    choices = field_info.validation_alias
+    if not isinstance(field_info, Path) or not isinstance(choices, AliasChoices):
+        return field_info
+    if not all(isinstance(choice, str) for choice in choices.choices):
+        return field_info
+    choice = next((choice for choice in choices.choices if choice in path_param_names), None)
+    if choice is None:
+        return field_info
+    # copy, so routes that share the marker keep their own choice.
+    field_info = copy(field_info)
+    field_info.validation_alias = choice
+    return field_info
+
+
+def analyze(
+    param_name: str, parameter: inspect.Parameter, is_path_param: bool, upload: tuple, path_param_names: Sequence[str] = ()
+) -> FieldSpec:
     annotation = Undefined if parameter.annotation is inspect.Parameter.empty else parameter.annotation
     value = Undefined if parameter.default is inspect.Parameter.empty else parameter.default
     field_info = None
@@ -640,6 +658,7 @@ def analyze(param_name: str, parameter: inspect.Parameter, is_path_param: bool, 
         assert isinstance(field_info, Path), f"Cannot use `{field_info.__class__.__name__}` for path param {param_name!r}"
     elif isinstance(field_info, Param) and getattr(field_info, "in_", None) is None:
         field_info.in_ = ParamTypes.query
+    field_info = route_alias(field_info, path_param_names)
     if not field_info.alias and getattr(field_info, "convert_underscores", None):
         alias = param_name.replace("_", "-")
     else:
@@ -938,5 +957,5 @@ def analyze_param(*, param_name: str, annotation: Any, value: Any, path_param_na
     if _is_injected(type_annotation):
         return ParamDetails(type_annotation, None, None)
     parameter = inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=value, annotation=annotation)
-    spec = analyze(param_name, parameter, is_path_param, (UploadFile,))
+    spec = analyze(param_name, parameter, is_path_param, (UploadFile,), tuple(path_param_names))
     return ParamDetails(spec.annotation, None, ModelField(field_info=spec.field_info, name=param_name))

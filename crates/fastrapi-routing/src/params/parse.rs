@@ -167,7 +167,8 @@ pub fn parse_parameter_spec(
 
     let is_path_param = path_param_names.iter().any(|name| name == param_name);
     let uploads = PyTuple::new(py, [py.get_type::<PyUploadFile>()])?;
-    let spec = analyze(py)?.call1((param_name, param_obj, is_path_param, uploads))?;
+    let route_params = PyTuple::new(py, path_param_names)?;
+    let spec = analyze(py)?.call1((param_name, param_obj, is_path_param, uploads, route_params))?;
 
     let source = source_of(spec.getattr(intern!(py, "source"))?.extract::<&str>()?);
     let external_name: String = spec.getattr(intern!(py, "alias"))?.extract()?;
