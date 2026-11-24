@@ -4,7 +4,8 @@ use super::classify::{
     PyJsonKind, by_alias, classify_py_value, dataclasses_asdict, decimal_number, object_fields,
 };
 use super::keys::cached_key;
-use super::scalars::{MAX_JSON_DEPTH, json_key_text, lossy_text};
+use super::scalars::{json_key_text, lossy_text};
+use crate::config::MAX_JSON_DEPTH;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyList, PyString};
 use pyo3::{Bound, intern};
@@ -53,10 +54,9 @@ pub fn py_dict_to_json(py: Python<'_>, dict: &Bound<'_, PyDict>) -> Value {
 fn py_dict_to_json_at(py: Python<'_>, dict: &Bound<'_, PyDict>, depth: usize) -> Value {
     let mut map = Object::new();
 
-    dict.iter().for_each(|(key, value)| {
-        let k = json_key_for(&key);
-        map.insert(k, py_any_to_json_at(py, &value, depth + 1));
-    });
+    for (key, value) in dict.iter() {
+        map.insert(json_key_for(&key), py_any_to_json_at(py, &value, depth + 1));
+    }
 
     owned::Value::Object(Box::new(map))
 }
@@ -74,7 +74,9 @@ fn json_array_at<'py>(
     depth: usize,
 ) -> Value {
     let mut vec = Vec::with_capacity(len);
-    vec.extend(items.map(|item| py_any_to_json_at(py, &item, depth + 1)));
+    for item in items {
+        vec.push(py_any_to_json_at(py, &item, depth + 1));
+    }
     Value::Array(Box::new(vec))
 }
 
@@ -111,12 +113,28 @@ fn text_or_null(value: &Bound<'_, PyAny>) -> Value {
     )
 }
 
+/// Converts one value. The containers stay in this small function, so a deep value uses
+/// little native stack per level; the other kinds go to `leaf_to_json`.
 fn py_any_to_json_at(py: Python<'_>, value: &Bound<'_, PyAny>, depth: usize) -> Value {
     if depth > MAX_JSON_DEPTH {
         return simd_json::json!(null);
     }
-    let next = depth + 1;
     match classify_py_value(py, value) {
+        PyJsonKind::Dict(dict) => py_dict_to_json_at(py, dict, depth),
+        PyJsonKind::List(list) => json_array_at(py, list.iter(), list.len(), depth),
+        PyJsonKind::Tuple(tuple) => json_array_at(py, tuple.iter(), tuple.len(), depth),
+        kind => leaf_to_json(py, value, kind, depth),
+    }
+}
+
+fn leaf_to_json(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    kind: PyJsonKind<'_, '_>,
+    depth: usize,
+) -> Value {
+    let next = depth + 1;
+    match kind {
         PyJsonKind::None => simd_json::json!(null),
         PyJsonKind::Dict(dict) => py_dict_to_json_at(py, dict, depth),
         PyJsonKind::List(list) => json_array_at(py, list.iter(), list.len(), depth),

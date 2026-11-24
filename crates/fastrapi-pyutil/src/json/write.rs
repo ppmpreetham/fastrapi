@@ -4,10 +4,11 @@ use super::classify::{
     PyJsonKind, by_alias, classify_py_value, dataclasses_asdict, decimal_number, object_fields,
 };
 use super::scalars::{
-    MAX_JSON_DEPTH, json_depth_error, json_io_error, json_text, write_json_bool, write_json_bytes,
+    json_depth_error, json_io_error, json_text, write_json_bool, write_json_bytes,
     write_json_float, write_json_int, write_json_key, write_json_null, write_json_string,
     write_json_text_or_null,
 };
+use crate::config::{MAX_JSON_DEPTH, PLAIN_JSON_MAX_DEPTH};
 use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -89,7 +90,6 @@ where
     write_json_array_at(py, writer, items, 0)
 }
 
-#[inline]
 fn write_json_array_at<'py, W, I>(
     py: Python<'py>,
     writer: &mut W,
@@ -101,19 +101,32 @@ where
     I: IntoIterator<Item = Bound<'py, PyAny>>,
 {
     writer.write_all(b"[").map_err(json_io_error)?;
-    let mut iter = items.into_iter();
-    if let Some(first_item) = iter.next() {
-        write_py_json_at(py, &first_item, writer, depth + 1)?;
-        iter.try_for_each(|item| {
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
             writer.write_all(b",").map_err(json_io_error)?;
-            write_py_json_at(py, &item, writer, depth + 1)
-        })?;
+        }
+        write_py_json_at(py, &item, writer, depth + 1)?;
     }
-
     writer.write_all(b"]").map_err(json_io_error)
 }
 
-const PLAIN_JSON_MAX_DEPTH: usize = 128;
+fn write_json_object_at<W: Write>(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    writer: &mut W,
+    depth: usize,
+) -> PyResult<()> {
+    writer.write_all(b"{").map_err(json_io_error)?;
+    for (index, (key, item)) in dict.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",").map_err(json_io_error)?;
+        }
+        write_json_key(py, &key, writer, depth + 1)?;
+        writer.write_all(b":").map_err(json_io_error)?;
+        write_py_json_at(py, &item, writer, depth + 1)?;
+    }
+    writer.write_all(b"}").map_err(json_io_error)
+}
 
 fn write_plain_json<W: Write>(
     value: &Bound<'_, PyAny>,
@@ -204,6 +217,8 @@ pub fn write_py_json<W: Write>(
     write_py_json_at(py, value, writer, 0)
 }
 
+/// Writes one value. The containers stay in this small function, so a deep value uses
+/// little native stack per level; the other kinds go to `write_json_leaf`.
 fn write_py_json_at<W: Write>(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
@@ -214,25 +229,24 @@ fn write_py_json_at<W: Write>(
         return Err(json_depth_error());
     }
     match classify_py_value(py, value) {
+        PyJsonKind::Dict(dict) => write_json_object_at(py, dict, writer, depth),
+        PyJsonKind::List(list) => write_json_array_at(py, writer, list.iter(), depth),
+        PyJsonKind::Tuple(tuple) => write_json_array_at(py, writer, tuple.iter(), depth),
+        kind => write_json_leaf(py, value, kind, writer, depth),
+    }
+}
+
+fn write_json_leaf<W: Write>(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    kind: PyJsonKind<'_, '_>,
+    writer: &mut W,
+    depth: usize,
+) -> PyResult<()> {
+    match kind {
         PyJsonKind::None => write_json_null(writer),
 
-        PyJsonKind::Dict(dict) => {
-            writer.write_all(b"{").map_err(json_io_error)?;
-            let mut iter = dict.iter();
-            if let Some((first_key, first_val)) = iter.next() {
-                write_json_key(py, &first_key, writer, depth + 1)?;
-                writer.write_all(b":").map_err(json_io_error)?;
-                write_py_json_at(py, &first_val, writer, depth + 1)?;
-
-                iter.try_for_each(|(key, val)| {
-                    writer.write_all(b",").map_err(json_io_error)?;
-                    write_json_key(py, &key, writer, depth + 1)?;
-                    writer.write_all(b":").map_err(json_io_error)?;
-                    write_py_json_at(py, &val, writer, depth + 1)
-                })?;
-            }
-            writer.write_all(b"}").map_err(json_io_error)
-        }
+        PyJsonKind::Dict(dict) => write_json_object_at(py, dict, writer, depth),
 
         PyJsonKind::List(list) => write_json_array_at(py, writer, list.iter(), depth),
 

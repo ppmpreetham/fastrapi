@@ -54,7 +54,7 @@ pub fn dataclasses_asdict(py: Python<'_>) -> Option<&Bound<'_, PyAny>> {
     DATACLASSES_ASDICT.get(py).ok()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum PyJsonKind<'a, 'py> {
     None,
     Dict(&'a Bound<'py, PyDict>),

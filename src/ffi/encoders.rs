@@ -1,7 +1,7 @@
 //! The native `fastrapi.encoders` Python module.
 //! It contains `jsonable_encoder`, which converts Python objects into values that JSON can encode.
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyRecursionError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -10,6 +10,7 @@ use pyo3::types::{
 };
 
 use fastrapi_pyutil::cached_py_import;
+use fastrapi_pyutil::config::MAX_JSON_DEPTH;
 use pyo3::Bound;
 
 cached_py_import!(BASE_MODEL, "pydantic", "BaseModel");
@@ -36,6 +37,26 @@ struct Options<'a, 'py> {
     exclude_none: bool,
     custom_encoder: Option<&'a Bound<'py, PyAny>>,
     sqlalchemy_safe: bool,
+    depth: usize,
+}
+
+impl Options<'_, '_> {
+    /// The options of a value one level deeper, or Python's `RecursionError` past the depth limit.
+    #[inline]
+    fn nested(self) -> PyResult<Self> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(recursion_error());
+        }
+        Ok(Self {
+            depth: self.depth + 1,
+            ..self
+        })
+    }
+}
+
+#[cold]
+fn recursion_error() -> PyErr {
+    PyRecursionError::new_err("maximum recursion depth exceeded")
 }
 
 fn tables(py: Python<'_>) -> PyResult<&(Py<PyDict>, Py<PyDict>)> {
@@ -66,8 +87,11 @@ fn as_key_set<'py>(value: Option<&Bound<'py, PyAny>>) -> PyResult<Option<Bound<'
 
 fn custom_encoded<'py>(
     obj: &Bound<'py, PyAny>,
-    custom: &Bound<'py, PyAny>,
+    custom: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(custom) = custom.filter(|custom| custom.is_truthy().unwrap_or(false)) else {
+        return Ok(None);
+    };
     let kind = obj.get_type();
     if custom.contains(&kind)? {
         return custom.get_item(&kind)?.call1((obj,)).map(Some);
@@ -167,18 +191,16 @@ fn encode_fallback<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Fallback<'py>> {
     Ok(Fallback::Data(data))
 }
 
+/// Encodes one value. The containers and the scalars stay in this small function, so a
+/// deep value uses little native stack per level; the other types go to `encode_object`.
 fn encode<'py>(
     obj: &Bound<'py, PyAny>,
     include: Option<&Bound<'py, PyAny>>,
     exclude: Option<&Bound<'py, PyAny>>,
     opts: Options<'_, 'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let py = obj.py();
-    if let Some(custom) = opts
-        .custom_encoder
-        .filter(|custom| custom.is_truthy().unwrap_or(false))
-        && let Some(encoded) = custom_encoded(obj, custom)?
-    {
+    let opts = opts.nested()?;
+    if let Some(encoded) = custom_encoded(obj, opts.custom_encoder)? {
         return Ok(encoded);
     }
     if obj.is_none()
@@ -195,37 +217,33 @@ fn encode<'py>(
     // dict and sequence branches (`BaseModel`, `is_dataclass`, which looks up
     // `__dataclass_fields__` on the type, `Enum`, `PurePath`, the scalars and
     // `PydanticUndefinedType`), so it goes straight to its branch. Subclasses
-    // still take the full path below, in FastAPI's order.
+    // still take the full path in `encode_object`, in FastAPI's order.
     if let Ok(dict) = obj.cast_exact::<PyDict>() {
         return encode_dict(dict, include.as_ref(), exclude.as_ref(), opts);
     }
     if obj.is_exact_instance_of::<PyList>() || obj.is_exact_instance_of::<PyTuple>() {
         return encode_sequence(obj, include.as_ref(), exclude.as_ref(), opts);
     }
+    encode_object(obj, include.as_ref(), exclude.as_ref(), opts)
+}
+
+/// Encodes a value that is not an exact container or scalar, in FastAPI's order of checks.
+fn encode_object<'py>(
+    obj: &Bound<'py, PyAny>,
+    include: Option<&Bound<'py, PyAny>>,
+    exclude: Option<&Bound<'py, PyAny>>,
+    opts: Options<'_, 'py>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = obj.py();
     if BASE_MODEL.is_instance(py, obj) {
-        let kwargs = PyDict::new(py);
-        kwargs.set_item(intern!(py, "mode"), intern!(py, "json"))?;
-        kwargs.set_item(intern!(py, "include"), include.as_ref())?;
-        kwargs.set_item(intern!(py, "exclude"), exclude.as_ref())?;
-        kwargs.set_item(intern!(py, "by_alias"), opts.by_alias)?;
-        kwargs.set_item(intern!(py, "exclude_unset"), opts.exclude_unset)?;
-        kwargs.set_item(intern!(py, "exclude_none"), opts.exclude_none)?;
-        kwargs.set_item(intern!(py, "exclude_defaults"), opts.exclude_defaults)?;
-        let dumped = obj.call_method(intern!(py, "model_dump"), (), Some(&kwargs))?;
-        let nested = Options {
-            by_alias: true,
-            exclude_unset: false,
-            custom_encoder: None,
-            ..opts
-        };
-        return encode(&dumped, None, None, nested);
+        return encode_model(obj, include, exclude, opts);
     }
     if IS_DATACLASS.get(py)?.call1((obj,))?.is_truthy()? {
         if obj.is_instance_of::<PyType>() {
             return Err(PyAssertionError::new_err(()));
         }
         let data = AS_DICT.get(py)?.call1((obj,))?;
-        return encode(&data, include.as_ref(), exclude.as_ref(), opts);
+        return encode(&data, include, exclude, opts);
     }
     if ENUM.is_instance(py, obj) {
         return obj.getattr(intern!(py, "value"));
@@ -243,15 +261,40 @@ fn encode<'py>(
         return Ok(py.None().into_bound(py));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        return encode_dict(dict, include.as_ref(), exclude.as_ref(), opts);
+        return encode_dict(dict, include, exclude, opts);
     }
     if is_sequence(py, obj) {
-        return encode_sequence(obj, include.as_ref(), exclude.as_ref(), opts);
+        return encode_sequence(obj, include, exclude, opts);
     }
     match encode_fallback(obj)? {
         Fallback::Encoded(value) => Ok(value),
-        Fallback::Data(data) => encode(&data, include.as_ref(), exclude.as_ref(), opts),
+        Fallback::Data(data) => encode(&data, include, exclude, opts),
     }
+}
+
+fn encode_model<'py>(
+    obj: &Bound<'py, PyAny>,
+    include: Option<&Bound<'py, PyAny>>,
+    exclude: Option<&Bound<'py, PyAny>>,
+    opts: Options<'_, 'py>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = obj.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "mode"), intern!(py, "json"))?;
+    kwargs.set_item(intern!(py, "include"), include)?;
+    kwargs.set_item(intern!(py, "exclude"), exclude)?;
+    kwargs.set_item(intern!(py, "by_alias"), opts.by_alias)?;
+    kwargs.set_item(intern!(py, "exclude_unset"), opts.exclude_unset)?;
+    kwargs.set_item(intern!(py, "exclude_none"), opts.exclude_none)?;
+    kwargs.set_item(intern!(py, "exclude_defaults"), opts.exclude_defaults)?;
+    let dumped = obj.call_method(intern!(py, "model_dump"), (), Some(&kwargs))?;
+    let nested = Options {
+        by_alias: true,
+        exclude_unset: false,
+        custom_encoder: None,
+        ..opts
+    };
+    encode(&dumped, None, None, nested)
 }
 
 /// Convert any object to something that can be encoded in JSON.
@@ -288,6 +331,7 @@ fn jsonable_encoder<'py>(
         exclude_none,
         custom_encoder,
         sqlalchemy_safe,
+        depth: 0,
     };
     encode(obj, include, exclude, opts)
 }

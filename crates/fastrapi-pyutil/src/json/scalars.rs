@@ -1,6 +1,7 @@
 //! Writers and texts of the JSON scalars: strings, numbers, keys, and the errors of the writers.
 
 use super::classify::{PyJsonKind, classify_py_value, decimal_number};
+use crate::config::MAX_JSON_DEPTH;
 use pyo3::exceptions::PyRecursionError;
 use pyo3::exceptions::PyTypeError;
 use pyo3::exceptions::PyValueError;
@@ -30,10 +31,6 @@ fn json_text_of(value: &Bound<'_, PyAny>) -> PyResult<String> {
 pub(super) fn lossy_text(text: &Bound<'_, PyString>) -> String {
     json_text(text).map_or_else(|_| text.to_string_lossy().into_owned(), Cow::into_owned)
 }
-
-/// The deepest nesting `write_py_json` and `py_any_to_json` follow before they stop.
-/// It keeps a cyclic value from overflowing the native stack.
-pub(super) const MAX_JSON_DEPTH: usize = 256;
 
 #[cold]
 pub(super) fn json_depth_error() -> PyErr {
