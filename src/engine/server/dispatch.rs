@@ -34,6 +34,35 @@ pub(crate) async fn finish_method_not_allowed(response: Response, allowed: u8) -
     response
 }
 
+/// The host of `req` without its port, when a route of `router` has a host.
+#[inline]
+fn request_host<'r>(router: &FrozenRouter<RouteHandler>, req: &'r Request) -> Option<&'r str> {
+    if !router.has_host_routes() {
+        return None;
+    }
+    req.headers()
+        .get(HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(host_without_port)
+}
+
+/// Whether a route of `router` answers the method and the path of `req`.
+pub(crate) fn has_method_route(
+    router: &FrozenRouter<RouteHandler>,
+    state: &AppState,
+    req: &Request,
+) -> bool {
+    HttpMethod::try_from(req.method()).is_ok_and(|method| {
+        router
+            .resolve(
+                method,
+                dispatch_path(state, req.uri().path()),
+                request_host(router, req),
+            )
+            .is_some()
+    })
+}
+
 /// Sends a request to its route handler.
 pub(crate) async fn dispatch_or_not_found(
     router: &'static FrozenRouter<RouteHandler>,
@@ -41,15 +70,7 @@ pub(crate) async fn dispatch_or_not_found(
     req: Request,
 ) -> Result<Response, Request> {
     let path_str = dispatch_path(state, req.uri().path());
-
-    let request_host = if router.has_host_routes() {
-        req.headers()
-            .get(HOST)
-            .and_then(|h| h.to_str().ok())
-            .map(host_without_port)
-    } else {
-        None
-    };
+    let request_host = request_host(router, &req);
     // A method no route can declare (e.g. `PROPFIND`) matches no route, so it
     // gets Starlette's partial-match answer: a 405 with `Allow` when the path
     // exists, else the normal not-found handling.

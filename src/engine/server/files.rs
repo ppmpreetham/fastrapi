@@ -3,7 +3,7 @@
 
 use crate::engine::config::{FrontendMount, StaticMount};
 use crate::engine::exception_dispatch::{dispatch_http_error, resolve_pending_handler};
-use crate::engine::server::routes::request_scheme;
+use crate::engine::server::routes::{mount_service, request_scheme};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::OriginalUri;
@@ -200,7 +200,7 @@ pub(crate) fn add_static_mount(
                 Ok(origin.finish(StatusCode::NOT_FOUND.into_response()).await)
             }
         });
-        return app.nest_service(&mount_path, service);
+        return mount_service(app, &mount_path, service);
     }
 
     let serve_dir = ServeDir::new(&mount.directory).append_index_html_on_directories(mount.html);
@@ -213,7 +213,7 @@ pub(crate) fn add_static_mount(
                 Ok::<_, Infallible>(origin.finish(response).await)
             }
         });
-        return app.nest_service(&mount_path, service);
+        return mount_service(app, &mount_path, service);
     }
 
     let root = Arc::new(StaticRoot::new(PathBuf::from(mount.directory)));
@@ -236,7 +236,7 @@ pub(crate) fn add_static_mount(
         }
     });
 
-    app.nest_service(&mount_path, service)
+    mount_service(app, &mount_path, service)
 }
 
 fn frontend_safe_path(directory: &Path, request_path: &str) -> Option<PathBuf> {

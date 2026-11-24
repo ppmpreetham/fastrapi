@@ -3,21 +3,21 @@
 //! It also contains the 404 and 405 responses.
 
 use super::custom_route::install_custom_handlers;
-use super::dispatch::{dispatch_or_not_found, finish_method_not_allowed};
+use super::dispatch::{dispatch_or_not_found, finish_method_not_allowed, has_method_route};
 use super::files::{add_static_mount, serve_frontend_mounts};
 use super::middleware_stack;
 use super::serve::AppState;
 use crate::engine::handler_errors::log_python_error;
 
-use crate::engine::config::FastrAPI;
+use crate::engine::config::{AsgiMount as AsgiAppMount, FastrAPI, SubAppMount};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Extension, OriginalUri, Request};
+use axum::extract::{ConnectInfo, Extension, OriginalUri, Request, State};
 use axum::handler::Handler;
 use axum::http::header::{CONTENT_TYPE, HOST, LOCATION};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
+use axum::middleware::{Next, map_request};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, get, on};
 use bytes::Bytes;
@@ -28,10 +28,12 @@ use pyo3::prelude::*;
 use regex::{Captures, Regex, RegexBuilder};
 use simd_json::OwnedValue as JsonValue;
 use std::borrow::Cow;
+use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
-use tower::ServiceExt;
+use tower::{Service, ServiceExt};
 use tracing::error;
 
 use crate::engine::exception_dispatch::{
@@ -43,7 +45,7 @@ use crate::engine::executor::{
 };
 use crate::engine::metrics::prometheus_handle;
 use crate::engine::server::websocket::{
-    WsPathLayout, WsRouteState, ws_handler, ws_host_handler, ws_param_names,
+    WsPathLayout, WsRouteState, is_websocket_request, ws_handler, ws_host_handler, ws_param_names,
 };
 use crate::ffi::docs;
 use crate::ffi::routing::websocket_route_object;
@@ -205,22 +207,89 @@ fn nest_sub_apps(
     parent: &'static AppState,
     app_config: &FastrAPI,
 ) -> PyResult<Router> {
-    app_config.app_mounts.iter().try_fold(app, |app, mount| {
-        let at_root = mount.path == "/";
-        let prefix: Arc<str> = if at_root { "" } else { mount.path.as_str() }.into();
-        let sub_app = sub_app_router(py, parent, &prefix, &mount.app)?.layer(
-            axum::middleware::map_request(move |mut request: Request| {
+    app_config
+        .app_mounts
+        .iter()
+        .filter(|mount| !is_root_mount(&mount.path))
+        .try_fold(app, |app, mount| {
+            Ok(app.nest_service(&mount.path, sub_app_service(py, parent, mount)?))
+        })
+}
+
+/// The router of a mounted app, which tells the app its mount path.
+fn sub_app_service(
+    py: Python<'_>,
+    parent: &'static AppState,
+    mount: &SubAppMount,
+) -> PyResult<Router> {
+    let prefix: Arc<str> = mount_prefix(&mount.path).into();
+    Ok(
+        sub_app_router(py, parent, &prefix, &mount.app)?.layer(map_request(
+            move |mut request: Request| {
                 mark_mounted(&mut request, &prefix);
                 async move { request }
-            }),
-        );
-        // axum cannot nest at the root: the app answers what the parent has no route for.
-        Ok(if at_root {
-            app.fallback_service(sub_app)
-        } else {
-            app.nest_service(&mount.path, sub_app)
-        })
-    })
+            },
+        )),
+    )
+}
+
+#[inline]
+fn is_root_mount(path: &str) -> bool {
+    path == "/"
+}
+
+/// The `root_path` that a mount at `path` gives its app: Starlette strips the `/` of a root mount.
+fn mount_prefix(path: &str) -> &str {
+    if is_root_mount(path) { "" } else { path }
+}
+
+/// Mounts `service` at `path`. axum cannot nest at the root, so a mount at `/` becomes the
+/// fallback of `app`; the server keeps such a router for the requests that no route matches.
+pub(crate) fn mount_service<S>(app: Router, path: &str, service: S) -> Router
+where
+    S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+{
+    if is_root_mount(path) {
+        app.fallback_service(service)
+    } else {
+        app.nest_service(path, service)
+    }
+}
+
+/// The first app mounted at `/`. Like Starlette's `Mount("/")`, it answers each request that
+/// no route, other mount or host of the app matches, so the 404 of the app never comes.
+fn root_mount(
+    py: Python<'_>,
+    app_state: &'static AppState,
+    app_config: &FastrAPI,
+) -> PyResult<Option<Router>> {
+    if let Some(mount) = app_config
+        .app_mounts
+        .iter()
+        .find(|mount| is_root_mount(&mount.path))
+    {
+        return sub_app_service(py, app_state, mount).map(Some);
+    }
+    if let Some(mount) = app_config
+        .static_mounts
+        .iter()
+        .find(|mount| is_root_mount(&mount.path))
+    {
+        let handlers =
+            has_custom_handlers(py, app_state.event_loop).then_some(app_state.event_loop);
+        return Ok(Some(add_static_mount(
+            Router::new(),
+            mount.clone(),
+            handlers,
+        )));
+    }
+    Ok(app_config
+        .asgi_mounts
+        .iter()
+        .find(|mount| is_root_mount(&mount.path))
+        .map(|mount| add_asgi_mount(Router::new(), app_state, mount)))
 }
 
 /// An app mounted with `app.host()`, which serves every request for its host
@@ -358,9 +427,8 @@ fn register_routes(
     host_apps: &'static [HostApp],
 ) -> PyResult<Router> {
     let frontend_mounts = Arc::new(app_config.frontend_mounts.clone());
-    let app = register_direct_routes(app, app_state, routes, frozen_router);
-    let app = register_websocket_routes(app, py, app_state, ws_routes)?;
-    let app = register_mounts(app, py, app_state, app_config);
+    let root_mount = root_mount(py, app_state, app_config)?;
+    let reserved = reserved_paths(app_state, app_config, ws_routes);
 
     // A route registered directly in axum answers only its own methods, so a
     // request for another method on its path goes through the frozen router too.
@@ -373,6 +441,12 @@ fn register_routes(
             Ok(response) => return response,
             Err(req) => req,
         };
+        if let Some(root_mount) = root_mount {
+            return match root_mount.oneshot(req).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
+        }
         if let Some(redirect) = slash_redirect(frozen_router, app_state, &req) {
             return redirect;
         }
@@ -391,9 +465,52 @@ fn register_routes(
             None => not_found_response(),
         }
     };
+    let app = register_direct_routes(app, app_state, routes, frozen_router, &reserved);
+    let app = register_websocket_routes(app, py, app_state, ws_routes, &unmatched)?;
+    let app = register_mounts(app, py, app_state, app_config);
     Ok(app
         .method_not_allowed_fallback(unmatched.clone())
         .fallback(unmatched))
+}
+
+/// The paths that have an axum route of their own: the docs pages, the metrics page and
+/// the WebSocket routes. A route of the app on such a path goes through the frozen
+/// router, since two axum routes for one path and method panic.
+fn reserved_paths(
+    state: &AppState,
+    app_config: &FastrAPI,
+    ws_routes: &[WebSocketEntry],
+) -> AHashSet<String> {
+    docs_route_paths(app_config)
+        .flat_map(|path| root_paths(state, path))
+        .chain(ws_routes.iter().map(|ws| ws.path.clone()))
+        .collect()
+}
+
+/// The paths of the docs routes, in the order of FastAPI's `setup`, then the extra docs
+/// pages and the metrics page of fastrapi.
+fn docs_route_paths(app_config: &FastrAPI) -> impl Iterator<Item = &str> {
+    let paths = &app_config.docs_paths;
+    let docs = paths.openapi.as_ref().map(|openapi| {
+        [
+            Some(openapi),
+            paths.docs.as_ref(),
+            paths.oauth2_redirect.as_ref(),
+            paths.redoc.as_ref(),
+            app_config.scalar_url.as_ref(),
+            app_config.elements_url.as_ref(),
+        ]
+    });
+    docs.into_iter()
+        .flatten()
+        .flatten()
+        .chain(
+            app_config
+                .prometheus_config
+                .as_ref()
+                .map(|config| &config.metrics_path),
+        )
+        .map(String::as_str)
 }
 
 /// A route without a host, a rate limit, a custom handler or path parameters, on a path that
@@ -413,6 +530,7 @@ fn register_direct_routes(
     app_state: &'static AppState,
     routes: &'static [RouteEntry],
     frozen_router: &'static FrozenRouter<RouteHandler>,
+    reserved: &AHashSet<String>,
 ) -> Router {
     // A path with several routes can't use the direct axum route: a request
     // for another method on it would get axum's 405 instead of running.
@@ -421,6 +539,7 @@ fn register_direct_routes(
         .iter()
         .map(|route| route.path.as_str())
         .filter(|path| !seen_paths.insert(*path))
+        .chain(reserved.iter().map(String::as_str))
         .collect();
     let head_dispatch = on(MethodFilter::HEAD, move |req: Request| async move {
         dispatch_or_not_found(frozen_router, app_state, req)
@@ -458,12 +577,17 @@ fn register_direct_routes(
     })
 }
 
-fn register_websocket_routes(
+fn register_websocket_routes<H, F>(
     mut app: Router,
     py: Python<'_>,
     app_state: &'static AppState,
     ws_routes: &[WebSocketEntry],
-) -> PyResult<Router> {
+    http: &H,
+) -> PyResult<Router>
+where
+    H: FnOnce(Request) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = Response> + Send + 'static,
+{
     let mut ws_groups: Vec<(Cow<'_, str>, Vec<Arc<WsRouteState>>)> = Vec::new();
     // like Starlette, a path without the leading `/` is registered but never matches.
     for ws in ws_routes.iter().filter(|ws| ws.path.starts_with('/')) {
@@ -495,22 +619,44 @@ fn register_websocket_routes(
         app = if let [state] = group.as_slice()
             && state.host.is_none()
         {
-            app.merge(
-                Router::new()
-                    .route(&path, get(ws_handler))
-                    .with_state(state.clone()),
-            )
+            app.merge(websocket_router(
+                &path,
+                state.clone(),
+                ws_handler,
+                http.clone(),
+            ))
         } else {
             group.sort_by_key(|state| state.host.is_none());
             let group: Arc<[Arc<WsRouteState>]> = group.into();
-            app.merge(
-                Router::new()
-                    .route(&path, get(ws_host_handler))
-                    .with_state(group),
-            )
+            app.merge(websocket_router(
+                &path,
+                group,
+                ws_host_handler,
+                http.clone(),
+            ))
         };
     }
     Ok(app)
+}
+
+/// A router for the WebSocket route on `path`. Like Starlette, where a `WebSocketRoute` does
+/// not match an HTTP request, a request that opens no WebSocket goes to `http`.
+fn websocket_router<T, W, WF, H, HF>(path: &str, state: T, ws: W, http: H) -> Router
+where
+    T: Clone + Send + Sync + 'static,
+    W: FnOnce(State<T>, Request) -> WF + Clone + Send + Sync + 'static,
+    WF: Future<Output = Response> + Send + 'static,
+    H: FnOnce(Request) -> HF + Clone + Send + Sync + 'static,
+    HF: Future<Output = Response> + Send + 'static,
+{
+    let route = get(move |state: State<T>, request: Request| async move {
+        if is_websocket_request(&request) {
+            ws(state, request).await
+        } else {
+            http(request).await
+        }
+    });
+    Router::new().route(path, route).with_state(state)
 }
 
 /// Mounts the static directories and the ASGI apps.
@@ -524,31 +670,38 @@ fn register_mounts(
     let app = app_config
         .static_mounts
         .iter()
+        .filter(|mount| !is_root_mount(&mount.path))
         .cloned()
         .fold(app, |current_app, mount| {
             add_static_mount(current_app, mount, handlers)
         });
-    let max_body_size = app_state.max_body_size.unwrap_or(usize::MAX);
     app_config
         .asgi_mounts
         .iter()
+        .filter(|mount| !is_root_mount(&mount.path))
         .fold(app, |current_app, mount| {
-            let mounted = Arc::clone(&mount.app);
-            let prefix: Arc<str> = mount.path.as_str().into();
-            current_app.nest_service(
-                &mount.path,
-                tower::service_fn(move |req: Request| {
-                    let response = mounted_asgi(
-                        Arc::clone(&mounted),
-                        Arc::clone(&prefix),
-                        req,
-                        app_state.event_loop,
-                        max_body_size,
-                    );
-                    async move { Ok::<_, std::convert::Infallible>(response.await) }
-                }),
-            )
+            add_asgi_mount(current_app, app_state, mount)
         })
+}
+
+fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &AsgiAppMount) -> Router {
+    let max_body_size = app_state.max_body_size.unwrap_or(usize::MAX);
+    let mounted = Arc::clone(&mount.app);
+    let prefix: Arc<str> = mount_prefix(&mount.path).into();
+    mount_service(
+        app,
+        &mount.path,
+        tower::service_fn(move |req: Request| {
+            let response = mounted_asgi(
+                Arc::clone(&mounted),
+                Arc::clone(&prefix),
+                req,
+                app_state.event_loop,
+                max_body_size,
+            );
+            async move { Ok::<_, Infallible>(response.await) }
+        }),
+    )
 }
 
 fn slash_redirect(
@@ -675,7 +828,7 @@ pub(crate) fn register_docs_endpoints(
     // like FastAPI, the paths are the ones of init and the pages read the current settings.
     let paths = &app_config.docs_paths;
     let Some(openapi_path) = paths.openapi.as_deref() else {
-        return register_metrics_endpoint(app, app_config);
+        return register_metrics_endpoint(app, app_config, &AHashSet::new());
     };
     let openapi_json = match custom_openapi {
         Some(spec) => spec,
@@ -701,9 +854,8 @@ pub(crate) fn register_docs_endpoints(
             )
         }
     });
-    for path in root_paths(state, openapi_path) {
-        app = app.route(&path, openapi_route.clone());
-    }
+    let mut taken = AHashSet::new();
+    app = add_docs_route(app, state, &mut taken, openapi_path, &openapi_route);
     // A mounted app's schema is under its mount path, like the root path of FastAPI's scope.
     let root_path = if state.root_path.is_empty() {
         &*state.mount_prefix
@@ -715,12 +867,18 @@ pub(crate) fn register_docs_endpoints(
     let title = &app_config.title;
     if let Some(docs) = &paths.docs {
         match swagger_html(py, app_config, &spec_url, root_path) {
-            Ok(html) => app = html_route(app, state, docs, html),
+            Ok(html) => app = html_route(app, state, &mut taken, docs, html),
             Err(err) => log_python_error(py, "Swagger UI page setup failed", &err),
         }
     }
     if let Some(redirect) = &paths.oauth2_redirect {
-        app = html_route(app, state, redirect, docs::OAUTH2_REDIRECT_HTML.to_owned());
+        app = html_route(
+            app,
+            state,
+            &mut taken,
+            redirect,
+            docs::OAUTH2_REDIRECT_HTML.to_owned(),
+        );
     }
     if let Some(redoc) = &paths.redoc {
         let html = docs::redoc_page(
@@ -730,18 +888,18 @@ pub(crate) fn register_docs_endpoints(
             docs::FAVICON_URL,
             true,
         );
-        app = html_route(app, state, redoc, html);
+        app = html_route(app, state, &mut taken, redoc, html);
     }
     if let Some(scalar) = &app_config.scalar_url {
         let html = include_str!("../../../static/scalar.html").replace(DOCS_SPEC_URL, &spec_url);
-        app = html_route(app, state, scalar, html);
+        app = html_route(app, state, &mut taken, scalar, html);
     }
     if let Some(elements) = &app_config.elements_url {
         let html = include_str!("../../../static/elements.html").replace(DOCS_SPEC_URL, &spec_url);
-        app = html_route(app, state, elements, html);
+        app = html_route(app, state, &mut taken, elements, html);
     }
 
-    register_metrics_endpoint(app, app_config)
+    register_metrics_endpoint(app, app_config, &taken)
 }
 
 /// The Swagger UI page of the app, with the current settings of the app.
@@ -799,19 +957,46 @@ where
 {
     let allowed = HttpMethod::GET.bit() | HttpMethod::HEAD.bit();
     get(handler).fallback(move |req: Request| async move {
+        // like Starlette, a route of the app for another method on the path still matches.
+        if let Some(router) = state.router.get().copied()
+            && has_method_route(router, state, &req)
+        {
+            return dispatch_or_not_found(router, state, req)
+                .await
+                .unwrap_or_else(|_| not_found_response());
+        }
         let response = method_not_allowed_response(state, &req, allowed);
         finish_method_not_allowed(response, allowed).await
     })
 }
 
-fn html_route(app: Router, state: &'static AppState, path: &str, html: String) -> Router {
+fn html_route(
+    app: Router,
+    state: &'static AppState,
+    taken: &mut AHashSet<String>,
+    path: &str,
+    html: String,
+) -> Router {
     let html: Arc<[u8]> = Arc::from(html.into_bytes());
     let route = docs_get(state, move || {
         let html = html.clone();
         async move { Html(Bytes::from_owner(html)) }
     });
+    add_docs_route(app, state, taken, path, &route)
+}
+
+/// Adds a docs route on `path` and on the same path under the root path. Like Starlette,
+/// which matches in order, a path that an earlier docs route took keeps that route.
+fn add_docs_route(
+    app: Router,
+    state: &AppState,
+    taken: &mut AHashSet<String>,
+    path: &str,
+    route: &MethodRouter,
+) -> Router {
     root_paths(state, path)
         .into_iter()
+        .filter(|path| taken.insert(path.clone()))
         .fold(app, |app, path| app.route(&path, route.clone()))
 }
 
@@ -824,8 +1009,14 @@ fn root_paths(state: &AppState, path: &str) -> Vec<String> {
     paths
 }
 
-fn register_metrics_endpoint(mut app: Router, app_config: &FastrAPI) -> PyResult<Router> {
-    if let Some(config) = &app_config.prometheus_config {
+fn register_metrics_endpoint(
+    mut app: Router,
+    app_config: &FastrAPI,
+    taken: &AHashSet<String>,
+) -> PyResult<Router> {
+    if let Some(config) = &app_config.prometheus_config
+        && !taken.contains(&config.metrics_path)
+    {
         let handle = prometheus_handle()?;
         app = app.route(
             &config.metrics_path,

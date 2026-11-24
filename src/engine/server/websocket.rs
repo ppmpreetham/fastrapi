@@ -36,7 +36,7 @@ use super::asgi_websocket::AsgiSocket;
 use crate::engine::exception_dispatch::find_handler;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::StatusCode;
-use axum::http::header::HOST;
+use axum::http::header::{HOST, UPGRADE};
 use axum::http::request::Parts;
 use fastrapi_core::path::host_without_port;
 use fastrapi_http::exceptions::{
@@ -68,6 +68,17 @@ pub(crate) struct WsRouteState {
     pub(crate) dependency_overrides: Option<Py<PyAny>>,
     pub(crate) override_cache: Arc<dependencies::OverrideCache>,
     pub(crate) host: Option<Box<str>>,
+}
+
+/// Whether `request` opens a WebSocket: an `Upgrade: websocket` request, or a WebSocket
+/// scope of the ASGI entry point. Like Starlette, a WebSocket route does not match another request.
+#[inline]
+pub(crate) fn is_websocket_request(request: &Request) -> bool {
+    request.extensions().get::<AsgiSocket>().is_some()
+        || request
+            .headers()
+            .get(UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
 }
 
 /// Where a WebSocket connection's messages travel: a native socket or ASGI callables.
