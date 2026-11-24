@@ -627,7 +627,7 @@ fn process_asgi_message(message: &Bound<'_, PyAny>, full_body: &mut Vec<u8>) -> 
 }
 
 /// Gives each request a shallow copy of the lifespan state, like uvicorn.
-fn request_state<'py>(state: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+pub fn request_state<'py>(state: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     match state.cast::<PyDict>() {
         Ok(state) => state.copy().map(Bound::into_any),
         Err(_) => state.call_method0(intern!(state.py(), "copy")),

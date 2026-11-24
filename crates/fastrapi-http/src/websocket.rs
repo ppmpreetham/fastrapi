@@ -453,9 +453,8 @@ impl PyWebSocket {
                 return Ok(());
             }
             _ = state.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
-            tx.send(WSMessage::Close(code, reason))
-                .await
-                .map_err(|_| closed())?;
+            // a close after the client left has nothing to close, and the server ignores it.
+            _ = tx.send(WSMessage::Close(code, reason)).await;
             Ok(())
         })
     }
@@ -498,8 +497,10 @@ impl PyWebSocket {
     }
 }
 
+/// A send after the client left: Starlette turns the server's `OSError` into this.
+#[cold]
 fn closed() -> PyErr {
-    PyRuntimeError::new_err("WebSocket closed")
+    disconnected_with_code(1006, String::new())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
