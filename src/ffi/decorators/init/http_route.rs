@@ -4,6 +4,7 @@ use super::options::RouteOptions;
 use super::{func_name, security_requirements};
 use crate::ffi::decorators::tree::{chained_markers, ensure_unfrozen, response_class_type};
 use ahash::AHashSet;
+use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
@@ -197,16 +198,10 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
     Some(annotation.unbind())
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Route analysis tracks independent body and argument switches"
-)]
 struct RouteAnalysis {
     needs_kwargs: bool,
     body_param_indices: SmallVec<[usize; 4]>,
     request_param_indices: SmallVec<[usize; 8]>,
-    body_embed: bool,
-    body_is_form: bool,
     has_multiple_query_params: bool,
 }
 
@@ -244,18 +239,6 @@ impl RouteAnalysis {
             }
         }
 
-        let body_params = || {
-            body_param_indices
-                .iter()
-                .map(|&idx| &metadata.parsed_params[idx])
-        };
-        let body_is_form = body_params().any(|param| param.is_form);
-        let body_embed = body_params().next().is_some_and(|first| {
-            body_param_indices.len() > 1
-                || first.embed
-                || (first.is_form && !first.is_pydantic_model)
-        });
-
         let has_multiple_query_params = metadata
             .parsed_params
             .iter()
@@ -267,8 +250,6 @@ impl RouteAnalysis {
             needs_kwargs,
             body_param_indices,
             request_param_indices,
-            body_embed,
-            body_is_form,
             has_multiple_query_params,
         }
     }
@@ -516,9 +497,11 @@ impl RouteDecorator {
                 body_param_names: metadata.body_param_names,
                 body_param_indices: analysis.body_param_indices,
                 request_param_indices: analysis.request_param_indices,
-                body_embed: analysis.body_embed,
-                body_is_form: analysis.body_is_form,
-                strict_content_type: opts.strict_content_type,
+                body: BodyRules {
+                    strict_content_type: opts.strict_content_type,
+                    ..BodyRules::default()
+                },
+                dependency_reads_body: false,
                 needs_body: false,
                 override_cache: OverrideCache::default(),
                 dependencies: metadata.dependencies,

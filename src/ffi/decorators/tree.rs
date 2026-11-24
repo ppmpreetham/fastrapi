@@ -332,7 +332,7 @@ impl<'a> Scope<'a> {
             entry.explicit_response_class = true;
         }
 
-        if entry.handler.payload.strict_content_type.is_none()
+        if entry.handler.payload.body.strict_content_type.is_none()
             && let Some(strict) = self.strict_content_type
         {
             entry.handler = with_strict_content_type(&entry.handler, strict);
@@ -395,7 +395,7 @@ impl<'a> Scope<'a> {
 
 fn with_strict_content_type(handler: &Arc<RouteHandler>, strict: bool) -> Arc<RouteHandler> {
     let mut updated = (**handler).clone();
-    updated.payload.strict_content_type = Some(strict);
+    updated.payload.body.strict_content_type = Some(strict);
     Arc::new(updated)
 }
 

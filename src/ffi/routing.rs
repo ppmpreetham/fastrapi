@@ -433,7 +433,7 @@ pub(crate) fn route_objects<'py>(
         if let Some(function) = &entry.generate_unique_id_function {
             kwargs.set_item("generate_unique_id_function", function)?;
         }
-        if let Some(strict) = entry.handler.payload.strict_content_type {
+        if let Some(strict) = entry.handler.payload.body.strict_content_type {
             kwargs.set_item("strict_content_type", strict)?;
         }
         let options = response
