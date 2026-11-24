@@ -348,6 +348,15 @@ impl<'a> Scope<'a> {
         Ok(entry)
     }
 
+    /// A WebSocket route of the router, with the prefix and the dependencies of the parent routers.
+    fn websocket(&self, mut ws: WebSocketEntry, chain: &[DependencyNode]) -> WebSocketEntry {
+        ws.path = join_path(&self.full_prefix, &ws.path);
+        if !chain.is_empty() {
+            ws.deps = merge_dependencies(chain.to_vec(), ws.deps.into_vec()).into();
+        }
+        ws
+    }
+
     /// The level of a router that the router of this level includes.
     fn child(&self, py: Python<'_>, sub: SubRouterMount) -> PyResult<Level> {
         let level = self.level;
@@ -450,57 +459,75 @@ pub fn validate_dependencies(py: Python<'_>, dependencies: Option<&Py<PyAny>>) -
     Ok(())
 }
 
+/// The routes of a router tree, in Starlette's order of matching.
+#[derive(Default)]
+struct FlatRoutes {
+    routes: Vec<RouteEntry>,
+    low_priority: Vec<RouteEntry>,
+    websockets: Vec<WebSocketEntry>,
+}
+
 pub fn flatten_router(
     py: Python<'_>,
     root: &PyAPIRouter,
     freeze: bool,
 ) -> PyResult<(Vec<RouteEntry>, Vec<WebSocketEntry>)> {
-    let mut routes = Vec::new();
-    let mut low_priority_routes = Vec::new();
-    let mut ws_routes = Vec::new();
-
-    let mut stack = Vec::with_capacity(16);
-    stack.push(Level::root(root));
-
-    while let Some(mut level) = stack.pop() {
-        let mut chain_cache = ChainCache::new();
-        let scope = Scope::enter(py, &mut level, freeze, &mut chain_cache)?;
-        let router = &scope.level.router;
-        let chain_deps = &scope.level.dependencies;
-
-        let route_entries = router.route_entries.lock().clone();
-        routes.reserve(route_entries.len());
-        let low_priority_entries = router.low_priority_entries(py)?;
-        for entry in route_entries {
-            routes.push(scope.route(py, entry, &mut chain_cache)?);
-        }
-        for entry in low_priority_entries {
-            low_priority_routes.push(scope.route(py, entry, &mut chain_cache)?);
-        }
-
-        let ws_entries = router.websocket_entries.lock().clone();
-        let ws_chain: &[DependencyNode] = if chain_deps.is_empty() || ws_entries.is_empty() {
-            &[]
-        } else {
-            chain_nodes(py, chain_deps, Vec::new(), &mut chain_cache)?
-        };
-        ws_routes.extend(ws_entries.into_iter().map(|mut ws| {
-            ws.path = join_path(&scope.full_prefix, &ws.path);
-            if !ws_chain.is_empty() {
-                ws.deps = merge_dependencies(ws_chain.to_vec(), ws.deps.into_vec()).into();
-            }
-            ws
-        }));
-
-        let subs = router.sub_routers.lock().clone();
-        for sub in subs {
-            stack.push(scope.child(py, sub)?);
-        }
-    }
-
+    let mut flat = FlatRoutes::default();
+    flatten_level(py, Level::root(root), freeze, &mut flat)?;
     // Like FastAPI's `_low_priority_routes`, they are tried after every other route.
-    routes.append(&mut low_priority_routes);
-    Ok((routes, ws_routes))
+    flat.routes.append(&mut flat.low_priority);
+    Ok((flat.routes, flat.websockets))
+}
+
+/// Adds the routes of one router and of the routers it includes. Like Starlette, which
+/// matches in order, the routes of an included router come where it was included.
+fn flatten_level(
+    py: Python<'_>,
+    mut level: Level,
+    freeze: bool,
+    flat: &mut FlatRoutes,
+) -> PyResult<()> {
+    let mut chain_cache = ChainCache::new();
+    let scope = Scope::enter(py, &mut level, freeze, &mut chain_cache)?;
+    let router = &scope.level.router;
+
+    for entry in router.low_priority_entries(py)? {
+        flat.low_priority
+            .push(scope.route(py, entry, &mut chain_cache)?);
+    }
+    let ws_entries = router.websocket_entries.lock().clone();
+    let ws_chain = if scope.level.dependencies.is_empty() || ws_entries.is_empty() {
+        Vec::new()
+    } else {
+        chain_nodes(py, &scope.level.dependencies, Vec::new(), &mut chain_cache)?.to_vec()
+    };
+    let mut routes = router.route_entries.lock().clone().into_iter();
+    let mut websockets = ws_entries.into_iter();
+    let (mut routes_taken, mut websockets_taken) = (0, 0);
+    let subs = router.sub_routers.lock().clone();
+    for sub in subs {
+        for entry in routes
+            .by_ref()
+            .take(sub.routes_before.saturating_sub(routes_taken))
+        {
+            flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
+        }
+        flat.websockets.extend(
+            websockets
+                .by_ref()
+                .take(sub.websockets_before.saturating_sub(websockets_taken))
+                .map(|ws| scope.websocket(ws, &ws_chain)),
+        );
+        routes_taken = routes_taken.max(sub.routes_before);
+        websockets_taken = websockets_taken.max(sub.websockets_before);
+        flatten_level(py, scope.child(py, sub)?, freeze, flat)?;
+    }
+    for entry in routes {
+        flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
+    }
+    flat.websockets
+        .extend(websockets.map(|ws| scope.websocket(ws, &ws_chain)));
+    Ok(())
 }
 
 fn chain_nodes<'c>(

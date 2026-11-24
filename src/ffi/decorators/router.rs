@@ -752,6 +752,8 @@ impl PyAPIRouter {
 
         self.sub_routers.lock().push(SubRouterMount {
             router: router.clone().unbind(),
+            routes_before: self.route_entries.lock().len(),
+            websockets_before: self.websocket_entries.lock().len(),
             prefix: prefix.to_owned(),
             tags: parse_tags(tags),
             dependencies,
@@ -800,6 +802,11 @@ impl PyAPIRouter {
 #[derive(Clone)]
 pub struct SubRouterMount {
     pub router: Py<PyAPIRouter>,
+    /// The number of HTTP routes of the parent router when it included this one. Like
+    /// Starlette, which matches in order, the routes of the parent before them match first.
+    pub routes_before: usize,
+    /// The number of WebSocket routes of the parent router when it included this one.
+    pub websockets_before: usize,
     pub prefix: String,
     pub tags: Vec<String>,
     pub dependencies: Vec<Py<PyAny>>,
