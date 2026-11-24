@@ -27,6 +27,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use regex::{Captures, Regex, RegexBuilder};
 use simd_json::OwnedValue as JsonValue;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -42,12 +43,13 @@ use crate::engine::executor::{
 };
 use crate::engine::metrics::prometheus_handle;
 use crate::engine::server::websocket::{
-    WsRouteState, ws_handler, ws_host_handler, ws_param_names, ws_param_segments,
+    WsPathLayout, WsRouteState, ws_handler, ws_host_handler, ws_param_names,
 };
 use crate::ffi::docs;
+use crate::ffi::routing::websocket_route_object;
 use fastrapi_core::method::{HttpMethod, allow_header};
 use fastrapi_core::path::{host_without_port, strip_root_path};
-use fastrapi_core::router::{FrozenRouter, FrozenRouterBuilder, RoutePattern};
+use fastrapi_core::router::{FrozenRouter, FrozenRouterBuilder, RoutePattern, matchit_pattern};
 use fastrapi_http::middleware::asgi::mounted_asgi;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
 use fastrapi_http::request_input::{AsgiMount, HostPathParams, RequestInput};
@@ -103,7 +105,7 @@ pub(crate) fn build_router(
         &ws_routes,
         frozen_router,
         host_apps,
-    );
+    )?;
     let app = register_docs_endpoints(app, py, app_state, app_config, custom_openapi)?;
     let app = nest_sub_apps(py, app, app_state, app_config)?;
     middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
@@ -354,10 +356,10 @@ fn register_routes(
     ws_routes: &[WebSocketEntry],
     frozen_router: &'static FrozenRouter<RouteHandler>,
     host_apps: &'static [HostApp],
-) -> Router {
+) -> PyResult<Router> {
     let frontend_mounts = Arc::new(app_config.frontend_mounts.clone());
     let app = register_direct_routes(app, app_state, routes, frozen_router);
-    let app = register_websocket_routes(app, py, app_state, ws_routes);
+    let app = register_websocket_routes(app, py, app_state, ws_routes)?;
     let app = register_mounts(app, py, app_state, app_config);
 
     // A route registered directly in axum answers only its own methods, so a
@@ -389,8 +391,9 @@ fn register_routes(
             None => not_found_response(),
         }
     };
-    app.method_not_allowed_fallback(unmatched.clone())
-        .fallback(unmatched)
+    Ok(app
+        .method_not_allowed_fallback(unmatched.clone())
+        .fallback(unmatched))
 }
 
 /// A route without a host, a rate limit, a custom handler or path parameters, on a path that
@@ -460,19 +463,19 @@ fn register_websocket_routes(
     py: Python<'_>,
     app_state: &'static AppState,
     ws_routes: &[WebSocketEntry],
-) -> Router {
-    let mut ws_groups: Vec<(&str, Vec<Arc<WsRouteState>>)> = Vec::new();
+) -> PyResult<Router> {
+    let mut ws_groups: Vec<(Cow<'_, str>, Vec<Arc<WsRouteState>>)> = Vec::new();
     // like Starlette, a path without the leading `/` is registered but never matches.
     for ws in ws_routes.iter().filter(|ws| ws.path.starts_with('/')) {
-        let (param_segments, segment_count) = ws_param_segments(&ws.path);
+        let route = websocket_route_object(py, ws)?.unbind();
         let state = Arc::new(WsRouteState {
             handler: Arc::new(ws.handler.clone_ref(py)),
             websocket_arg: ws.websocket_arg.as_ref().map(|name| name.clone_ref(py)),
             app: app_state.app.clone_ref(py),
+            route,
             params: Arc::from(ws.params.clone()),
             deps: Arc::new(ws.deps.to_vec()),
-            param_segments,
-            segment_count,
+            layout: WsPathLayout::new(&ws.path),
             param_names: ws_param_names(&ws.path),
             event_loop: app_state.event_loop,
             dependency_overrides: ws
@@ -482,9 +485,10 @@ fn register_websocket_routes(
             override_cache: Arc::default(),
             host: ws.host.as_deref().map(Into::into),
         });
-        match ws_groups.iter_mut().find(|(path, _)| *path == ws.path) {
+        let pattern = matchit_pattern(&ws.path);
+        match ws_groups.iter_mut().find(|(path, _)| *path == pattern) {
             Some((_, group)) => group.push(state),
-            None => ws_groups.push((ws.path.as_str(), vec![state])),
+            None => ws_groups.push((pattern, vec![state])),
         }
     }
     for (path, mut group) in ws_groups {
@@ -493,7 +497,7 @@ fn register_websocket_routes(
         {
             app.merge(
                 Router::new()
-                    .route(path, get(ws_handler))
+                    .route(&path, get(ws_handler))
                     .with_state(state.clone()),
             )
         } else {
@@ -501,12 +505,12 @@ fn register_websocket_routes(
             let group: Arc<[Arc<WsRouteState>]> = group.into();
             app.merge(
                 Router::new()
-                    .route(path, get(ws_host_handler))
+                    .route(&path, get(ws_host_handler))
                     .with_state(group),
             )
         };
     }
-    app
+    Ok(app)
 }
 
 /// Mounts the static directories and the ASGI apps.

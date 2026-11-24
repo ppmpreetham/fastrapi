@@ -473,15 +473,22 @@ pub(crate) fn route_objects<'py>(
         objects.append(route)?;
     }
     for websocket in websockets {
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("name", &websocket.name)?;
-        let route = py.get_type::<PyAPIWebSocketRoute>().call(
-            (websocket.path.as_str(), websocket.handler.bind(py)),
-            Some(&kwargs),
-        )?;
-        objects.append(route)?;
+        objects.append(websocket_route_object(py, websocket)?)?;
     }
     Ok(objects)
+}
+
+/// The `APIWebSocketRoute` object of a WebSocket route.
+pub(crate) fn websocket_route_object<'py>(
+    py: Python<'py>,
+    websocket: &WebSocketEntry,
+) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("name", &websocket.name)?;
+    py.get_type::<PyAPIWebSocketRoute>().call(
+        (websocket.path.as_str(), websocket.handler.bind(py)),
+        Some(&kwargs),
+    )
 }
 
 #[pyclass(

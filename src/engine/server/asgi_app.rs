@@ -112,7 +112,11 @@ pub(crate) fn call<'py>(
             )
         }
         "websocket" => {
-            let request = http_request(scope)?;
+            let mut request = http_request(scope)?;
+            // like FastAPI, the endpoint runs in the context of the ASGI caller.
+            request
+                .extensions_mut()
+                .insert(py_bridge::RequestContext::capture(py)?);
             let denials = supports_denial_response(scope)?;
             py_bridge::future_into_py_with_locals(
                 py,

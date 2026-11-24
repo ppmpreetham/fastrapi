@@ -10,7 +10,7 @@ use fastrapi_routing::dependencies::{self, execute_teardowns_async};
 use fastrapi_routing::request_data::{Errors, request_param_value};
 use fastrapi_routing::route::ParsedParameter;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::py_bridge::{EventLoop, RequestContext};
 use fastwebsockets::{
     FragmentCollectorRead, Frame, OpCode, Payload, WebSocketError, WebSocketWrite, upgrade,
 };
@@ -19,7 +19,6 @@ use hyper_util::rt::TokioIo;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyList, PyString};
-use std::mem::take;
 use std::sync::Arc;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
@@ -44,7 +43,7 @@ use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, request_validation_error_type, websocket_validation_error,
     websocket_validation_error_type,
 };
-use fastrapi_http::request::PyHTTPConnection;
+use fastrapi_http::request::{PyHTTPConnection, request_state};
 use fastrapi_http::request_input::{AsgiMount, RequestInput};
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_http::websocket::{WSDecision, WSMessage};
@@ -59,10 +58,11 @@ pub(crate) struct WsRouteState {
     pub(crate) handler: Arc<Py<PyAny>>,
     pub(crate) websocket_arg: Option<Py<PyString>>,
     pub(crate) app: Py<PyAny>,
+    /// the `APIWebSocketRoute` that `scope["route"]` holds.
+    pub(crate) route: Py<PyAny>,
     pub(crate) params: Arc<[ParsedParameter]>,
     pub(crate) deps: Arc<Vec<dependencies::DependencyNode>>,
-    pub(crate) param_segments: Arc<[usize]>,
-    pub(crate) segment_count: usize,
+    pub(crate) layout: WsPathLayout,
     pub(crate) param_names: Arc<[Arc<str>]>,
     pub(crate) event_loop: EventLoop,
     pub(crate) dependency_overrides: Option<Py<PyAny>>,
@@ -160,10 +160,17 @@ pub(crate) async fn ws_host_handler(
     }
 }
 
+/// Runs a WebSocket connection in its own `contextvars` context: the context of the ASGI caller
+/// when there is one, as FastAPI runs the endpoint in the caller's task.
 pub(crate) async fn ws_handler(
     State(route): State<Arc<WsRouteState>>,
     request: Request,
 ) -> Response {
+    let context = request.extensions().get::<RequestContext>().cloned();
+    py_bridge::scoped_request_loop(route.event_loop, context, ws_session(route, request)).await
+}
+
+async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
     let (mut parts, _) = request.into_parts();
     let ws = match WsTransport::take(&mut parts).await {
         Ok(ws) => ws,
@@ -194,7 +201,7 @@ pub(crate) async fn ws_handler(
     };
     let py_ws_obj = match Python::attach(|py| {
         let connection = PyHTTPConnection::from_scope(
-            build_scope(py, &parts, &request_input, route.app.bind(py))?.into_any(),
+            build_scope(py, &parts, &request_input, &route)?.into_any(),
             py.None(),
         );
         Py::new(
@@ -319,16 +326,20 @@ pub(crate) async fn ws_handler(
             };
             match ws {
                 WsTransport::Native(ws) => {
-                    let Ok((mut response, fut)) = ws.upgrade() else {
+                    let upgraded = ws.upgrade();
+                    let context = Python::attach(py_bridge::request_context);
+                    let (Ok((mut response, fut)), Ok(context)) = (upgraded, context) else {
                         session.abandon().await;
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     };
                     response.headers_mut().extend(headers);
-                    spawn(async move {
+                    // the connection task keeps the context of the handshake.
+                    let context = context.map(RequestContext::from_context);
+                    spawn(py_bridge::scoped_request_context(context, async move {
                         if let Err(error) = handle_connection(fut, session).await {
                             error!("WebSocket error: {error}");
                         }
-                    });
+                    }));
                     response.into_response()
                 }
                 WsTransport::Asgi(socket) => {
@@ -556,65 +567,100 @@ impl Session {
         execute_teardowns_async(route.event_loop, teardowns, None).await;
     }
 
-    /// Runs the handler and pumps messages until it returns or the client leaves,
-    /// then closes the connection and runs the dependency cleanup.
+    /// Runs the handler and pumps messages until it returns, then runs the dependency
+    /// cleanup and closes the connection. When the client leaves first, the handler keeps
+    /// running, as in Starlette, and no close is sent.
     async fn run(self, mut io: impl SessionIo) -> Result<(), SocketPumpError> {
         let Self {
             websocket,
             handler_run,
-            mut teardowns,
+            teardowns,
             route,
             tx_to_python,
             mut rx_from_python,
         } = self;
-        let handler_result = match handler_run {
-            HandlerRun::Finished(result) => Some(result),
-            HandlerRun::Running(future) => tokio::select! {
-                result = future => Some(result),
-                result = io.pump(tx_to_python, &mut rx_from_python) => {
-                    if let Err(error) = result {
-                        error!("Socket pump error: {error}");
-                    }
-                    None
-                }
-            },
-        };
-        if let Some(result) = handler_result {
-            if let Err(error) = &result {
-                execute_teardowns_async(route.event_loop, take(&mut teardowns), Some(error)).await;
+        let (result, open) = match handler_run {
+            HandlerRun::Finished(result) => (result, true),
+            HandlerRun::Running(future) => {
+                finish_handler(future, &mut io, tx_to_python, &mut rx_from_python).await
             }
-            let close = match result {
-                Ok(_) => Some((1000, String::new())),
-                Err(error) => match handle_error(&route, &websocket, error).await {
+        };
+        // like FastAPI, the dependency cleanup runs before the server closes the connection.
+        let close = match result {
+            Ok(_) => {
+                execute_teardowns_async(route.event_loop, teardowns, None).await;
+                Some((1000, String::new()))
+            }
+            Err(error) => {
+                execute_teardowns_async(route.event_loop, teardowns, Some(&error)).await;
+                match handle_error(&route, &websocket, error).await {
                     HandlerOutcome::Disconnected => None,
                     HandlerOutcome::Handled => Some((1000, String::new())),
                     HandlerOutcome::Close(code, reason) => Some((code, reason)),
                     HandlerOutcome::Unhandled => Some((1011, String::new())),
-                },
-            };
-            if let Err(error) = flush_and_close(&mut io, &mut rx_from_python, close).await {
-                error!("WebSocket close error: {error}");
+                }
             }
+        };
+        if open && let Err(error) = flush_and_close(&mut io, &mut rx_from_python, close).await {
+            error!("WebSocket close error: {error}");
         }
         Python::attach(|py| {
             if let Ok(websocket) = websocket.try_borrow(py) {
                 websocket.is_connected.store(false, Ordering::Release);
             }
         });
-        execute_teardowns_async(route.event_loop, teardowns, None).await;
         Ok(())
     }
 }
 
-#[must_use]
-pub fn ws_param_segments(template: &str) -> (Arc<[usize]>, usize) {
-    let segments = template
-        .split('/')
-        .enumerate()
-        .filter(|(_, s)| s.starts_with('{') && s.ends_with('}'))
-        .map(|(index, _)| index)
-        .collect();
-    (segments, template.split('/').count())
+/// Waits for the handler while messages are pumped. The result tells whether the
+/// connection is still open. When the pump ends first (the client left or the handler
+/// sent a close), the handler is not cancelled: it reads the messages that are still
+/// queued, then gets `WebSocketDisconnect`.
+async fn finish_handler(
+    mut future: py_bridge::PyTaskFuture,
+    io: &mut impl SessionIo,
+    tx_to_python: mpsc::Sender<WSMessage>,
+    rx_from_python: &mut mpsc::Receiver<WSMessage>,
+) -> (PyResult<Py<PyAny>>, bool) {
+    let pumped = tokio::select! {
+        result = &mut future => return (result, true),
+        pumped = io.pump(tx_to_python, rx_from_python) => pumped,
+    };
+    if let Err(error) = pumped {
+        error!("Socket pump error: {error}");
+    }
+    // a send after this fails, as a send on a closed connection does.
+    rx_from_python.close();
+    (future.await, false)
+}
+
+/// Where the path parameters of a WebSocket route sit among the `/` segments of its path.
+#[derive(Clone)]
+pub(crate) struct WsPathLayout {
+    params: Arc<[usize]>,
+    segments: usize,
+    /// the last parameter has the `path` convertor, so it takes the rest of the path.
+    tail: bool,
+}
+
+impl WsPathLayout {
+    #[must_use]
+    pub(crate) fn new(template: &str) -> Self {
+        let params: Arc<[usize]> = template
+            .split('/')
+            .enumerate()
+            .filter(|(_, s)| s.starts_with('{') && s.ends_with('}'))
+            .map(|(index, _)| index)
+            .collect();
+        let segments = template.split('/').count();
+        let tail = template.ends_with(":path}") && params.last() == Some(&(segments - 1));
+        Self {
+            params,
+            segments,
+            tail,
+        }
+    }
 }
 
 #[must_use]
@@ -633,16 +679,22 @@ fn match_path_params(
     route: &WsRouteState,
     actual_path: &str,
 ) -> smallvec::SmallVec<[PathParamRange; 4]> {
+    let layout = &route.layout;
     let mut ranges = SmallVec::new();
-    let mut params = route.param_segments.iter().peekable();
+    let mut params = layout.params.iter().peekable();
 
-    for (index, segment) in actual_path.split('/').enumerate().take(route.segment_count) {
+    for (index, segment) in actual_path.split('/').enumerate().take(layout.segments) {
         if params.next_if_eq(&&index).is_some() {
             let start = segment.as_ptr() as usize - actual_path.as_ptr() as usize;
+            let end = if layout.tail && index + 1 == layout.segments {
+                actual_path.len()
+            } else {
+                start + segment.len()
+            };
             ranges.push(PathParamRange {
                 name_index: ranges.len(),
                 start,
-                end: start + segment.len(),
+                end,
             });
         }
     }
@@ -654,7 +706,7 @@ fn build_scope(
     py: Python<'_>,
     parts: &Parts,
     input: &RequestInput<'_>,
-    app: &Bound<'_, PyAny>,
+    route: &WsRouteState,
 ) -> PyResult<Py<PyDict>> {
     let scope = PyDict::new(py);
     scope.set_item(intern!(py, "type"), "websocket")?;
@@ -698,7 +750,11 @@ fn build_scope(
         }
     }
     scope.set_item(intern!(py, "path_params"), path_params)?;
-    scope.set_item(intern!(py, "app"), app)?;
+    scope.set_item(intern!(py, "app"), &route.app)?;
+    scope.set_item(intern!(py, "route"), &route.route)?;
+    if let Some(state) = route.event_loop.server().lifespan_state(py) {
+        scope.set_item(intern!(py, "state"), request_state(state.bind(py))?)?;
+    }
     scope.set_item(intern!(py, "client"), input.client())?;
     if let Some(local) = input.server_addr() {
         scope.set_item(

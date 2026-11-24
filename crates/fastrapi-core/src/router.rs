@@ -293,6 +293,13 @@ fn convertors_match(
     })
 }
 
+/// The `matchit` pattern of a route path: `{name:path}` becomes `{*name}` and the other
+/// convertors are removed, as the route table registers it.
+#[must_use]
+pub fn matchit_pattern(path: &str) -> Cow<'_, str> {
+    normalize_register(path).0
+}
+
 fn normalize_register(input: &str) -> (Cow<'_, str>, bool, Vec<(String, PathConvertor)>) {
     let base = if input.starts_with('/') {
         Cow::Borrowed(input)
