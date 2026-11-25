@@ -6,7 +6,7 @@ use fastrapi_core::security::SecurityKind;
 use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyAny, PyFunction, PyModule, PyString, PyType};
+use pyo3::types::{IntoPyDict, PyAny, PyCFunction, PyFunction, PyModule, PyString, PyType};
 use std::sync::Arc;
 
 pub(super) fn adapt_security_schemes(py: Python<'_>, nodes: &mut [DependencyNode]) {
@@ -44,6 +44,7 @@ pub(super) fn adapt_security_schemes(py: Python<'_>, nodes: &mut [DependencyNode
             node.call = resolve.unbind();
         }
         node.call_layout = CallLayout::of(node.call.bind(py)).map(Arc::new);
+        node.runs_python = !node.call.bind(py).is_instance_of::<PyCFunction>();
     }
 }
 

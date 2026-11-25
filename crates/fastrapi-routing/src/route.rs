@@ -167,6 +167,8 @@ pub struct ExecutionPlan {
 pub struct PayloadSpec {
     pub dependency_needs_request: bool,
     pub all_deps_sync: bool,
+    /// whether a sync dependency runs Python code, so an async route runs its sync dependencies off the scheduler.
+    pub sync_deps_run_python: bool,
     pub needs_kwargs: bool,
     pub dependency_needs_response: bool,
     pub has_generators: bool,
@@ -204,6 +206,9 @@ impl PayloadSpec {
             .iter()
             .any(|node| node.is_async || node.is_async_generator);
         self.all_deps_sync = deps.iter().all(DependencyNode::is_sync_callable);
+        self.sync_deps_run_python = deps
+            .iter()
+            .any(|node| node.is_sync_callable() && node.runs_python);
         self.refresh_body_rules();
     }
 

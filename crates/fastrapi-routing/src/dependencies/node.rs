@@ -99,6 +99,8 @@ pub struct DependencyNode {
     pub needs_request_object: bool,
     pub context_factory: Arc<OnceLock<Py<PyAny>>>,
     pub call_layout: Option<Arc<CallLayout>>,
+    /// whether `call` runs Python code that can block, rather than a native security scheme's `_resolve`.
+    pub runs_python: bool,
 }
 
 impl DependencyNode {

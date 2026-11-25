@@ -487,6 +487,7 @@ impl RouteDecorator {
             payload: PayloadSpec {
                 dependency_needs_request: false,
                 all_deps_sync: true,
+                sync_deps_run_python: false,
                 dependency_needs_response: false,
                 has_generators: false,
                 has_async_dependencies: false,

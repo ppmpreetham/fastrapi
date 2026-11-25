@@ -16,7 +16,7 @@ use fastrapi_http::request_input::RequestInput;
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_routing::dependencies::{
     self, ResolvedDependencies, TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
-    run_teardowns_async, run_teardowns_sync, split_function_scope,
+    offload_sync, run_teardowns_async, run_teardowns_sync, split_function_scope,
 };
 use fastrapi_routing::request_data::Rejection;
 use fastrapi_routing::route::{ExecutionMode, RouteHandler};
@@ -32,6 +32,7 @@ use fastrapi_http::exceptions::plain_server_error;
 use fastrapi_http::request::create_py_request;
 use fastrapi_http::response_convert::convert_response_by_type;
 use fastrapi_http::response_convert::is_plain_or_subclass_value;
+use fastrapi_http::status::body_allowed;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::json::py_json_response_with_dump_options;
 use fastrapi_runtime::thread_state;
@@ -46,6 +47,11 @@ fn specialized_response_conversion(
 ) -> Response {
     let request_headers = request_input.map(|input| input.headers);
     if matches!(handler.response.response_type, ResponseType::PlainText)
+        && handler.response.response_model.is_none()
+        && handler
+            .response
+            .default_status
+            .is_none_or(|status| body_allowed(status.as_u16()))
         && let Ok(s) = result.cast::<PyString>()
     {
         return match fastrapi_pyutil::body::str_body(s) {
@@ -712,6 +718,7 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
     request_parts: Parts,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
+    sync_to_threadpool: bool,
 ) -> Response {
     let request_input = dependency_request_input(
         &request_parts,
@@ -724,13 +731,23 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
         if overrides_active(py, handler) {
             return None;
         }
-        Some(start_async_with_sync_deps::<NEEDS_REQ>(
-            py,
-            event_loop,
-            handler,
-            &request_input,
-            payload.as_ref(),
-        ))
+        let start = || {
+            start_async_with_sync_deps::<NEEDS_REQ>(
+                py,
+                event_loop,
+                handler,
+                &request_input,
+                payload.as_ref(),
+            )
+        };
+        // FastAPI runs a sync dependency of an async endpoint in its threadpool.
+        Some(
+            if sync_to_threadpool && handler.payload.sync_deps_run_python {
+                offload_sync(start)
+            } else {
+                start()
+            },
+        )
     });
     let Some(setup) = setup else {
         drop(request_input);
@@ -740,7 +757,7 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
             request_parts,
             param_ranges,
             payload,
-            false,
+            sync_to_threadpool,
         ))
         .await;
     };
@@ -774,6 +791,7 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
     request_parts: Parts,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
+    sync_to_threadpool: bool,
 ) -> Response {
     let request_input = dependency_request_input(
         &request_parts,
@@ -812,7 +830,7 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
                 request_parts,
                 param_ranges,
                 payload,
-                false,
+                sync_to_threadpool,
             ))
             .await;
         }
@@ -941,12 +959,26 @@ pub(crate) async fn run_py_handler(
             core_async_no_deps(event_loop, handler, request_parts, param_ranges, payload).await
         }
         ExecutionMode::AsyncSyncDepsNoReq => {
-            core_async_sync_deps::<false>(event_loop, handler, request_parts, param_ranges, payload)
-                .await
+            core_async_sync_deps::<false>(
+                event_loop,
+                handler,
+                request_parts,
+                param_ranges,
+                payload,
+                sync_to_threadpool,
+            )
+            .await
         }
         ExecutionMode::AsyncSyncDepsReq => {
-            core_async_sync_deps::<true>(event_loop, handler, request_parts, param_ranges, payload)
-                .await
+            core_async_sync_deps::<true>(
+                event_loop,
+                handler,
+                request_parts,
+                param_ranges,
+                payload,
+                sync_to_threadpool,
+            )
+            .await
         }
         ExecutionMode::AsyncAsyncDepsNoReq => {
             core_async_async_deps::<false>(
@@ -955,12 +987,20 @@ pub(crate) async fn run_py_handler(
                 request_parts,
                 param_ranges,
                 payload,
+                sync_to_threadpool,
             )
             .await
         }
         ExecutionMode::AsyncAsyncDepsReq => {
-            core_async_async_deps::<true>(event_loop, handler, request_parts, param_ranges, payload)
-                .await
+            core_async_async_deps::<true>(
+                event_loop,
+                handler,
+                request_parts,
+                param_ranges,
+                payload,
+                sync_to_threadpool,
+            )
+            .await
         }
     }
 }

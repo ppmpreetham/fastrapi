@@ -11,7 +11,7 @@ use fastrapi_runtime::py_bridge::EventLoop;
 use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyCFunction};
+use pyo3::types::PyAny;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::block_in_place;
 
@@ -73,7 +73,7 @@ async fn execute_dependencies_inner(
                         teardown_tasks,
                     )
                 };
-                if batch.iter().any(|node| runs_python_code(py, node)) {
+                if batch.iter().any(|node| node.runs_python) {
                     offload_sync(run)
                 } else {
                     run()
@@ -134,13 +134,6 @@ async fn execute_dependencies_inner(
     }
 
     Ok(resolution.results)
-}
-
-/// Whether a sync dependency runs Python code that could block, rather than a native security
-/// scheme's `_resolve`.
-#[inline]
-fn runs_python_code(py: Python<'_>, node: &DependencyNode) -> bool {
-    !node.call.bind(py).is_instance_of::<PyCFunction>()
 }
 
 /// Runs sync dependency code off the async scheduler, as FastAPI runs a sync dependency of an

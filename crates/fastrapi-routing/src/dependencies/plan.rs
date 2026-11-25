@@ -320,6 +320,7 @@ fn extract_and_flatten(
         needs_request_object: plan.needs_request_object,
         context_factory: Arc::new(OnceLock::new()),
         call_layout: None,
+        runs_python: true,
     });
 
     visited
