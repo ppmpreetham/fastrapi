@@ -47,11 +47,15 @@ impl HttpMethod {
     }
 }
 
+/// The methods whose [`HttpMethod::bit`] is set in `flags`, in the order of the enum.
+pub fn methods_in(flags: u8) -> impl Iterator<Item = HttpMethod> {
+    HttpMethod::iter().filter(move |method| flags & method.bit() != 0)
+}
+
 static ALLOW_HEADERS: LazyLock<Box<[HeaderValue]>> = LazyLock::new(|| {
     (0..=u8::MAX)
         .map(|mask| {
-            let joined = HttpMethod::iter()
-                .filter(|method| mask & method.bit() != 0)
+            let joined = methods_in(mask)
                 .map(|method| method.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");

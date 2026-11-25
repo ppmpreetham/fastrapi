@@ -4,6 +4,7 @@
 use parking_lot::RwLock;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::py_bridge::{EventLoop, request_loop};
@@ -12,6 +13,9 @@ pub struct ServerContext {
     pub(crate) event_loop: Py<PyAny>,
     pub(crate) bridge: Arc<pyaio_faq::Bridge>,
     app: OnceLock<Py<PyAny>>,
+    /// The `debug` setting of the app when the server started. Like FastAPI, which reads it
+    /// when it builds the middleware stack, a later change does not count.
+    debug: AtomicBool,
     exception_handlers: OnceLock<Py<PyDict>>,
     lifespan_state: RwLock<Option<Py<PyAny>>>,
     parent: Option<&'static Self>,
@@ -37,18 +41,26 @@ impl ServerContext {
             event_loop,
             bridge,
             app: OnceLock::new(),
+            debug: AtomicBool::new(false),
             exception_handlers: OnceLock::new(),
             lifespan_state: RwLock::new(None),
             parent,
         }
     }
 
-    pub fn set_app(&self, app: Py<PyAny>) {
+    /// Keeps the app of the server and its `debug` setting at this time.
+    pub fn set_app(&self, app: Py<PyAny>, debug: bool) {
         _ = self.app.set(app);
+        self.debug.store(debug, Ordering::Relaxed);
     }
 
     pub fn app(&self) -> Option<&Py<PyAny>> {
         self.app.get()
+    }
+
+    /// The `debug` setting of the app when the server started.
+    pub fn debug(&self) -> bool {
+        self.debug.load(Ordering::Relaxed)
     }
 
     pub fn set_exception_handlers(&self, registry: Py<PyDict>) {

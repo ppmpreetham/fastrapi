@@ -69,6 +69,9 @@ pub struct RouteTarget<H> {
     /// The methods of the route this target belongs to, as [`HttpMethod::bit`] flags.
     /// They make the `Allow` header of a 405, like Starlette's `Route.handle`.
     pub allow: u8,
+    /// For the extra target of a route that ends with `{name:path}`, which matches the path
+    /// without that parameter, the index of the parameter: its value is empty.
+    pub empty_tail: Option<usize>,
     /// The position of the route in registration order, as Starlette tries routes in order.
     order: usize,
     /// A later route registered for the same method and path, tried when this one's host or
@@ -83,6 +86,7 @@ impl<H> std::fmt::Debug for RouteTarget<H> {
             .field("convertors", &self.convertors)
             .field("host", &self.host)
             .field("allow", &self.allow)
+            .field("empty_tail", &self.empty_tail)
             .field("next", &self.next)
             .finish_non_exhaustive()
     }
@@ -208,33 +212,48 @@ impl<H> FrozenRouterBuilder<H> {
         &mut self,
         method: HttpMethod,
         path: &str,
-        handler: Arc<H>,
-        host: Option<Box<str>>,
+        handler: &Arc<H>,
+        host: Option<&str>,
         allow: u8,
     ) {
-        let idx = method as usize;
         let (normalized, has_params, convertors) = normalize_register(path);
         self.has_host_routes |= host.is_some();
-
-        let target = RouteTarget {
-            handler,
+        let order = self.route_count;
+        self.route_count += 1;
+        let target = |empty_tail| RouteTarget {
+            handler: Arc::clone(handler),
             pattern: normalized.as_ref().into(),
-            convertors: convertors.into(),
-            host,
+            convertors: convertors.as_slice().into(),
+            host: host.map(Into::into),
             allow,
-            order: self.route_count,
+            empty_tail,
+            order,
             next: None,
         };
-        self.route_count += 1;
+        // like Starlette's `path` convertor, which also matches nothing, `/p/{x:path}`
+        // matches `/p/`: matchit's catch-all does not, so that path is a target of its own.
+        if let Some((head, index)) = without_path_tail(&normalized, &convertors) {
+            self.insert(method, head.to_owned(), index > 0, target(Some(index)));
+        }
+        self.insert(method, normalized.to_string(), has_params, target(None));
+    }
 
+    fn insert(
+        &mut self,
+        method: HttpMethod,
+        pattern: String,
+        has_params: bool,
+        target: RouteTarget<H>,
+    ) {
+        let idx = method as usize;
         if has_params {
-            self.param_entries[idx].push((normalized.into_owned(), target));
-        } else {
-            match self.static_routes[idx].entry(normalized.into_owned().into_boxed_str()) {
-                Entry::Occupied(mut first) => first.get_mut().push(target),
-                Entry::Vacant(slot) => {
-                    slot.insert(target);
-                }
+            self.param_entries[idx].push((pattern, target));
+            return;
+        }
+        match self.static_routes[idx].entry(pattern.into_boxed_str()) {
+            Entry::Occupied(mut first) => first.get_mut().push(target),
+            Entry::Vacant(slot) => {
+                slot.insert(target);
             }
         }
     }
@@ -291,6 +310,22 @@ fn convertors_match(
             .find(|(param_name, _)| *param_name == name)
             .is_none_or(|(_, value)| convertor.matches(value))
     })
+}
+
+/// The pattern of a route that ends with a `{name:path}` parameter without it, and the
+/// index of that parameter among the parameters of the route.
+fn without_path_tail<'a>(
+    pattern: &'a str,
+    convertors: &[(String, PathConvertor)],
+) -> Option<(&'a str, usize)> {
+    let (name, PathConvertor::Path) = convertors.last()? else {
+        return None;
+    };
+    let head = pattern
+        .strip_suffix('}')?
+        .strip_suffix(name.as_str())?
+        .strip_suffix("{*")?;
+    Some((head, convertors.len() - 1))
 }
 
 /// The `matchit` pattern of a route path: `{name:path}` becomes `{*name}` and the other
