@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fastrapi_pyutil::cached_py_import!(
     STARLETTE_STATIC_FILES,
@@ -77,12 +77,14 @@ impl PyStaticFiles {
     #[new]
     #[pyo3(signature = (directory=None, *, packages=None, html=false, check_dir=true, follow_symlink=false))]
     fn new(
-        directory: Option<String>,
+        directory: Option<PathBuf>,
         packages: Option<Py<PyAny>>,
         html: bool,
         check_dir: bool,
         follow_symlink: bool,
     ) -> PyResult<Self> {
+        // like Starlette, the directory is any `os.PathLike` or `str`.
+        let directory = directory.map(|directory| directory.to_string_lossy().into_owned());
         let directories = resolve_directories(directory, packages)?;
         let directory = directories.first().cloned().ok_or_else(|| {
             PyRuntimeError::new_err("StaticFiles requires a directory or packages")

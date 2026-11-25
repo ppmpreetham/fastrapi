@@ -727,7 +727,7 @@ pub fn plain_server_error() -> Response {
 
 #[must_use]
 pub fn server_error_response(py: Python<'_>, err: &PyErr, server: Option<EventLoop>) -> Response {
-    let traceback = is_debug(py, server)
+    let traceback = is_debug(server)
         .then(|| format_traceback(py, err))
         .flatten();
     let mut response = match traceback {
@@ -748,12 +748,10 @@ pub fn server_error_response(py: Python<'_>, err: &PyErr, server: Option<EventLo
     response
 }
 
-fn is_debug(py: Python<'_>, server: Option<EventLoop>) -> bool {
+fn is_debug(server: Option<EventLoop>) -> bool {
     server
         .or_else(current_server)
-        .and_then(|server| server.server().app())
-        .and_then(|app| app.bind(py).getattr(intern!(py, "debug")).ok())
-        .is_some_and(|debug| debug.is_truthy().unwrap_or(false))
+        .is_some_and(|server| server.server().debug())
 }
 
 fn format_traceback(py: Python<'_>, err: &PyErr) -> Option<String> {
