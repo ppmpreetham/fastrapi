@@ -393,7 +393,7 @@ fn single_line_invalid(value: &str) -> bool {
     value.contains('\r') || value.contains('\n')
 }
 
-cached_py_import!(JSONABLE_ENCODER, "fastrapi.encoders", "jsonable_encoder");
+cached_py_import!(pub(crate) JSONABLE_ENCODER, "fastrapi.encoders", "jsonable_encoder");
 
 fn push_json_float(out: &mut String, value: f64) {
     if !value.is_finite() {

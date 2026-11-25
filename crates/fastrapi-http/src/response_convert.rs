@@ -15,7 +15,7 @@ use crate::response_api::content_type;
 use crate::response_type::{ResponseFormatter, ResponseModelCodec, ResponseType};
 use crate::responses::{PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyStreamingResponse};
 use crate::sse::PyEventSourceResponse;
-use crate::sse::{event_fields, format_sse_event, json_dumps, sse_options};
+use crate::sse::{JSONABLE_ENCODER, event_fields, format_sse_event, json_dumps, sse_options};
 use crate::stream::StreamItems;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -39,6 +39,7 @@ use pyo3::types::{
 use pyo3::{Bound, Py, PyAny, intern};
 use pyo3_async_runtimes::TaskLocals;
 use std::collections::HashSet;
+use std::str::from_utf8;
 use tokio::time::timeout;
 use tracing::error;
 
@@ -476,7 +477,7 @@ fn convert_response_value(
             ResponseType::Json | ResponseType::Auto if body_allowed(status) => {
                 return Ok(null_json_response(status));
             }
-            ResponseType::Custom => {}
+            ResponseType::Custom | ResponseType::PlainText | ResponseType::Html => {}
             _ => return Ok(status.into_response()),
         }
     }
@@ -512,27 +513,15 @@ fn convert_response_value(
     }
 
     let response = match formatter.response_type {
-        ResponseType::PlainText => {
-            let body_bytes = if let Ok(bytes) = final_result.cast::<PyBytes>() {
-                bytes_body(bytes)
-            } else {
-                final_result
-                    .cast::<PyString>()
-                    .map_err(PyErr::from)
-                    .and_then(str_body)
-                    .or_else(|_| final_result.str().and_then(|py_str| str_body(&py_str)))?
-            };
-
-            (
-                default_status,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain; charset=utf-8"),
-                )],
-                body_bytes,
-            )
-                .into_response()
-        }
+        ResponseType::PlainText => (
+            default_status,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            text_body(py, final_result)?,
+        )
+            .into_response(),
 
         ResponseType::Json => py_json_response_with_dump_options(
             py,
@@ -542,13 +531,7 @@ fn convert_response_value(
             formatter.dump_options.as_ref().map(|d| d.bind(py)),
         )?,
 
-        ResponseType::Html if final_result.is_instance_of::<PyString>() => (
-            default_status,
-            Html(str_body(final_result.cast::<PyString>()?)?),
-        )
-            .into_response(),
-
-        ResponseType::Html => convert_html_response(py, final_result),
+        ResponseType::Html => (default_status, Html(text_body(py, final_result)?)).into_response(),
 
         ResponseType::Redirect if final_result.is_instance_of::<PyString>() => {
             let location = HeaderValue::from_str(final_result.extract::<&str>()?)
@@ -576,7 +559,12 @@ fn convert_response_value(
 
         ResponseType::Custom => match &formatter.response_class {
             Some(class) => {
-                custom_class_response(py, class, final_result, formatter.default_status)?
+                // FastAPI gives the class the `jsonable_encoder` form of a value without a model.
+                let content = match model {
+                    Some(_) => final_result.clone(),
+                    None => JSONABLE_ENCODER.get(py)?.call1((final_result,))?,
+                };
+                custom_class_response(py, class, &content, formatter.default_status)?
             }
             None => py_json_response_with_status(py, default_status, final_result)?,
         },
@@ -600,6 +588,26 @@ fn convert_response_value(
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, Body::empty()))
+}
+
+/// The body of a `PlainTextResponse` or `HTMLResponse` route for a return value that is not a
+/// response. FastAPI gives the class `jsonable_encoder(value)`, and its `render` encodes a str
+/// and fails for other values.
+#[inline]
+fn text_body(py: Python<'_>, content: &Bound<'_, PyAny>) -> PyResult<Bytes> {
+    if let Ok(text) = content.cast::<PyString>() {
+        return str_body(text);
+    }
+    if content.is_none() {
+        return Ok(Bytes::new());
+    }
+    // `jsonable_encoder` decodes bytes as utf-8, so only valid utf-8 keeps its bytes as they are.
+    if let Ok(bytes) = content.cast::<PyBytes>()
+        && from_utf8(bytes.as_bytes()).is_ok()
+    {
+        return Ok(bytes_body(bytes));
+    }
+    render_body(py, &JSONABLE_ENCODER.get(py)?.call1((content,))?, "utf-8")
 }
 
 /// Builds the route's `response_class` from a plain return value, like FastAPI's
