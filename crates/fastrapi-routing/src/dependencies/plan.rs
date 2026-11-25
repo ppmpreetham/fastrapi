@@ -210,7 +210,8 @@ pub fn merge_dependencies(
 
 /// The entries of a `dependencies=[...]` argument. Like FastAPI, which reads `.dependency` of each,
 /// a plain callable raises `AttributeError`, and a value that is not iterable raises `TypeError`.
-pub fn collect_dependency_markers(
+/// The markers of a `dependencies` list, without a check of what they are.
+pub fn listed_dependency_markers(
     py: Python<'_>,
     dependencies: Option<&Py<PyAny>>,
 ) -> PyResult<Vec<Py<PyAny>>> {
@@ -220,10 +221,19 @@ pub fn collect_dependency_markers(
     else {
         return Ok(Vec::new());
     };
-    let markers = dependencies
+    dependencies
         .try_iter()?
         .map(|marker| marker.map(Bound::unbind))
-        .collect::<PyResult<Vec<_>>>()?;
+        .collect()
+}
+
+/// The markers of a `dependencies` list. Like FastAPI, which reads `marker.dependency`, a
+/// value that is not a marker raises `AttributeError`.
+pub fn collect_dependency_markers(
+    py: Python<'_>,
+    dependencies: Option<&Py<PyAny>>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let markers = listed_dependency_markers(py, dependencies)?;
     let keys = ParserKeys::new(py);
     for marker in &markers {
         marker.bind(py).getattr(keys.dependency)?;

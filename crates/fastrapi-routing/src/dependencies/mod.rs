@@ -29,7 +29,8 @@ pub use node::{
 pub use overrides::{OverrideCache, OverridePlan, RequestPlan, request_plan};
 pub(crate) use plan::is_response_annotation;
 pub use plan::{
-    collect_dependency_markers, merge_dependencies, parse_dependencies, parse_external_dependencies,
+    collect_dependency_markers, listed_dependency_markers, merge_dependencies, parse_dependencies,
+    parse_external_dependencies,
 };
 pub use schemes::register_shared_rules;
 pub use sync_exec::execute_dependencies_sync;

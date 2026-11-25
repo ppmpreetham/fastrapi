@@ -167,6 +167,7 @@ pub fn parse_route_metadata(
     let inline_async = is_async && never_suspends(py, func);
 
     let path_param_names = fastrapi_core::path::extract_path_param_names(path);
+    let convertors = params::typed_path_convertors(path);
     let dependencies = dependencies::parse_dependencies(py, func, &path_param_names)?;
 
     let dep_param_names: HashSet<String> = dependencies
@@ -213,6 +214,7 @@ pub fn parse_route_metadata(
 
             let mut parsed_param =
                 params::parse_parameter_spec(py, &param_name, &param_obj, &path_param_names)?;
+            params::apply_path_convertor(py, &mut parsed_param, &convertors)?;
 
             if parsed_param.source == ParameterSource::Body {
                 body_param_names.push(parsed_param.name.clone());

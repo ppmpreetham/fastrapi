@@ -441,6 +441,20 @@ def empty_default(field_info: FieldInfo) -> str | None:
     return kind if kind is not None and not default else None
 
 
+def converted_path_validator(kind: str, annotation, validate):
+    """The validator of a path parameter whose Starlette convertor (`int`, `float` or `uuid`)
+    changes the text before FastAPI validates it, or `None` when the annotation is the type the
+    convertor gives, so the text validates the same."""
+    from uuid import UUID
+
+    from starlette.convertors import CONVERTOR_TYPES
+
+    if annotation is {"int": int, "float": float, "uuid": UUID}[kind]:
+        return None
+    convert = CONVERTOR_TYPES[kind].convert
+    return lambda raw: validate(convert(raw))
+
+
 def validated_default(field_info: FieldInfo, validate):
     return lambda: validate(deepcopy(field_info.get_default(call_default_factory=True)))
 

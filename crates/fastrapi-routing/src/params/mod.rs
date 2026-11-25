@@ -3,11 +3,13 @@
 //! It also converts each endpoint parameter into a `ParsedParameter`.
 
 mod constraints;
+mod convertors;
 mod depends;
 mod module;
 mod parse;
 mod utils;
 
+pub use convertors::{apply_path_convertor, typed_path_convertors};
 pub use depends::{PyDepends, PySecurity};
 pub use module::{
     CallableKind, errors_with_loc, is_unset, json_error, params_module, resolved_signature,

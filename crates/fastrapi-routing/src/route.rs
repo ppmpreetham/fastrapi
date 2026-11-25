@@ -251,6 +251,10 @@ pub struct RouteHandler {
 #[derive(Clone)]
 pub struct RouteEntry {
     pub method: HttpMethod,
+    /// The methods of the declaration this entry comes from, as [`HttpMethod::bit`] flags.
+    /// fastrapi keeps one entry for each method, and the entries of one declaration share
+    /// one `route_object`, as FastAPI makes one `APIRoute` for them.
+    pub methods: u8,
     pub path: String,
     pub name: String,
     pub generate_unique_id_function: Option<Py<PyAny>>,
