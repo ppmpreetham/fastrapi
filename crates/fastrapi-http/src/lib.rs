@@ -15,7 +15,9 @@
     reason = "the pyo3 functions keep the keyword arguments of FastAPI and Starlette"
 )]
 
+mod config;
 mod macros;
+mod md5;
 
 pub mod background;
 pub mod exceptions;
@@ -27,6 +29,7 @@ pub mod request_input;
 pub mod response_api;
 pub mod response_convert;
 pub mod response_file;
+mod response_file_range;
 pub mod response_type;
 pub mod responses;
 pub mod sse;

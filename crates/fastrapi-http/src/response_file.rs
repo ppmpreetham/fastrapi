@@ -1,36 +1,44 @@
 //! This module converts a `FileResponse` into an axum response.
-//! It finds the MIME type, streams the file, and supports conditional requests and range requests.
+//! It finds the MIME type, sets the stat headers, and streams the file or the requested byte ranges.
 
-use super::response_convert::{RawHeaders, apply_raw_headers, apply_response_metadata};
+use super::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
+use super::md5::md5_hex;
+use super::response_convert::{RawHeaders, apply_raw_headers};
+use super::response_file_range::{RangeError, parse_range_header};
+use super::responses::response_status;
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use fastrapi_pyutil::cached_py_import;
 use futures_util::StreamExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
-use pyo3::{Bound, Py, PyAny, intern};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyDict;
+use pyo3::{Bound, PyAny, intern};
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::fs::Metadata;
 use std::hash::BuildHasher;
 use std::io;
-use std::iter::once;
-use std::ops::RangeInclusive;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 use tracing::error;
 
+cached_py_import!(FORMATDATE, "email.utils", "formatdate");
+
 struct MimeTables {
-    suffixes: std::collections::HashMap<String, String>,
-    encodings: std::collections::HashMap<String, String>,
-    types: std::collections::HashMap<String, String>,
+    suffixes: HashMap<String, String>,
+    encodings: HashMap<String, String>,
+    types: HashMap<String, String>,
 }
 
-static MIME_TABLES: pyo3::sync::PyOnceLock<MimeTables> = pyo3::sync::PyOnceLock::new();
+static MIME_TABLES: PyOnceLock<MimeTables> = PyOnceLock::new();
 
 fn mime_tables(py: Python<'_>) -> PyResult<&MimeTables> {
     MIME_TABLES.get_or_try_init(py, || {
@@ -120,63 +128,147 @@ fn random_boundary() -> String {
     format!("{high:016x}{low:010x}")
 }
 
-fn etag_for(metadata: &Metadata) -> Option<String> {
-    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(format!("\"{:x}-{:x}\"", modified.as_secs(), metadata.len()))
+/// Formats a float like Python's `repr` in the plain (not exponent) range that file times use.
+fn py_float_repr(value: f64) -> String {
+    let text = value.to_string();
+    if value.is_finite() && !text.contains('.') {
+        text + ".0"
+    } else {
+        text
+    }
 }
 
-fn etag_matches(value: &str, etag: &str) -> bool {
-    value
-        .split(',')
-        .map(str::trim)
-        .any(|item| item == "*" || item.trim_start_matches("W/") == etag.trim_start_matches("W/"))
-}
-
-fn if_range_matches(headers: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {
-    let Some(value) = headers
-        .get(header::IF_RANGE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return true;
+/// The `st_mtime` float of Python's `os.stat`: whole seconds (rounded down) plus
+/// `nanoseconds * 1e-9`, the way CPython computes it.
+fn stat_mtime(modified: SystemTime) -> f64 {
+    let (secs, nanos, negative) = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => (after.as_secs(), after.subsec_nanos(), false),
+        Err(err) if err.duration().subsec_nanos() == 0 => (err.duration().as_secs(), 0, true),
+        Err(err) => (
+            err.duration().as_secs().saturating_add(1),
+            1_000_000_000 - err.duration().subsec_nanos(),
+            true,
+        ),
     };
-    if etag_matches(value, etag) {
-        return true;
-    }
-    modified
-        .and_then(|time| {
-            httpdate::parse_http_date(value)
-                .ok()
-                .map(|date| time <= date)
-        })
-        .unwrap_or(false)
+    let high = u32::try_from(secs >> 32).unwrap_or(u32::MAX);
+    let low = u32::try_from(secs & 0xffff_ffff).unwrap_or(u32::MAX);
+    let whole = f64::from(high) * 4_294_967_296.0 + f64::from(low);
+    let whole = if negative { -whole } else { whole };
+    whole + f64::from(nanos) * 1e-9
 }
 
-fn conditional_not_modified(headers: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {
-    if let Some(value) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        return etag_matches(value, etag);
+/// The quoted ETag of Starlette's `set_stat_headers`: the md5 hex digest of `"{mtime}-{size}"`.
+fn stat_etag(mtime: &str, size: &str) -> String {
+    format!("\"{}\"", md5_hex(format!("{mtime}-{size}").as_bytes()))
+}
+
+/// The headers of Starlette's `set_stat_headers` for a file that the server stats itself.
+fn stat_headers(metadata: &Metadata) -> HeaderMap {
+    let size = metadata.len();
+    let mut headers = HeaderMap::with_capacity(3);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    if let Ok(modified) = metadata.modified() {
+        // httpdate cannot format a time before 1970, so such a file has no `last-modified`.
+        if modified >= UNIX_EPOCH
+            && let Ok(value) = HeaderValue::try_from(httpdate::fmt_http_date(modified))
+        {
+            headers.insert(header::LAST_MODIFIED, value);
+        }
+        let etag = stat_etag(&py_float_repr(stat_mtime(modified)), &size.to_string());
+        if let Ok(value) = HeaderValue::try_from(etag) {
+            headers.insert(header::ETAG, value);
+        }
     }
-    modified
-        .zip(
-            headers
-                .get(header::IF_MODIFIED_SINCE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| httpdate::parse_http_date(value).ok()),
-        )
-        .is_some_and(|(modified, since)| {
-            modified
-                .duration_since(UNIX_EPOCH)
-                .is_ok_and(|value| UNIX_EPOCH + Duration::from_secs(value.as_secs()) <= since)
-        })
+    headers
+}
+
+/// Starlette's `FileResponse.set_stat_headers` for a given `stat_result`. It runs once when
+/// the response is made, and it uses Python's own `str` of the values so the ETag is the same.
+pub(crate) fn set_stat_headers(
+    headers: &Bound<'_, PyAny>,
+    stat_result: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let py = headers.py();
+    let size = stat_result.getattr(intern!(py, "st_size"))?.str()?;
+    let mtime = stat_result.getattr(intern!(py, "st_mtime"))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "usegmt"), true)?;
+    let modified = FORMATDATE.get(py)?.call((&mtime,), Some(&kwargs))?;
+    let etag = stat_etag(mtime.str()?.to_str()?, size.to_str()?);
+    let setdefault = intern!(py, "setdefault");
+    headers.call_method1(setdefault, ("content-length", size))?;
+    headers.call_method1(setdefault, ("last-modified", modified))?;
+    headers.call_method1(setdefault, ("etag", etag))?;
+    Ok(())
+}
+
+/// The file size and the stat headers to use when the response does not set them. A
+/// `stat_result` given to the response is used as it is, without a look at the file.
+fn file_stat(py: Python<'_>, result: &Bound<'_, PyAny>, path: &str) -> PyResult<(u64, HeaderMap)> {
+    if let Some(stat_result) = result
+        .getattr_opt(intern!(py, "stat_result"))?
+        .filter(|value| !value.is_none())
+    {
+        let size = stat_result.getattr(intern!(py, "st_size"))?.extract()?;
+        return Ok((size, HeaderMap::new()));
+    }
+    match py.detach(|| fs::metadata(path)) {
+        Ok(metadata) if metadata.is_file() => Ok((metadata.len(), stat_headers(&metadata))),
+        Ok(_) => Err(PyRuntimeError::new_err(format!(
+            "File at path {path} is not a file."
+        ))),
+        Err(_) => Err(PyRuntimeError::new_err(format!(
+            "File at path {path} does not exist."
+        ))),
+    }
+}
+
+/// The byte ranges to send, like Starlette's `FileResponse.__call__`. An empty list means the
+/// whole file: there is no `Range`, an `If-Range` does not match, or there are too many ranges.
+#[cold]
+fn requested_ranges(
+    result: &Bound<'_, PyAny>,
+    request: &HeaderMap,
+    response: &HeaderMap,
+    size: u64,
+) -> Result<Vec<Range<u64>>, RangeError> {
+    let Some(range) = request.get(header::RANGE) else {
+        return Ok(Vec::new());
+    };
+    if let Some(if_range) = request.get(header::IF_RANGE)
+        && ![header::LAST_MODIFIED, header::ETAG]
+            .iter()
+            .any(|name| response.get(name) == Some(if_range))
+    {
+        return Ok(Vec::new());
+    }
+    // `_parse_range_header` is a classmethod, so `max_ranges` comes from the class.
+    let max_ranges = result
+        .get_type()
+        .getattr(intern!(result.py(), "max_ranges"))
+        .and_then(|value| value.extract::<i64>())
+        .map_or(FILE_MAX_RANGES, |value| usize::try_from(value).unwrap_or(0));
+    let latin1: String = range.as_bytes().iter().copied().map(char::from).collect();
+    parse_range_header(&latin1, size, max_ranges)
+}
+
+/// One byte range of the body, with its multipart header when there are several ranges.
+struct FilePart {
+    range: Range<u64>,
+    header: Option<Bytes>,
+}
+
+/// A byte count as a `u64`.
+#[inline]
+fn byte_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 fn file_stream(
     path: String,
-    ranges: Vec<RangeInclusive<u64>>,
-    boundary: Option<String>,
-    content_type: String,
+    parts: Vec<FilePart>,
+    closing: Option<Bytes>,
+    chunk_size: usize,
 ) -> Body {
     Body::from_stream(async_stream::stream! {
         // The headers are already sent, so a failure aborts the connection instead of
@@ -189,18 +281,19 @@ fn file_stream(
                 return;
             }
         };
-        for range in ranges {
-            if let Some(boundary) = &boundary {
-                yield Ok::<bytes::Bytes, io::Error>(Bytes::from(format!("--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: bytes {}-{}\r\n\r\n", range.start(), range.end())));
+        for part in parts {
+            let multipart = part.header.is_some();
+            if let Some(header) = part.header {
+                yield Ok::<Bytes, io::Error>(header);
             }
-            if let Err(err) = file.seek(SeekFrom::Start(*range.start())).await {
+            if let Err(err) = file.seek(SeekFrom::Start(part.range.start)).await {
                 error!("FileResponse could not seek in {path}: {err}");
                 yield Err(err);
                 return;
             }
-            let length = range.end().saturating_sub(*range.start()).saturating_add(1);
+            let length = part.range.end - part.range.start;
             let mut sent = 0_u64;
-            let mut chunks = ReaderStream::with_capacity((&mut file).take(length), 64 * 1024);
+            let mut chunks = ReaderStream::with_capacity((&mut file).take(length), chunk_size);
             while let Some(chunk) = chunks.next().await {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
@@ -210,7 +303,7 @@ fn file_stream(
                         return;
                     }
                 };
-                sent += chunk.len() as u64;
+                sent += byte_count(chunk.len());
                 yield Ok(chunk);
             }
             if sent < length {
@@ -218,14 +311,114 @@ fn file_stream(
                 yield Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                 return;
             }
-            if boundary.is_some() {
+            if multipart {
                 yield Ok(Bytes::from_static(b"\r\n"));
             }
         }
-        if let Some(boundary) = boundary {
-            yield Ok(Bytes::from(format!("--{boundary}--\r\n")));
+        if let Some(closing) = closing {
+            yield Ok(closing);
         }
     })
+}
+
+/// Sets a header from a value that is always valid header text.
+fn set_header(response: &mut Response, name: HeaderName, value: String) {
+    if let Ok(value) = HeaderValue::try_from(value) {
+        response.headers_mut().insert(name, value);
+    }
+}
+
+/// The parts of a `multipart/byteranges` body and its exact length, like Starlette's
+/// `generate_multipart`.
+fn multipart_parts(
+    ranges: Vec<Range<u64>>,
+    boundary: &str,
+    content_type: &[u8],
+    size: u64,
+) -> (Vec<FilePart>, Bytes, u64) {
+    let closing = Bytes::from(format!("--{boundary}--"));
+    let mut length = byte_count(closing.len());
+    let parts = ranges
+        .into_iter()
+        .map(|range| {
+            let mut header = format!("--{boundary}\r\nContent-Type: ").into_bytes();
+            header.extend_from_slice(content_type);
+            header.extend_from_slice(
+                format!(
+                    "\r\nContent-Range: bytes {}-{}/{size}\r\n\r\n",
+                    range.start,
+                    range.end - 1
+                )
+                .as_bytes(),
+            );
+            length += byte_count(header.len()) + (range.end - range.start) + 2;
+            FilePart {
+                range,
+                header: Some(Bytes::from(header)),
+            }
+        })
+        .collect();
+    (parts, closing, length)
+}
+
+/// The body and headers of a 206 response, like Starlette's `_handle_single_range` and
+/// `_handle_multiple_ranges`.
+#[cold]
+fn partial_body(
+    response: &mut Response,
+    mut ranges: Vec<Range<u64>>,
+    size: u64,
+) -> (Vec<FilePart>, Option<Bytes>) {
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    if ranges.len() == 1
+        && let Some(range) = ranges.pop()
+    {
+        set_header(
+            response,
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{size}", range.start, range.end - 1),
+        );
+        set_header(
+            response,
+            header::CONTENT_LENGTH,
+            (range.end - range.start).to_string(),
+        );
+        return (
+            vec![FilePart {
+                range,
+                header: None,
+            }],
+            None,
+        );
+    }
+    let boundary = random_boundary();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map_or(&[][..], HeaderValue::as_bytes)
+        .to_vec();
+    let (parts, closing, length) = multipart_parts(ranges, &boundary, &content_type, size);
+    set_header(
+        response,
+        header::CONTENT_TYPE,
+        format!("multipart/byteranges; boundary={boundary}"),
+    );
+    set_header(response, header::CONTENT_LENGTH, length.to_string());
+    (parts, Some(closing))
+}
+
+/// The plain text 400 or 416 response that Starlette gives for a bad `Range` header.
+#[cold]
+fn range_error_response(err: RangeError, size: u64) -> Response {
+    match err {
+        RangeError::Malformed(text) => (StatusCode::BAD_REQUEST, text).into_response(),
+        RangeError::NotSatisfiable => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+            "",
+        )
+            .into_response(),
+    }
 }
 
 pub fn convert_file_response(
@@ -233,139 +426,41 @@ pub fn convert_file_response(
     result: &Bound<'_, PyAny>,
     request_headers: Option<&HeaderMap>,
 ) -> PyResult<Response> {
-    let get_str = |attr: &Bound<'_, PyString>| -> Option<String> {
-        result
-            .getattr_opt(attr)
-            .ok()
-            .flatten()
-            .filter(|value| !value.is_none())
-            .and_then(|value| value.extract().ok())
-    };
-    let Some(path) = get_str(intern!(py, "path")) else {
+    let Some(path) = result
+        .getattr_opt(intern!(py, "path"))
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_none())
+        .and_then(|value| value.extract::<String>().ok())
+    else {
         return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
     };
-    let status = result
-        .getattr(intern!(py, "status_code"))
-        .ok()
-        .and_then(|value| value.extract::<u16>().ok())
-        .and_then(|value| StatusCode::from_u16(value).ok())
-        .unwrap_or(StatusCode::OK);
-    let metadata = match py.detach(|| fs::metadata(&path)) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => {
-            return Err(PyRuntimeError::new_err(format!(
-                "File at path {path} is not a file."
-            )));
-        }
-        Err(_) => {
-            return Err(PyRuntimeError::new_err(format!(
-                "File at path {path} does not exist."
-            )));
-        }
+    let (size, defaults) = file_stat(py, result, &path)?;
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = response_status(result, StatusCode::OK);
+    *response.headers_mut() = defaults;
+    // like `setdefault`: the response's own headers replace the stat defaults.
+    let mut response = apply_raw_headers(response, result, RawHeaders::All);
+    let ranges = match request_headers {
+        Some(request) => requested_ranges(result, request, response.headers(), size),
+        None => Ok(Vec::new()),
     };
-    let length = metadata.len();
-    let modified = metadata.modified().ok();
-    let etag = etag_for(&metadata).unwrap_or_else(|| format!("\"{length:x}\""));
-    let empty = HeaderMap::new();
-    let headers = request_headers.unwrap_or(&empty);
-    if conditional_not_modified(headers, &etag, modified) {
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, &etag)
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response()));
-    }
-    let use_range =
-        headers.get(header::RANGE).is_some() && if_range_matches(headers, &etag, modified);
-    let ranges = if use_range {
-        let value = headers
-            .get(header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let Some(ranges) = http_range_header::parse_range_header(value)
-            .ok()
-            .and_then(|ranges| ranges.validate(length).ok())
-        else {
-            return Ok(Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{length}"))
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response()));
-        };
-        ranges
-    } else if length == 0 {
-        Vec::new()
-    } else {
-        once(0..=length - 1).collect()
+    let (parts, closing) = match ranges {
+        Ok(ranges) if ranges.is_empty() => (
+            vec![FilePart {
+                range: 0..size,
+                header: None,
+            }],
+            None,
+        ),
+        Ok(ranges) => partial_body(&mut response, ranges, size),
+        Err(err) => return Ok(range_error_response(err, size)),
     };
-    let partial = use_range;
-    let multi = ranges.len() > 1;
-    let boundary = multi.then(random_boundary);
-    let declared = get_str(intern!(py, "media_type")).or_else(|| {
-        let filename = get_str(intern!(py, "filename"));
-        guess_media_type(py, filename.as_deref().unwrap_or(&path))
-            .ok()
-            .flatten()
-    });
-    let media_type = crate::response_api::content_type(
-        declared.as_deref().unwrap_or("application/octet-stream"),
-        "utf-8",
-    )
-    .into_owned();
-    let body_length = (!multi).then(|| {
-        ranges.first().map_or(0, |range| {
-            range.end().saturating_sub(*range.start()).saturating_add(1)
-        })
-    });
-    let mut builder = Response::builder()
-        .status(if partial {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            status
-        })
-        .header(header::ETAG, &etag)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(
-            header::CONTENT_TYPE,
-            boundary.as_ref().map_or_else(
-                || media_type.clone(),
-                |value| format!("multipart/byteranges; boundary={value}"),
-            ),
-        );
-    if let Some(modified) = modified {
-        builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified));
-    }
-    if let Some(length) = body_length {
-        builder = builder.header(header::CONTENT_LENGTH, length);
-    }
-    if partial
-        && !multi
-        && let Some(range) = ranges.first()
-    {
-        builder = builder.header(
-            header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", range.start(), range.end(), length),
-        );
-    }
-    if let Some(filename) = get_str(intern!(py, "filename")) {
-        let escaped = filename.replace(['"', '\\'], "");
-        let disposition_type = get_str(intern!(py, "content_disposition_type"))
-            .unwrap_or_else(|| "attachment".to_owned());
-        builder = builder.header(
-            header::CONTENT_DISPOSITION,
-            format!("{disposition_type}; filename=\"{escaped}\""),
-        );
-    }
-    let response = builder
-        .body(file_stream(path, ranges, boundary, media_type))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    let custom_headers = result
-        .getattr(intern!(py, "headers"))
-        .ok()
-        .and_then(|value| value.extract::<Py<PyDict>>().ok());
-    Ok(apply_raw_headers(
-        apply_response_metadata(py, response, custom_headers.as_ref(), None),
-        result,
-        RawHeaders::CookiesOnly,
-    ))
+    let chunk_size = result
+        .getattr(intern!(py, "chunk_size"))
+        .and_then(|value| value.extract::<usize>())
+        .unwrap_or(FILE_CHUNK_SIZE)
+        .max(1);
+    *response.body_mut() = file_stream(path, parts, closing, chunk_size);
+    Ok(response)
 }

@@ -42,8 +42,9 @@ def test_file_response_cache_and_ranges(client, app, tmp_path):
     assert partial.text == "2345"
     assert partial.headers["content-range"] == "bytes 2-5/10"
 
+    # like Starlette, only StaticFiles answers conditional requests with 304
     unchanged = client.get("/range", headers={"If-None-Match": full.headers["etag"]})
-    assert unchanged.status_code == 304
+    assert unchanged.status_code == 200
 
 
 def test_file_response_multi_range(client, app, tmp_path):

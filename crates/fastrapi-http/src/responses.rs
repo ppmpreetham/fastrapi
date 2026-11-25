@@ -1,8 +1,11 @@
 //! This module contains the Python response classes, for example `JSONResponse`, `RedirectResponse`, and `FileResponse`.
 //! It also finds the kind of a response object and validates the response model.
 
+use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
 use crate::response_api::HeadersArg;
 use crate::response_api::RenderOverrides;
+use crate::response_api::{headers as response_headers, init_headers};
+use crate::response_file::{guess_media_type, set_stat_headers};
 use axum::http::StatusCode;
 use fastrapi_pyutil::type_cache::TypeCache;
 use pyo3::prelude::*;
@@ -258,6 +261,16 @@ crate::macros::response_api_methods!(PyFileResponse, "FileResponse");
 
 #[pymethods]
 impl PyFileResponse {
+    #[classattr]
+    const fn chunk_size() -> usize {
+        FILE_CHUNK_SIZE
+    }
+
+    #[classattr]
+    const fn max_ranges() -> usize {
+        FILE_MAX_RANGES
+    }
+
     #[new]
     #[pyo3(signature = (
         path,
@@ -267,7 +280,6 @@ impl PyFileResponse {
         background=None,
         filename=None,
         stat_result=None,
-        method=None,
         content_disposition_type="attachment".to_owned()
     ))]
     #[expect(
@@ -283,38 +295,34 @@ impl PyFileResponse {
         background: Option<Py<PyAny>>,
         filename: Option<String>,
         stat_result: Option<Py<PyAny>>,
-        #[expect(
-            unused_variables,
-            reason = "part of Starlette's FileResponse signature"
-        )]
-        method: Option<&str>,
         content_disposition_type: String,
     ) -> PyResult<PyClassInitializer<Self>> {
         let headers = headers.map(|headers| headers.0.into_bound(py));
         let path = py
-            .import("os")?
-            .getattr(pyo3::intern!(py, "fspath"))?
+            .import(intern!(py, "os"))?
+            .getattr(intern!(py, "fspath"))?
             .call1((path,))?
             .extract::<String>()?;
         let media_type = match media_type {
-            Some(media_type) => Some(media_type),
-            None => Some(
-                crate::response_file::guess_media_type(py, filename.as_deref().unwrap_or(&path))?
-                    .unwrap_or_else(|| "application/octet-stream".to_owned()),
-            ),
+            Some(media_type) => media_type,
+            None => guess_media_type(py, filename.as_deref().unwrap_or(&path))?
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
         };
-        let raw_headers = crate::response_api::init_headers(
+        let raw_headers = init_headers(
             py,
             headers.as_ref().map(Bound::as_any),
             None,
             status_code,
-            media_type.as_deref(),
+            Some(&media_type),
             "utf-8",
         )?;
+        let mutable = response_headers(py, &raw_headers)?;
+        let setdefault = intern!(py, "setdefault");
+        mutable.call_method1(setdefault, ("accept-ranges", "bytes"))?;
         if let Some(filename) = &filename {
             let encoded = py
-                .import("urllib.parse")?
-                .getattr(pyo3::intern!(py, "quote"))?
+                .import(intern!(py, "urllib.parse"))?
+                .getattr(intern!(py, "quote"))?
                 .call1((filename,))?
                 .extract::<String>()?;
             let disposition = if encoded == *filename {
@@ -322,17 +330,17 @@ impl PyFileResponse {
             } else {
                 format!("{content_disposition_type}; filename*=utf-8''{encoded}")
             };
-            let headers = crate::response_api::headers(py, &raw_headers)?;
-            if !headers.contains("content-disposition")? {
-                headers.set_item("content-disposition", disposition)?;
-            }
+            mutable.call_method1(setdefault, ("content-disposition", disposition))?;
+        }
+        if let Some(stat_result) = &stat_result {
+            set_stat_headers(&mutable, stat_result.bind(py))?;
         }
         Ok(
             PyClassInitializer::from(PyResponse::empty(py)?).add_subclass(Self {
                 path,
                 status_code,
                 headers: headers.map(Bound::unbind),
-                media_type,
+                media_type: Some(media_type),
                 filename,
                 background,
                 raw_headers,
@@ -363,7 +371,7 @@ impl PyRedirectResponse {
         let url: String = url.str()?.extract()?;
         let headers = headers.map(|headers| headers.0);
         let body = PyBytes::new(py, b"").into_any().unbind();
-        let raw_headers = crate::response_api::init_headers(
+        let raw_headers = init_headers(
             py,
             headers.as_ref().map(|h| h.bind(py).as_any()),
             Some(body.bind(py)),
@@ -375,8 +383,7 @@ impl PyRedirectResponse {
             .import("urllib.parse")?
             .getattr(pyo3::intern!(py, "quote"))?
             .call1((&url, ":/%#?=@[]!$&'()*+,;"))?;
-        crate::response_api::headers(py, &raw_headers)?
-            .set_item(pyo3::intern!(py, "location"), location)?;
+        response_headers(py, &raw_headers)?.set_item(pyo3::intern!(py, "location"), location)?;
         Ok(
             PyClassInitializer::from(PyResponse::empty(py)?).add_subclass(Self {
                 url,
