@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 cached_py_import!(STARLETTE_RESPONSE, "starlette.responses", "Response");
+cached_py_import!(TYPING_ANY, "typing", "Any");
 
 struct ParserKeys<'py> {
     parameters: &'py Bound<'py, PyString>,
@@ -472,6 +473,7 @@ fn dependency_marker<'py>(
 }
 
 /// The callable of a marker: its `dependency`, or the annotation of the parameter for `Depends()`.
+/// like fastapi, an unannotated `Depends()` calls `typing.Any`.
 fn marker_target<'py>(
     keys: &ParserKeys<'py>,
     marker: &Bound<'py, PyAny>,
@@ -482,6 +484,10 @@ fn marker_target<'py>(
         return Some(dependency);
     }
     let annotation = param_obj.getattr(keys.annotation).ok()?;
+    let py = annotation.py();
+    if params::is_inspect_empty(py, &annotation) {
+        return TYPING_ANY.get(py).ok().cloned();
+    }
     Some(params::base_annotation(&annotation))
 }
 

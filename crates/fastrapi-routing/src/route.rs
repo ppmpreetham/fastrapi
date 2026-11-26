@@ -1,17 +1,23 @@
 //! Data types that describe a route after the analysis.
 //! These types hold the parsed parameters, the validators, the execution plan, and the route entries for HTTP and WebSocket routes.
 
-use crate::dependencies::{DependencyNode, InjectionType, OverrideCache, dependency_body_fields};
+use crate::annotations::{ConnectionKind, connection_kind};
+use crate::dependencies::{
+    DependencyNode, InjectionType, OverrideCache, dependency_body_fields, is_response_annotation,
+};
 use crate::kernel_params::ParamKernel;
 use crate::kernel_validation::KernelFastPath;
+use crate::params;
 use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::{ParameterConstraints, ParameterSource};
 use fastrapi_core::security::RouteSecurityRequirement;
 use fastrapi_http::response_type::ResponseFormatter;
+use fastrapi_http::responses::PyResponse;
 use fastrapi_pyutil::call::{ArgName, CallLayout};
-use pyo3::types::PyString;
-use pyo3::{Py, PyAny};
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
@@ -174,6 +180,8 @@ pub struct PayloadSpec {
     pub has_generators: bool,
     pub has_async_dependencies: bool,
     pub request_param: Option<ArgName>,
+    /// an `HTTPConnection` parameter next to `request_param`: it gets the same request.
+    pub connection_param: Option<ArgName>,
     pub response_param: Option<ArgName>,
     pub dependency_overrides: Option<Py<PyAny>>,
     pub body_param_names: Vec<Py<PyString>>,
@@ -278,14 +286,61 @@ pub struct RouteEntry {
     pub host: Option<String>,
 }
 
+/// The parameters of a WebSocket endpoint that FastAPI fills with an injected value.
+/// like FastAPI, the last parameter of each kind gets the value.
+#[derive(Clone, Default)]
+pub struct WebSocketInjections {
+    /// an `HTTPConnection` parameter: it gets the WebSocket.
+    pub connection: Option<Py<PyString>>,
+    /// a `Response` parameter: it gets a new response that is not used.
+    pub response: Option<Py<PyString>>,
+}
+
+impl WebSocketInjections {
+    /// Keeps `name` when its annotation is an injected type. A `Request` parameter is
+    /// kept out of the parameters too: like FastAPI, it registers but gets no value.
+    pub(crate) fn take(&mut self, py: Python<'_>, name: &str, param: &Bound<'_, PyAny>) -> bool {
+        let Some(annotation) = param
+            .getattr(intern!(py, "annotation"))
+            .ok()
+            .filter(|annotation| !params::is_inspect_empty(py, annotation))
+        else {
+            return false;
+        };
+        let slot = match connection_kind(py, &annotation) {
+            Some(ConnectionKind::HttpConnection) => &mut self.connection,
+            Some(ConnectionKind::Request) => return true,
+            None if is_response_annotation(py, &annotation) => &mut self.response,
+            Some(ConnectionKind::WebSocket) | None => return false,
+        };
+        *slot = Some(PyString::new(py, name).unbind());
+        true
+    }
+
+    /// Sets the injected values in the keyword arguments of the endpoint.
+    pub fn fill(&self, kwargs: &Bound<'_, PyDict>, websocket: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = kwargs.py();
+        if let Some(name) = &self.connection {
+            kwargs.set_item(name.bind(py), websocket)?;
+        }
+        if let Some(name) = &self.response {
+            kwargs.set_item(name.bind(py), py.get_type::<PyResponse>().call0()?)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct WebSocketEntry {
     pub path: String,
     pub name: String,
     pub handler: Py<PyAny>,
     pub websocket_arg: Option<Py<PyString>>,
+    pub injected: WebSocketInjections,
     pub params: Vec<ParsedParameter>,
     pub deps: SmallVec<[DependencyNode; 4]>,
+    /// the `Depends` markers of the router and of the route, for the analysis under a router prefix.
+    pub dependency_markers: Vec<Py<PyAny>>,
     pub dependency_overrides: Option<Py<PyAny>>,
     pub host: Option<String>,
 }

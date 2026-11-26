@@ -34,6 +34,9 @@ pub fn apply_request_data(
 
     if let Some(name) = &handler.payload.request_param {
         let request = create_py_request(py, request_input, payload.map(|p| p.raw().clone()))?;
+        if let Some(connection) = &handler.payload.connection_param {
+            kwargs.set(py, connection, request.bind(py))?;
+        }
         kwargs.set(py, name, request)?;
     }
 

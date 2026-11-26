@@ -18,14 +18,18 @@ fastrapi_pyutil::cached_py_import!(ASYNC_CONTEXT_MANAGER, "contextlib", "asyncco
 pub enum DependencyScope {
     Function,
     Request,
+    /// another non-empty text. like fastapi, it only changes the cache key,
+    /// and the teardown runs as for `request`.
+    Other,
 }
 
 impl DependencyScope {
     pub(super) fn of(value: &Bound<'_, PyAny>) -> Option<Self> {
         match value.extract::<&str>().ok()? {
+            "" => None,
             "function" => Some(Self::Function),
             "request" => Some(Self::Request),
-            _ => None,
+            _ => Some(Self::Other),
         }
     }
 }

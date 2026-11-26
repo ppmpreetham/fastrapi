@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::{PyAny, PyDict, PyTuple};
 
 use super::{Settings, callable, scheme};
 use crate::macros::security_settings;
@@ -133,7 +133,9 @@ impl OAuth2PasswordBearer {
         refresh_url: Option<String>,
     ) -> PyResult<()> {
         let settings = PasswordBearerSettings {
-            token_url: required_url(tokenUrl, token_url, "tokenUrl")?,
+            token_url: tokenUrl.or(token_url).ok_or_else(|| {
+                missing_arguments("OAuth2PasswordBearer", "positional", &["tokenUrl"])
+            })?,
             refresh_url: refreshUrl.or(refresh_url),
             scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             scopes,
@@ -226,13 +228,21 @@ impl OAuth2AuthorizationCodeBearer {
         token_url: Option<String>,
         refresh_url: Option<String>,
     ) -> PyResult<()> {
+        let (authorization_url, token_url) = match (
+            authorizationUrl.or(authorization_url),
+            tokenUrl.or(token_url),
+        ) {
+            (Some(authorization_url), Some(token_url)) => (authorization_url, token_url),
+            (authorization_url, token_url) => {
+                return Err(missing_code_urls(
+                    authorization_url.is_none(),
+                    token_url.is_none(),
+                ));
+            }
+        };
         let settings = AuthorizationCodeSettings {
-            authorization_url: required_url(
-                authorizationUrl,
-                authorization_url,
-                "authorizationUrl",
-            )?,
-            token_url: required_url(tokenUrl, token_url, "tokenUrl")?,
+            authorization_url,
+            token_url,
             refresh_url: refreshUrl.or(refresh_url),
             scopes,
             scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
@@ -265,10 +275,31 @@ impl OAuth2AuthorizationCodeBearer {
     }
 }
 
-fn required_url(camel: Option<String>, snake: Option<String>, name: &str) -> PyResult<String> {
-    camel
-        .or(snake)
-        .ok_or_else(|| PyTypeError::new_err(format!("missing required argument: '{name}'")))
+/// The `TypeError` that Python gives when the `__init__` of `class` misses required arguments.
+#[cold]
+fn missing_arguments(class: &str, kind: &str, names: &[&str]) -> PyErr {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    let (listed, plural) = match quoted.as_slice() {
+        [one] => (one.clone(), ""),
+        [first, second] => (format!("{first} and {second}"), "s"),
+        _ => (quoted.join(", "), "s"),
+    };
+    PyTypeError::new_err(format!(
+        "{class}.__init__() missing {} required {kind} argument{plural}: {listed}",
+        names.len()
+    ))
+}
+
+#[cold]
+fn missing_code_urls(no_authorization_url: bool, no_token_url: bool) -> PyErr {
+    let names: Vec<&str> = [
+        ("authorizationUrl", no_authorization_url),
+        ("tokenUrl", no_token_url),
+    ]
+    .into_iter()
+    .filter_map(|(name, missing)| missing.then_some(name))
+    .collect();
+    missing_arguments("OAuth2AuthorizationCodeBearer", "positional", &names)
 }
 
 /// OpenID Connect authentication class. An instance of it would be used as a
@@ -301,11 +332,11 @@ security_settings!(OpenIdConnect =>
 #[pymethods]
 impl OpenIdConnect {
     #[pyo3(signature = (
+        *args,
         openIdConnectUrl=None,
         scheme_name=None,
         description=None,
         auto_error=true,
-        *,
         openid_connect_url=None
     ))]
     #[expect(
@@ -314,18 +345,24 @@ impl OpenIdConnect {
     )]
     fn __init__(
         slf: &Bound<'_, Self>,
+        args: &Bound<'_, PyTuple>,
         openIdConnectUrl: Option<String>,
         scheme_name: Option<String>,
         description: Option<String>,
         auto_error: bool,
         openid_connect_url: Option<String>,
     ) -> PyResult<()> {
+        // like FastAPI, all the arguments are keyword-only.
+        if !args.is_empty() {
+            return Err(PyTypeError::new_err(format!(
+                "OpenIdConnect.__init__() takes 1 positional argument but {} were given",
+                args.len() + 1
+            )));
+        }
         let settings = OpenIdConnectSettings {
-            openid_connect_url: required_url(
-                openIdConnectUrl,
-                openid_connect_url,
-                "openIdConnectUrl",
-            )?,
+            openid_connect_url: openIdConnectUrl.or(openid_connect_url).ok_or_else(|| {
+                missing_arguments("OpenIdConnect", "keyword-only", &["openIdConnectUrl"])
+            })?,
             scheme_name: Some(callable::scheme_name(&slf.get_type(), scheme_name)?),
             description,
             auto_error,

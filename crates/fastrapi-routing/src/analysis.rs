@@ -6,7 +6,7 @@ use super::pydantic::is_pydantic_model;
 use crate::annotations::{ConnectionKind, connection_kind};
 use crate::dependencies::{self, DependencyNode};
 use crate::params;
-use crate::route::{ParsedParameter, PydanticValidator};
+use crate::route::{ParsedParameter, PydanticValidator, WebSocketInjections};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_http::responses::{
@@ -26,6 +26,8 @@ pub struct ParsedRouteMetadata {
     pub serialization_hint: SerializationHint,
     pub body_param_names: Vec<Py<PyString>>,
     pub request_param: Option<ArgName>,
+    /// an `HTTPConnection` parameter next to the `Request` parameter: it gets the same request.
+    pub connection_param: Option<ArgName>,
     pub response_param: Option<ArgName>,
     pub dependencies: Vec<DependencyNode>,
     pub parsed_params: Vec<ParsedParameter>,
@@ -151,8 +153,22 @@ fn never_suspends(py: Python<'_>, func: &Bound<'_, PyAny>) -> bool {
     .unwrap_or(false)
 }
 
-fn is_request_annotation(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> bool {
-    connection_kind(py, annotation) == Some(ConnectionKind::Request)
+/// like FastAPI, only the last `BackgroundTasks` and the last `SecurityScopes` parameter get a value.
+fn keep_last_injected(params: &mut Vec<ParsedParameter>) {
+    for source in [
+        ParameterSource::BackgroundTasks,
+        ParameterSource::SecurityScopes,
+    ] {
+        let Some(last) = params.iter().rposition(|param| param.source == source) else {
+            continue;
+        };
+        let mut index = 0;
+        params.retain(|param| {
+            let keep = param.source != source || index == last;
+            index += 1;
+            keep
+        });
+    }
 }
 
 pub fn parse_route_metadata(
@@ -179,6 +195,7 @@ pub fn parse_route_metadata(
     let mut body_param_names = Vec::new();
     let mut parsed_params = Vec::new();
     let mut request_param: Option<ArgName> = None;
+    let mut connection_param: Option<ArgName> = None;
     let mut response_param = None;
 
     {
@@ -206,9 +223,16 @@ pub fn parse_route_metadata(
                     response_param = Some(ArgName::intern(py, &param_name));
                     continue;
                 }
-                if is_request_annotation(py, ann) {
-                    request_param = Some(ArgName::intern(py, &param_name));
-                    continue;
+                match connection_kind(py, ann) {
+                    Some(ConnectionKind::Request) => {
+                        request_param = Some(ArgName::intern(py, &param_name));
+                        continue;
+                    }
+                    Some(ConnectionKind::HttpConnection) => {
+                        connection_param = Some(ArgName::intern(py, &param_name));
+                        continue;
+                    }
+                    Some(ConnectionKind::WebSocket) | None => {}
                 }
             }
 
@@ -259,6 +283,12 @@ pub fn parse_route_metadata(
         }
     }
 
+    keep_last_injected(&mut parsed_params);
+    // a lone `HTTPConnection` parameter takes the place of the `Request` parameter.
+    let (request_param, connection_param) = match (request_param, connection_param) {
+        (None, connection) => (connection, None),
+        both => both,
+    };
     let is_fast_path = parsed_params.is_empty() && dependencies.is_empty() && !is_async;
 
     let intern_all = |names: Vec<String>| -> Vec<Py<PyString>> {
@@ -275,6 +305,7 @@ pub fn parse_route_metadata(
         serialization_hint,
         body_param_names,
         request_param,
+        connection_param,
         response_param,
         dependencies,
         parsed_params,
@@ -286,6 +317,7 @@ pub fn parse_route_metadata(
 
 pub struct WebSocketSignature {
     pub websocket_arg: Option<Py<PyString>>,
+    pub injected: WebSocketInjections,
     pub params: Vec<ParsedParameter>,
 }
 
@@ -323,10 +355,12 @@ pub fn parse_websocket_signature(
             .map(|_| name.clone())
     });
     let mut parsed = Vec::new();
+    let mut injected = WebSocketInjections::default();
     for (index, (name, param)) in parameters.iter().enumerate() {
         if dep_param_names.contains(name)
             || keyword.as_deref() == Some(name.as_str())
             || (keyword.is_none() && index == 0)
+            || injected.take(py, name, param)
         {
             continue;
         }
@@ -339,6 +373,7 @@ pub fn parse_websocket_signature(
     }
     Ok(WebSocketSignature {
         websocket_arg: keyword.map(|name| PyString::new(py, &name).unbind()),
+        injected,
         params: parsed,
     })
 }

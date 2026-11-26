@@ -2,7 +2,7 @@
 //! The functions get the members of a union and remove `Optional`.
 
 use crate::params;
-use fastrapi_http::request::PyHTTPConnection;
+use fastrapi_http::request::{PyHTTPConnection, PyRequest};
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::lazy::LazyPyAttr;
@@ -50,12 +50,15 @@ pub fn is_none_type(obj: &Bound<'_, PyAny>) -> bool {
 }
 
 fastrapi_pyutil::cached_py_import!(STARLETTE_CONNECTION, "starlette.requests", "HTTPConnection");
+fastrapi_pyutil::cached_py_import!(STARLETTE_REQUEST, "starlette.requests", "Request");
 fastrapi_pyutil::cached_py_import!(STARLETTE_WEBSOCKET, "starlette.websockets", "WebSocket");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionKind {
     Request,
     WebSocket,
+    /// an `HTTPConnection` that is not a `Request` or a `WebSocket`: it gets the connection of any route.
+    HttpConnection,
 }
 
 pub(crate) fn connection_kind(
@@ -71,9 +74,12 @@ pub(crate) fn connection_kind(
     if class.is_subclass_of::<PyWebSocket>().unwrap_or(false) || subclass_of(&STARLETTE_WEBSOCKET) {
         return Some(ConnectionKind::WebSocket);
     }
+    if class.is_subclass_of::<PyRequest>().unwrap_or(false) || subclass_of(&STARLETTE_REQUEST) {
+        return Some(ConnectionKind::Request);
+    }
     (class.is_subclass_of::<PyHTTPConnection>().unwrap_or(false)
         || subclass_of(&STARLETTE_CONNECTION))
-    .then_some(ConnectionKind::Request)
+    .then_some(ConnectionKind::HttpConnection)
 }
 
 #[must_use]

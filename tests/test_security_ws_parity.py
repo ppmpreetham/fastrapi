@@ -247,7 +247,7 @@ def test_openapi_security_schemes_and_requirements():
     from fastapi import HTTPException as _HE  # noqa: F401
 
     oauth2 = OAuth2PasswordBearer("/token", scopes={"read": "Read"})
-    oidc = OpenIdConnect("https://id.example/.well-known")
+    oidc = OpenIdConnect(openIdConnectUrl="https://id.example/.well-known")
     app = FastrAPI()
 
     @app.get("/a")

@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Genera
 from copy import copy, deepcopy
 from dataclasses import is_dataclass
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from types import NoneType, UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
 
@@ -191,6 +191,22 @@ class Form(Body):
 class File(Form):
     def __init__(self, default: Any = Undefined, *, media_type: str = "multipart/form-data", **kwargs: Any) -> None:
         super().__init__(default, media_type=media_type, **kwargs)
+
+
+def _one_positional(init: Any) -> Any:
+    """Like FastAPI's marker functions, take at most one positional argument."""
+
+    @wraps(init)
+    def checked(self: Any, *args: Any, **kwargs: Any) -> None:
+        if len(args) > 1:
+            raise TypeError(f"{type(self).__name__}() takes from 0 to 1 positional arguments but {len(args)} were given")
+        init(self, *args, **kwargs)
+
+    return checked
+
+
+for _marker in (Param, Path, Header, Body, Form, File):
+    _marker.__init__ = _one_positional(_marker.__init__)
 
 
 def _marker_signature(default: Any = Undefined, after: str = "annotation", **extra: Any) -> inspect.Signature:
@@ -678,7 +694,7 @@ def analyze(
     else:
         alias = field_info.alias or param_name
     field_info.alias = alias
-    if isinstance(field_info, Path):
+    if is_path_param:
         assert is_scalar(field_info.annotation, upload), "Path params must be of one of the supported types"
     elif isinstance(field_info, Query):
         assert (
