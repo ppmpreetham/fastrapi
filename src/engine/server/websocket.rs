@@ -8,7 +8,7 @@ use bytes::Bytes;
 use fastrapi_core::params::PathParamRange;
 use fastrapi_routing::dependencies::{self, execute_teardowns_async};
 use fastrapi_routing::request_data::{Errors, request_param_value};
-use fastrapi_routing::route::ParsedParameter;
+use fastrapi_routing::route::{ParsedParameter, WebSocketInjections};
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::py_bridge::{EventLoop, RequestContext};
 use fastwebsockets::{
@@ -57,6 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(crate) struct WsRouteState {
     pub(crate) handler: Arc<Py<PyAny>>,
     pub(crate) websocket_arg: Option<Py<PyString>>,
+    pub(crate) injected: WebSocketInjections,
     pub(crate) app: Py<PyAny>,
     /// the `APIWebSocketRoute` that `scope["route"]` holds.
     pub(crate) route: Py<PyAny>,
@@ -265,6 +266,7 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
         if let Some(errors) = errors.into_list()? {
             return Ok(Err(websocket_validation_error(py, errors.into_any())));
         }
+        route.injected.fill(&kwargs, py_ws_obj.bind(py).as_any())?;
 
         let coroutine = if let Some(name) = &route.websocket_arg {
             kwargs.set_item(name.bind(py), py_ws_obj.clone_ref(py))?;

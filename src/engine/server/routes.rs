@@ -619,6 +619,7 @@ where
         let state = Arc::new(WsRouteState {
             handler: Arc::new(ws.handler.clone_ref(py)),
             websocket_arg: ws.websocket_arg.as_ref().map(|name| name.clone_ref(py)),
+            injected: ws.injected.clone(),
             app: app_state.app.clone_ref(py),
             route,
             params: Arc::from(ws.params.clone()),
