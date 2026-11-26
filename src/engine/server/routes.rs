@@ -6,6 +6,7 @@ use super::custom_route::install_custom_handlers;
 use super::dispatch::{dispatch_or_not_found, finish_method_not_allowed, has_method_route};
 use super::files::{add_static_mount, serve_frontend_mounts};
 use super::middleware_stack;
+use super::mount_path::{keep_mounted_slashes, mount_path_redirect, temporary_redirect};
 use super::serve::AppState;
 use crate::engine::handler_errors::log_python_error;
 
@@ -15,7 +16,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Extension, OriginalUri, Request, State};
 use axum::handler::Handler;
-use axum::http::header::{CONTENT_TYPE, HOST, LOCATION};
+use axum::http::header::{CONTENT_TYPE, HOST};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, map_request};
 use axum::response::{Html, IntoResponse, Response};
@@ -33,7 +34,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
-use tower::{Service, ServiceExt};
+use tower::{Layer, Service, ServiceExt};
 use tracing::error;
 
 use crate::engine::exception_dispatch::{
@@ -169,14 +170,12 @@ fn build_frozen_router(routes: &'static [RouteEntry]) -> &'static FrozenRouter<R
     }
     let mut frozen_router_builder = FrozenRouterBuilder::new();
     for route in routes {
-        let host: Option<Box<str>> = route.host.as_deref().map(Into::into);
-        let allow = route_methods[&RouteKey::of(route)];
         frozen_router_builder.add_route(
             route.method,
             &route.path,
-            route.handler.clone(),
-            host,
-            allow,
+            &route.handler,
+            route.host.as_deref(),
+            route_methods[&RouteKey::of(route)],
         );
     }
     Box::leak(Box::new(frozen_router_builder.build()))
@@ -212,7 +211,18 @@ fn nest_sub_apps(
         .iter()
         .filter(|mount| !is_root_mount(&mount.path))
         .try_fold(app, |app, mount| {
-            Ok(app.nest_service(&mount.path, sub_app_service(py, parent, mount)?))
+            // the slashes are kept before the mounted app routes the request.
+            let service = map_request(|mut request: Request| {
+                keep_mounted_slashes(&mut request);
+                async move { request }
+            })
+            .layer(sub_app_service(py, parent, mount)?);
+            Ok(mount_service(
+                app,
+                &mount.path,
+                service,
+                parent.redirect_slashes,
+            ))
         })
 }
 
@@ -245,17 +255,28 @@ fn mount_prefix(path: &str) -> &str {
 
 /// Mounts `service` at `path`. axum cannot nest at the root, so a mount at `/` becomes the
 /// fallback of `app`; the server keeps such a router for the requests that no route matches.
-pub(crate) fn mount_service<S>(app: Router, path: &str, service: S) -> Router
+/// Like Starlette's `Mount`, a request for `path` itself redirects to `{path}/` when the
+/// app redirects slashes.
+pub(crate) fn mount_service<S>(
+    app: Router,
+    path: &str,
+    service: S,
+    redirect_slashes: bool,
+) -> Router
 where
     S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
     S::Response: IntoResponse,
     S::Future: Send + 'static,
 {
     if is_root_mount(path) {
-        app.fallback_service(service)
-    } else {
-        app.nest_service(path, service)
+        return app.fallback_service(service);
     }
+    let guarded = map_request(move |request: Request| {
+        let redirect = mount_path_redirect(&request, redirect_slashes);
+        async move { redirect.map_or(Ok(request), Err) }
+    })
+    .layer(service);
+    app.nest_service(path, guarded)
 }
 
 /// The first app mounted at `/`. Like Starlette's `Mount("/")`, it answers each request that
@@ -283,6 +304,7 @@ fn root_mount(
             Router::new(),
             mount.clone(),
             handlers,
+            app_state.redirect_slashes,
         )));
     }
     Ok(app_config
@@ -394,7 +416,9 @@ fn sub_app_router(
     let bound = app.bind(py);
     bound.borrow_mut().apply_router_mounts(py)?;
     let event_loop = parent.event_loop.sibling(py);
-    event_loop.server().set_app(app.clone_ref(py).into_any());
+    event_loop
+        .server()
+        .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
     let custom_openapi = custom_openapi_spec(py, bound.as_any());
     let config = bound.borrow();
     let mut state = AppState::of(py, event_loop, app, &config);
@@ -673,7 +697,7 @@ fn register_mounts(
         .filter(|mount| !is_root_mount(&mount.path))
         .cloned()
         .fold(app, |current_app, mount| {
-            add_static_mount(current_app, mount, handlers)
+            add_static_mount(current_app, mount, handlers, app_state.redirect_slashes)
         });
     app_config
         .asgi_mounts
@@ -701,6 +725,7 @@ fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &AsgiAppMoun
             );
             async move { Ok::<_, Infallible>(response.await) }
         }),
+        app_state.redirect_slashes,
     )
 }
 
@@ -729,21 +754,7 @@ fn slash_redirect(
         .extensions()
         .get::<AsgiMount>()
         .map_or("", |mount| mount.root_path.as_ref());
-    let mut location = host.map_or_else(
-        || format!("{mount_prefix}{toggled}"),
-        |host| {
-            format!(
-                "{}://{host}{mount_prefix}{toggled}",
-                request_scheme(request)
-            )
-        },
-    );
-    if let Some(query) = request.uri().query() {
-        location.push('?');
-        location.push_str(query);
-    }
-    let location = HeaderValue::from_str(&location).ok()?;
-    Some((StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)]).into_response())
+    temporary_redirect(request, &format!("{mount_prefix}{toggled}"))
 }
 
 pub(crate) fn request_scheme(request: &Request) -> &str {

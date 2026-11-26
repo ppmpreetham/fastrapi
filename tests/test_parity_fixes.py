@@ -1912,12 +1912,18 @@ def test_invalid_router_dependencies_fail_at_registration():
 
     from fastrapi import APIRouter, Depends
 
+    # like FastAPI, the dependencies are checked when a route gets them.
+    router = APIRouter(dependencies=[Depends(1)])
+    FastrAPI().include_router(APIRouter(), dependencies=[Depends(1)])
+    app = FastrAPI(dependencies=[Depends(1)])
     with pytest.raises(AssertionError):
-        APIRouter(dependencies=[Depends(1)])
+        router.get("/x")(lambda: 1)
     with pytest.raises(AssertionError):
-        FastrAPI().include_router(APIRouter(), dependencies=[Depends(1)])
+        app.get("/x")(lambda: 1)
+    with_route = APIRouter()
+    with_route.get("/x")(lambda: 1)
     with pytest.raises(AssertionError):
-        FastrAPI(dependencies=[Depends(1)])
+        FastrAPI().include_router(with_route, dependencies=[Depends(1)])
 
 
 def test_startup_failure_raises_from_serve():

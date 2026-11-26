@@ -282,6 +282,9 @@ def test_async_callable_and_partial_lifecycle_handlers_are_awaited():
 
 
 def test_import_emits_no_deprecation_warnings():
-    subprocess.run([sys.executable, "-W", "error", "-c", "import fastrapi"], check=True)
+    imported = subprocess.run(
+        [sys.executable, "-W", "error", "-c", "import fastrapi"], capture_output=True, text=True
+    )
+    assert imported.returncode == 0, imported.stderr
     wsgi = "from fastrapi.middleware.wsgi import WSGIMiddleware; assert WSGIMiddleware"
     subprocess.run([sys.executable, "-c", wsgi], check=True)

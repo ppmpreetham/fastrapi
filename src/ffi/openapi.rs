@@ -7,9 +7,11 @@
 
 use crate::ffi::compat::{DefaultPlaceholder, python_source_module, register_openapi_helpers};
 use crate::ffi::decorators::{PyAPIRouter, collect_router_routes, new_api_router};
-use crate::ffi::routing::PyRouteEntry;
+use crate::ffi::routing::{PyRouteEntry, method_flags};
+use fastrapi_core::method::methods_in;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
 use fastrapi_pyutil::json::json_to_py_object;
+use fastrapi_routing::route::RouteEntry;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule, PySet};
 
@@ -143,7 +145,14 @@ pub(crate) fn add_route_objects(
         {
             let mut entry = handle.get().entry.clone();
             fastrapi_openapi::paths::apply_route_overrides(&route, &mut entry);
-            router.route_entries.lock().push(entry);
+            // one route object stands for the entries of all the methods of its declaration.
+            router
+                .route_entries
+                .lock()
+                .extend(methods_in(entry.methods).map(|method| RouteEntry {
+                    method,
+                    ..entry.clone()
+                }));
             continue;
         }
         let (Ok(path), Ok(endpoint)) = (
@@ -168,10 +177,7 @@ pub(crate) fn add_route_objects(
                 .call1((endpoint,))?;
             continue;
         };
-        let methods: Vec<String> = methods
-            .try_iter()?
-            .filter_map(|method| method.ok()?.extract().ok())
-            .collect();
+        let methods = method_flags(Some(&methods))?;
         let kwargs = PyDict::new(py);
         for option in ROUTE_OPTIONS {
             if let Ok(value) = route.getattr(option)
@@ -181,7 +187,7 @@ pub(crate) fn add_route_objects(
                 kwargs.set_item(option, value)?;
             }
         }
-        router.add_api_route_impl(py, &path, &endpoint, Some(methods), &kwargs)?;
+        router.add_api_route_impl(py, &path, &endpoint, methods, &kwargs)?;
     }
     Ok(())
 }

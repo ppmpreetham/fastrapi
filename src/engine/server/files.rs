@@ -164,6 +164,7 @@ pub(crate) fn add_static_mount(
     app: Router,
     mount: StaticMount,
     handlers: Option<EventLoop>,
+    redirect_slashes: bool,
 ) -> Router {
     let mount_path = if mount.path == "/" {
         "/".to_string()
@@ -200,7 +201,7 @@ pub(crate) fn add_static_mount(
                 Ok(origin.finish(StatusCode::NOT_FOUND.into_response()).await)
             }
         });
-        return mount_service(app, &mount_path, service);
+        return mount_service(app, &mount_path, service, redirect_slashes);
     }
 
     let serve_dir = ServeDir::new(&mount.directory).append_index_html_on_directories(mount.html);
@@ -213,7 +214,7 @@ pub(crate) fn add_static_mount(
                 Ok::<_, Infallible>(origin.finish(response).await)
             }
         });
-        return mount_service(app, &mount_path, service);
+        return mount_service(app, &mount_path, service, redirect_slashes);
     }
 
     let root = Arc::new(StaticRoot::new(PathBuf::from(mount.directory)));
@@ -236,7 +237,7 @@ pub(crate) fn add_static_mount(
         }
     });
 
-    mount_service(app, &mount_path, service)
+    mount_service(app, &mount_path, service, redirect_slashes)
 }
 
 fn frontend_safe_path(directory: &Path, request_path: &str) -> Option<PathBuf> {

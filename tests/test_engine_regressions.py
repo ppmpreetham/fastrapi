@@ -50,8 +50,8 @@ def test_override_is_live_for_async_handler_with_sync_dependency(client, app):
 
 def test_uuid_path_convertor_matches_like_starlette(client, app):
     @app.get("/items/{item_id:uuid}")
-    def item(item_id: str):
-        return {"item_id": item_id}
+    def item(item_id: uuid.UUID):
+        return {"item_id": str(item_id)}
 
     dashed = str(uuid.uuid4())
     assert client.get(f"/items/{dashed}").status_code == 200

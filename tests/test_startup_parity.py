@@ -663,4 +663,6 @@ def test_route_decorator_signature_lists_all_options():
     import inspect
 
     parameters = inspect.signature(fastrapi.FastrAPI().get).parameters
-    assert {"strict_content_type", "route_class_override"} <= set(parameters)
+    # like FastAPI, `route_class_override` is an option of `APIRouter.add_api_route` only.
+    assert "strict_content_type" in parameters
+    assert "route_class_override" not in parameters

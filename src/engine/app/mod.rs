@@ -3,6 +3,7 @@
 //! They also start the server and build the OpenAPI schema.
 
 mod constructor;
+mod copy;
 mod http_methods;
 mod middleware;
 mod mounts;
@@ -14,9 +15,10 @@ use super::config::FastrAPI;
 use super::exception_dispatch::invalidate_handler_cache;
 use super::server::serve::{serve, serve_with_reload};
 use crate::ffi::decorators::{
-    LifespanEvent, PyAPIRouter, add_api_route_kwargs, warn_on_event_deprecated,
+    LifespanEvent, PyAPIRouter, RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments,
+    ensure_positional_count, ensure_websocket_arguments, keyword_count, warn_on_event_deprecated,
 };
-use crate::ffi::routing::route_objects;
+use crate::ffi::routing::{method_flags, route_objects};
 use fastrapi_runtime::tokio_runtime::set_threads;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -72,14 +74,16 @@ impl FastrAPI {
     ///         data = await websocket.receive_text()
     ///         await websocket.send_text(f"Message text was: {data}")
     /// ```
-    #[pyo3(signature = (path, name=None, *, dependencies=None))]
+    #[pyo3(signature = (path, name=None, *args, dependencies=None))]
     fn websocket(
         &self,
         py: Python<'_>,
         path: String,
         name: Option<String>,
+        args: &Bound<'_, PyTuple>,
         dependencies: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        ensure_websocket_arguments("FastAPI.websocket", args, dependencies.as_ref())?;
         self.router
             .bind(py)
             .borrow()
@@ -124,20 +128,31 @@ impl FastrAPI {
         Ok(())
     }
 
-    #[pyo3(signature = (path, endpoint, *, methods=None, **kwargs))]
+    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs))]
     fn add_api_route(
         &self,
         py: Python<'_>,
         path: &str,
         endpoint: &Bound<'_, PyAny>,
-        methods: Option<Vec<String>>,
+        args: &Bound<'_, PyTuple>,
+        methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let route_kwargs = add_api_route_kwargs(py, kwargs)?;
-        self.router
-            .bind(py)
-            .borrow()
-            .add_api_route_impl(py, path, endpoint, methods, &route_kwargs)
+        const CALLABLE: &str = "FastAPI.add_api_route";
+        let route_kwargs = add_api_route_kwargs(py, CALLABLE, kwargs, RouteOptionSet::Decorator)?;
+        ensure_positional_count(
+            CALLABLE,
+            (3, 3),
+            3 + args.len(),
+            keyword_count(methods, kwargs),
+        )?;
+        self.router.bind(py).borrow().add_api_route_impl(
+            py,
+            path,
+            endpoint,
+            method_flags(methods)?,
+            &route_kwargs,
+        )
     }
 
     #[getter(routes)]
@@ -183,14 +198,16 @@ impl FastrAPI {
         Err(err)
     }
 
-    #[pyo3(signature = (path, methods=None, **kwargs))]
+    #[pyo3(signature = (path, *args, methods=None, **kwargs))]
     fn api_route(
         &self,
         py: Python<'_>,
         path: &str,
-        methods: Option<Vec<String>>,
+        args: &Bound<'_, PyTuple>,
+        methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        ensure_api_route_arguments("FastAPI.api_route", args, methods, kwargs)?;
         self.router
             .bind(py)
             .borrow()
@@ -237,7 +254,14 @@ impl FastrAPI {
         }
     }
 
-    const fn setup(&self) {}
+    /// FastAPI's `__init__` calls `setup`, and each later call adds the documentation routes again.
+    fn setup(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let docs = Self::docs_routes(slf)?;
+        for route in Self::new_docs_routes(slf)?.iter() {
+            docs.append(route)?;
+        }
+        Ok(())
+    }
 
     /// Include an `APIRouter` in the same app.
     ///

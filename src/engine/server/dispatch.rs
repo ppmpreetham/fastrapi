@@ -111,7 +111,7 @@ pub(crate) async fn dispatch_or_not_found(
 
     let full_path = req.uri().path();
     let path_base = full_path.as_ptr() as usize;
-    let param_ranges: SmallVec<[PathParamRange; 4]> = params_iter
+    let mut param_ranges: SmallVec<[PathParamRange; 4]> = params_iter
         .map(|params| {
             params
                 .iter()
@@ -131,6 +131,13 @@ pub(crate) async fn dispatch_or_not_found(
                 .collect()
         })
         .unwrap_or_default();
+    if let Some(name_index) = target.empty_tail {
+        param_ranges.push(PathParamRange {
+            name_index,
+            start: full_path.len(),
+            end: full_path.len(),
+        });
+    }
 
     if let Some(custom) = handler.execution.custom_handler.get()
         && req.extensions().get::<BypassCustomHandler>().is_none()

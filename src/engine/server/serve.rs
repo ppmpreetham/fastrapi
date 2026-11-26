@@ -169,7 +169,9 @@ pub(crate) fn prepare_app(py: Python<'_>, app: &Py<FastrAPI>) -> PyResult<Prepar
 
 fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyResult<PreparedApp> {
     set_server_loop(event_loop);
-    event_loop.server().set_app(app.clone_ref(py).into_any());
+    event_loop
+        .server()
+        .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
     let app_bound = app.bind(py);
     app_bound.borrow_mut().apply_router_mounts(py)?;
     let custom_openapi = super::routes::custom_openapi_spec(py, app_bound.as_any());

@@ -2,7 +2,6 @@
 
 use crate::engine::config::{DocsPaths, FastrAPI};
 use crate::engine::server::asgi_app::new_asgi_cell;
-use crate::ffi::decorators::tree::validate_dependencies;
 use crate::ffi::decorators::{ensure_routed_path, new_api_router};
 use crate::ffi::openapi::add_route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
@@ -216,7 +215,6 @@ impl FastrAPI {
         powered_by_header: Option<String>,
         telemetry: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        validate_dependencies(py, dependencies.as_ref())?;
         ensure_openapi_metadata(openapi_url.as_deref(), &title, &version)?;
         if !root_path.is_empty() {
             PyErr::warn(
