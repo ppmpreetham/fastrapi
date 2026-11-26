@@ -3,6 +3,7 @@
 //! Path matching uses the canonical parameter parser of the crate
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
@@ -12,7 +13,7 @@ use pyo3::types::{
     PyTuple,
 };
 
-use fastrapi_core::method::HttpMethod;
+use fastrapi_core::method::{HttpMethod, methods_in};
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_pyutil::json::json_to_py_object;
 use fastrapi_pyutil::lazy::LazyPyAttr;
@@ -110,6 +111,17 @@ fn validate_http_methods(methods: &Bound<'_, PyAny>) -> PyResult<()> {
 pub(crate) fn parse_http_method(method: &str) -> PyResult<HttpMethod> {
     HttpMethod::from_str(&method.to_ascii_uppercase())
         .map_err(|_| PyValueError::new_err(format!("Invalid HTTP method: {method}")))
+}
+
+/// The methods of an `api_route` or `add_api_route` call as [`HttpMethod::bit`] flags. Like
+/// FastAPI, `methods` is any iterable of names (a `str` gives its letters), and `None` is `GET`.
+pub(crate) fn method_flags(methods: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
+    let Some(methods) = methods.filter(|methods| !methods.is_none()) else {
+        return Ok(HttpMethod::GET.bit());
+    };
+    methods.try_iter()?.try_fold(0, |flags, method| {
+        Ok(flags | parse_http_method(&method?.extract::<String>()?)?.bit())
+    })
 }
 
 #[pyclass(name = "APIRoute", module = "fastrapi.routing", subclass, dict)]
@@ -369,13 +381,27 @@ pub(crate) fn route_objects<'py>(
     websockets: &[WebSocketEntry],
 ) -> PyResult<Bound<'py, PyList>> {
     let objects = PyList::empty(py);
+    let mut previous: Option<&RouteEntry> = None;
     for entry in routes {
+        // the entries of one declaration are next to each other and share one route object.
+        if previous
+            .replace(entry)
+            .is_some_and(|previous| Arc::ptr_eq(&previous.route_object, &entry.route_object))
+        {
+            continue;
+        }
         if let Some(existing) = entry.route_object.lock().as_ref() {
             objects.append(existing.bind(py))?;
             continue;
         }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("methods", vec![entry.method.as_ref()])?;
+        kwargs.set_item(
+            "methods",
+            PyList::new(
+                py,
+                methods_in(entry.methods).map(|method| PyString::new(py, method.as_ref())),
+            )?,
+        )?;
         kwargs.set_item("name", &entry.name)?;
         kwargs.set_item("include_in_schema", entry.include_in_schema)?;
         kwargs.set_item("tags", &entry.tags)?;

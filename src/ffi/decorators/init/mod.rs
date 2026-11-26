@@ -5,12 +5,15 @@
 mod http_route;
 mod options;
 
-pub(crate) use options::{add_api_route_kwargs, ensure_route_options};
+pub(crate) use options::{
+    RouteOptionSet, add_api_route_kwargs, ensure_decorator_arguments, ensure_positional_count,
+    ensure_route_options,
+};
 
 use super::router::PyAPIRouter;
 use super::tree::{chained_markers, ensure_unfrozen};
 use crate::ffi::compat::py_helpers;
-use crate::ffi::routing::parse_http_method;
+use crate::ffi::routing::{method_flags, parse_http_method};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};
 use fastrapi_core::security::{CompiledSecurityScheme, RouteSecurityRequirement};
@@ -140,10 +143,11 @@ fn func_name(func: &Bound<'_, PyAny>) -> String {
 }
 
 impl PyAPIRouter {
+    /// The decorator that adds one route for the methods in `methods`, as `HttpMethod::bit` flags.
     pub fn create_method_decorator_kw(
         &self,
         py: Python<'_>,
-        method: HttpMethod,
+        methods: u8,
         path: String,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
@@ -154,7 +158,7 @@ impl PyAPIRouter {
         let kwargs = merged_kwargs.as_ref().or(kwargs);
         let decorator = RouteDecorator {
             opts: RouteOptions::from_kwargs(py, kwargs, &self.tags, self.deprecated)?,
-            method,
+            methods,
             path,
             include_in_schema: self.include_in_schema,
             default_response_class: self
@@ -254,34 +258,15 @@ impl PyAPIRouter {
         PyCFunction::new_closure(py, None, None, closure).map(Into::into)
     }
 
+    /// The decorator of `api_route`: like FastAPI, one route has all the methods.
     pub(crate) fn create_api_route_decorator(
         &self,
         py: Python<'_>,
         path: &str,
-        methods: Option<Vec<String>>,
+        methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let decorators = methods
-            .unwrap_or_else(|| vec!["GET".to_owned()])
-            .into_iter()
-            .map(|method| {
-                let http_method = parse_http_method(&method)?;
-                self.create_method_decorator_kw(py, http_method, path.to_owned(), kwargs)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let closure = move |args: &Bound<'_, PyTuple>,
-                            _kwargs: Option<&Bound<'_, PyDict>>|
-              -> PyResult<Py<PyAny>> {
-            let func = args.get_item(0)?;
-            if decorators.is_empty() {
-                return Err(PyAssertionError::new_err(()));
-            }
-            for decorator in &decorators {
-                decorator.bind(args.py()).call1((&func,))?;
-            }
-            Ok(func.unbind())
-        };
-        PyCFunction::new_closure(py, None, None, closure).map(Into::into)
+        self.create_method_decorator_kw(py, method_flags(methods)?, path.to_owned(), kwargs)
     }
 
     pub(crate) fn add_starlette_route(
@@ -293,16 +278,15 @@ impl PyAPIRouter {
         name: Option<String>,
         _include_in_schema: bool,
     ) -> PyResult<()> {
-        let mut methods = methods.unwrap_or_else(|| vec!["GET".to_owned()]);
+        let mut methods = match methods {
+            Some(methods) => methods.iter().try_fold(0, |flags, method| {
+                parse_http_method(method).map(|method| flags | method.bit())
+            })?,
+            None => HttpMethod::GET.bit(),
+        };
         // Starlette's `Route` answers HEAD wherever it allows GET.
-        if methods
-            .iter()
-            .any(|method| method.eq_ignore_ascii_case("GET"))
-            && !methods
-                .iter()
-                .any(|method| method.eq_ignore_ascii_case("HEAD"))
-        {
-            methods.push("HEAD".to_owned());
+        if methods & HttpMethod::GET.bit() != 0 {
+            methods |= HttpMethod::HEAD.bit();
         }
         let wrapped = py_helpers(py)?
             .getattr("request_endpoint")?
@@ -310,33 +294,20 @@ impl PyAPIRouter {
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", name.unwrap_or_else(|| func_name(endpoint)))?;
         kwargs.set_item("include_in_schema", false)?;
-        self.add_api_route_impl(py, path, &wrapped, Some(methods), &kwargs)
+        self.add_api_route_impl(py, path, &wrapped, methods, &kwargs)
     }
 
+    /// Adds the route of `endpoint` for the methods in `methods`, as `HttpMethod::bit` flags.
     pub(crate) fn add_api_route_impl(
         &self,
         py: Python<'_>,
         path: &str,
         endpoint: &Bound<'_, PyAny>,
-        methods: Option<Vec<String>>,
+        methods: u8,
         kwargs: &Bound<'_, PyDict>,
     ) -> PyResult<()> {
-        if !endpoint.is_callable() {
-            return Err(PyAssertionError::new_err("An endpoint must be a callable"));
-        }
-        let methods = methods.unwrap_or_else(|| vec!["GET".to_string()]);
-        if methods.is_empty() {
-            return Err(PyAssertionError::new_err(()));
-        }
-        for method in methods {
-            let decorator = self.create_method_decorator_kw(
-                py,
-                parse_http_method(&method)?,
-                path.to_owned(),
-                Some(kwargs),
-            )?;
-            decorator.call1(py, (endpoint.clone(),))?;
-        }
+        self.create_method_decorator_kw(py, methods, path.to_owned(), Some(kwargs))?
+            .call1(py, (endpoint,))?;
         Ok(())
     }
 }

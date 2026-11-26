@@ -9,7 +9,7 @@ use pyo3::Bound;
 use pyo3::exceptions::PyTypeError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyString};
+use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
 use simd_json::OwnedValue;
 use std::num::NonZeroU32;
 
@@ -80,7 +80,8 @@ where
         .transpose()
 }
 
-pub(crate) const ADD_API_ROUTE_OPTIONS: [&str; 26] = [
+/// The keyword options of the route decorators such as `FastAPI.get` and of `FastAPI.add_api_route`.
+const ROUTE_OPTIONS: [&str; 25] = [
     "response_model",
     "status_code",
     "tags",
@@ -100,7 +101,6 @@ pub(crate) const ADD_API_ROUTE_OPTIONS: [&str; 26] = [
     "include_in_schema",
     "response_class",
     "name",
-    "route_class_override",
     "callbacks",
     "openapi_extra",
     "generate_unique_id_function",
@@ -109,14 +109,37 @@ pub(crate) const ADD_API_ROUTE_OPTIONS: [&str; 26] = [
     "rate_limit",
 ];
 
-/// Raises the `TypeError` Python gives when a route decorator such as `FastAPI.get` receives an option it does not have.
+/// The option that only `APIRouter.add_api_route` takes.
+const ROUTE_CLASS_OVERRIDE: &str = "route_class_override";
+
+/// The positional parameters of the route decorators, with `self`.
+const DECORATOR_POSITIONALS: usize = 2;
+
+/// Which keyword options a route method takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteOptionSet {
+    /// The route decorators and `FastAPI.add_api_route`.
+    Decorator,
+    /// `APIRouter.add_api_route`, which also takes `route_class_override`.
+    RouterAddApiRoute,
+}
+
+impl RouteOptionSet {
+    fn takes(self, name: &str) -> bool {
+        ROUTE_OPTIONS.contains(&name)
+            || (self == Self::RouterAddApiRoute && name == ROUTE_CLASS_OVERRIDE)
+    }
+}
+
+/// Raises the `TypeError` Python gives when a route method such as `FastAPI.get` receives an option it does not have.
 pub(crate) fn ensure_route_options(
     callable: &str,
     kwargs: Option<&Bound<'_, PyDict>>,
+    options: RouteOptionSet,
 ) -> PyResult<()> {
     for key in kwargs.into_iter().flat_map(PyDictMethods::keys) {
         let name: String = key.extract()?;
-        if !ADD_API_ROUTE_OPTIONS.contains(&name.as_str()) {
+        if !options.takes(&name) {
             return Err(PyTypeError::new_err(format!(
                 "{callable}() got an unexpected keyword argument '{name}'"
             )));
@@ -125,15 +148,81 @@ pub(crate) fn ensure_route_options(
     Ok(())
 }
 
+/// Raises the `TypeError` Python gives when `callable` receives `given` positional arguments
+/// and `keywords` keyword-only arguments, but takes `required` to `most` positional
+/// arguments. Like Python, the counts include `self`.
+pub(crate) fn ensure_positional_count(
+    callable: &str,
+    (required, most): (usize, usize),
+    given: usize,
+    keywords: usize,
+) -> PyResult<()> {
+    if given <= most {
+        return Ok(());
+    }
+    Err(too_many_positionals(
+        callable,
+        (required, most),
+        given,
+        keywords,
+    ))
+}
+
+#[cold]
+fn too_many_positionals(
+    callable: &str,
+    (required, most): (usize, usize),
+    given: usize,
+    keywords: usize,
+) -> PyErr {
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let takes = if required == most {
+        most.to_string()
+    } else {
+        format!("from {required} to {most}")
+    };
+    let given = match keywords {
+        0 => format!("{given} were"),
+        _ => format!(
+            "{given} positional argument{} (and {keywords} keyword-only argument{}) were",
+            plural(given),
+            plural(keywords)
+        ),
+    };
+    PyTypeError::new_err(format!(
+        "{callable}() takes {takes} positional argument{} but {given} given",
+        plural(most)
+    ))
+}
+
+/// Checks the arguments of a route decorator such as `FastAPI.get(path, *, ...)` as Python does:
+/// first the keyword options, then the number of positional arguments.
+pub(crate) fn ensure_decorator_arguments(
+    callable: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    ensure_route_options(callable, kwargs, RouteOptionSet::Decorator)?;
+    ensure_positional_count(
+        callable,
+        (DECORATOR_POSITIONALS, DECORATOR_POSITIONALS),
+        DECORATOR_POSITIONALS + args.len(),
+        kwargs.map_or(0, PyDictMethods::len),
+    )
+}
+
+/// The options of an `add_api_route` call, without the options set to `None` (but `response_model`).
 pub(crate) fn add_api_route_kwargs<'py>(
     py: Python<'py>,
+    callable: &str,
     kwargs: Option<&Bound<'py, PyDict>>,
+    options: RouteOptionSet,
 ) -> PyResult<Bound<'py, PyDict>> {
     let route_kwargs = PyDict::new(py);
     let Some(kwargs) = kwargs else {
         return Ok(route_kwargs);
     };
-    ensure_route_options("add_api_route", Some(kwargs))?;
+    ensure_route_options(callable, Some(kwargs), options)?;
     for (key, value) in kwargs.iter() {
         let name: String = key.extract()?;
         if !value.is_none() || name == "response_model" {

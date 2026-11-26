@@ -8,14 +8,18 @@ use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
 use pyo3::exceptions::{
     PyAssertionError, PyAttributeError, PyDeprecationWarning, PyTypeError, PyValueError,
 };
-use pyo3::types::{PyDict, PyList, PyType, PyTypeMethods as _};
+use pyo3::types::{
+    PyDict, PyDictMethods, PyList, PyTuple, PyTupleMethods, PyType, PyTypeMethods as _,
+};
 
-use super::init::parse_tags;
-use super::tree::chained_markers;
+use super::init::{
+    RouteOptionSet, add_api_route_kwargs, ensure_positional_count, ensure_route_options, parse_tags,
+};
+use super::tree::{chained_markers, listed_markers};
 use crate::engine::app::{CheckDir, frontend_mount};
 use crate::engine::config::FrontendMount;
 use crate::ffi::compat::{DefaultPlaceholder, py_helpers};
-use crate::ffi::routing::GENERATE_UNIQUE_ID;
+use crate::ffi::routing::{GENERATE_UNIQUE_ID, method_flags};
 use parking_lot::Mutex;
 use pyo3::Bound;
 use pyo3::prelude::{Py, PyAny, PyAnyMethods, PyErr, PyResult, Python, pyclass, pymethods};
@@ -97,6 +101,13 @@ fastrapi_pyutil::cached_py_import!(STARLETTE_ROUTER, "starlette.routing", "Route
 fastrapi_pyutil::cached_py_import!(STARLETTE_MATCH, "starlette.routing", "Match");
 
 impl PyAPIRouter {
+    /// Whether the router or a router it includes has a route.
+    fn has_routes(&self) -> bool {
+        !self.route_entries.lock().is_empty()
+            || !self.websocket_entries.lock().is_empty()
+            || !self.sub_routers.lock().is_empty()
+    }
+
     fn asgi<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         slf.borrow()
@@ -265,6 +276,44 @@ pub(crate) fn router_argument<'py>(
     })
 }
 
+/// The number of keyword-only arguments of an `api_route` or `add_api_route` call.
+pub(crate) fn keyword_count(
+    methods: Option<&Bound<'_, PyAny>>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> usize {
+    usize::from(methods.is_some()) + kwargs.map_or(0, PyDictMethods::len)
+}
+
+/// Checks the arguments of `api_route(path, *, methods=None, ...)` as Python does.
+pub(crate) fn ensure_api_route_arguments(
+    callable: &str,
+    args: &Bound<'_, PyTuple>,
+    methods: Option<&Bound<'_, PyAny>>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    ensure_route_options(callable, kwargs, RouteOptionSet::Decorator)?;
+    ensure_positional_count(
+        callable,
+        (2, 2),
+        2 + args.len(),
+        keyword_count(methods, kwargs),
+    )
+}
+
+/// Checks the arguments of `websocket(path, name=None, *, dependencies=None)` as Python does.
+pub(crate) fn ensure_websocket_arguments(
+    callable: &str,
+    args: &Bound<'_, PyTuple>,
+    dependencies: Option<&Py<PyAny>>,
+) -> PyResult<()> {
+    ensure_positional_count(
+        callable,
+        (2, 3),
+        3 + args.len(),
+        usize::from(dependencies.is_some()),
+    )
+}
+
 #[pymethods]
 impl PyAPIRouter {
     fn __call__<'py>(
@@ -352,7 +401,6 @@ impl PyAPIRouter {
         strict_content_type: Option<bool>,
     ) -> PyResult<Self> {
         ensure_valid_prefix(&prefix)?;
-        super::tree::validate_dependencies(py, dependencies.as_ref())?;
         let dependencies = match dependencies.filter(|deps| !deps.is_none(py)) {
             Some(deps) => py.get_type::<PyList>().call1((deps,))?,
             None => PyList::empty(py).into_any(),
@@ -565,20 +613,29 @@ impl PyAPIRouter {
         // The same as `get(path, cache_resp=True)`: the response is rendered once and then reused.
         let kwargs = PyDict::new(py);
         kwargs.set_item("cache_resp", true)?;
-        self.create_method_decorator_kw(py, HttpMethod::GET, path, Some(&kwargs))
+        self.create_method_decorator_kw(py, HttpMethod::GET.bit(), path, Some(&kwargs))
     }
 
-    #[pyo3(signature = (path, endpoint, *, methods=None, **kwargs))]
+    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs))]
     fn add_api_route(
         &self,
         py: Python<'_>,
         path: &str,
         endpoint: &Bound<'_, PyAny>,
-        methods: Option<Vec<String>>,
+        args: &Bound<'_, PyTuple>,
+        methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let kwargs = super::init::add_api_route_kwargs(py, kwargs)?;
-        self.add_api_route_impl(py, path, endpoint, methods, &kwargs)
+        const CALLABLE: &str = "APIRouter.add_api_route";
+        let route_kwargs =
+            add_api_route_kwargs(py, CALLABLE, kwargs, RouteOptionSet::RouterAddApiRoute)?;
+        ensure_positional_count(
+            CALLABLE,
+            (3, 3),
+            3 + args.len(),
+            keyword_count(methods, kwargs),
+        )?;
+        self.add_api_route_impl(py, path, endpoint, method_flags(methods)?, &route_kwargs)
     }
 
     #[getter]
@@ -597,14 +654,16 @@ impl PyAPIRouter {
         self.url_path_for_name(py, name, path_params)
     }
 
-    #[pyo3(signature = (path, methods=None, **kwargs))]
+    #[pyo3(signature = (path, *args, methods=None, **kwargs))]
     fn api_route(
         &self,
         py: Python<'_>,
         path: &str,
-        methods: Option<Vec<String>>,
+        args: &Bound<'_, PyTuple>,
+        methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        ensure_api_route_arguments("APIRouter.api_route", args, methods, kwargs)?;
         self.create_api_route_decorator(py, path, methods, kwargs)
     }
 
@@ -632,14 +691,16 @@ impl PyAPIRouter {
     ///
     /// app.include_router(router)
     /// ```
-    #[pyo3(signature = (path, name=None, *, dependencies=None))]
+    #[pyo3(signature = (path, name=None, *args, dependencies=None))]
     fn websocket(
         &self,
         py: Python<'_>,
         path: String,
         name: Option<String>,
+        args: &Bound<'_, PyTuple>,
         dependencies: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        ensure_websocket_arguments("APIRouter.websocket", args, dependencies.as_ref())?;
         self.create_ws_decorator(py, path, name, dependencies)
     }
 
@@ -706,12 +767,15 @@ impl PyAPIRouter {
         self.ensure_mutable()?;
 
         let dependencies_owned = dependencies.map(|d| d.clone().unbind());
-        super::tree::validate_dependencies(py, dependencies_owned.as_ref())?;
-        // like FastAPI, the dependencies of this router at include time come first.
-        let dependencies = chained_markers(
-            py,
-            &[self.dependencies.as_ref(), dependencies_owned.as_ref()],
-        )?;
+        // like FastAPI, the dependencies of this router at include time come first. FastAPI
+        // adds each route of the router with them, so they are checked only when it has routes.
+        let layers = [self.dependencies.as_ref(), dependencies_owned.as_ref()];
+        let dependencies = if router.borrow().has_routes() {
+            super::tree::validate_dependencies(py, dependencies_owned.as_ref())?;
+            chained_markers(py, &layers)?
+        } else {
+            listed_markers(py, &layers)?
+        };
         let included = router.borrow();
         self.startup_handlers.lock().extend(
             included

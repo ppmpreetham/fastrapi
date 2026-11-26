@@ -13,7 +13,8 @@ use fastrapi_openapi::document::deep_merge_json;
 use fastrapi_openapi::paths::parse_callbacks_to_json;
 use fastrapi_routing::analysis::get_response_type_from_class;
 use fastrapi_routing::dependencies::{
-    DependencyNode, collect_dependency_markers, merge_dependencies, parse_external_dependencies,
+    DependencyNode, collect_dependency_markers, listed_dependency_markers, merge_dependencies,
+    parse_external_dependencies,
 };
 use fastrapi_routing::route::{RouteEntry, RouteHandler, WebSocketEntry};
 use pyo3::Py;
@@ -447,6 +448,18 @@ pub(crate) fn chained_markers(
     let lists = layers
         .iter()
         .map(|layer| collect_dependency_markers(py, *layer))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(lists.into_iter().flatten().collect())
+}
+
+/// The markers of the `dependencies` lists in `layers`, in order, without a check.
+pub(crate) fn listed_markers(
+    py: Python<'_>,
+    layers: &[Option<&Py<PyAny>>],
+) -> PyResult<Vec<Py<PyAny>>> {
+    let lists = layers
+        .iter()
+        .map(|layer| listed_dependency_markers(py, *layer))
         .collect::<PyResult<Vec<_>>>()?;
     Ok(lists.into_iter().flatten().collect())
 }

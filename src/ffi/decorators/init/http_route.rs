@@ -5,7 +5,7 @@ use super::{func_name, security_requirements};
 use crate::ffi::decorators::tree::{chained_markers, ensure_unfrozen, response_class_type};
 use ahash::AHashSet;
 use fastrapi_core::body::BodyRules;
-use fastrapi_core::method::HttpMethod;
+use fastrapi_core::method::methods_in;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::response_convert::{
@@ -31,6 +31,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 use simd_json::OwnedValue;
 use smallvec::SmallVec;
+use std::iter::once;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
@@ -293,7 +294,8 @@ impl InstanceOverrides {
 /// The state of a route decorator: the route options and the settings of the router.
 pub(super) struct RouteDecorator {
     pub(super) opts: RouteOptions,
-    pub(super) method: HttpMethod,
+    /// The methods of the route, as `HttpMethod::bit` flags.
+    pub(super) methods: u8,
     pub(super) path: String,
     pub(super) include_in_schema: bool,
     pub(super) default_response_class: Option<Py<PyAny>>,
@@ -306,7 +308,16 @@ pub(super) struct RouteDecorator {
 
 impl RouteDecorator {
     /// Adds the route of the endpoint `func` to the router.
+    /// Like FastAPI's `APIRoute`, the endpoint must be callable and the route needs a method;
+    /// fastrapi keeps one entry for each method.
     pub(super) fn register(&self, py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !func.is_callable() {
+            return Err(PyAssertionError::new_err("An endpoint must be a callable"));
+        }
+        let mut methods = methods_in(self.methods);
+        let Some(first) = methods.next() else {
+            return Err(PyAssertionError::new_err(()));
+        };
         let opts = &self.opts;
         let metadata = self.metadata(py, func)?;
         let security = security_requirements(py, &metadata.dependencies);
@@ -326,7 +337,8 @@ impl RouteDecorator {
         ensure_unfrozen(&self.frozen)?;
         // The entry is built first: `endpoint_description` calls Python, which must not run under the lock.
         let entry = RouteEntry {
-            method: self.method,
+            method: first,
+            methods: self.methods,
             path: self.path.clone(),
             name,
             explicit_response_class,
@@ -371,7 +383,13 @@ impl RouteDecorator {
             security,
             host: None,
         };
-        self.routes.lock().push(entry);
+        let others: Vec<RouteEntry> = methods
+            .map(|method| RouteEntry {
+                method,
+                ..entry.clone()
+            })
+            .collect();
+        self.routes.lock().extend(once(entry).chain(others));
         Ok(())
     }
 
