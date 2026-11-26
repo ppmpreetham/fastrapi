@@ -17,12 +17,32 @@ use crate::ffi::routing::{method_flags, parse_http_method};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};
 use fastrapi_core::security::{CompiledSecurityScheme, RouteSecurityRequirement};
-use fastrapi_routing::analysis::parse_websocket_signature;
+use fastrapi_routing::analysis::{WebSocketSignature, parse_websocket_signature};
 use fastrapi_routing::dependencies::{
     DependencyNode, merge_dependencies, parse_dependencies, parse_external_dependencies,
 };
 use fastrapi_routing::route::WebSocketEntry;
 use fastrapi_routing::security::describe_scheme;
+pub(crate) use http_route::rebound_handler;
+
+/// The dependencies and the signature of a WebSocket endpoint for `path`, with the
+/// dependencies of `markers` first.
+pub(crate) fn websocket_plan(
+    py: Python<'_>,
+    func: &Bound<'_, PyAny>,
+    path: &str,
+    markers: &[Py<PyAny>],
+) -> PyResult<(SmallVec<[DependencyNode; 4]>, WebSocketSignature)> {
+    let path_param_names = extract_path_param_names(path);
+    let mut nodes = parse_dependencies(py, func, &path_param_names)?;
+    if !markers.is_empty() {
+        let external = parse_external_dependencies(py, markers, &path_param_names)?;
+        nodes = merge_dependencies(external, nodes);
+    }
+    let deps: SmallVec<[DependencyNode; 4]> = nodes.into();
+    let signature = parse_websocket_signature(py, func, path, &deps)?;
+    Ok((deps, signature))
+}
 use http_route::RouteDecorator;
 use options::{RouteOptions, extract_bound};
 use pyo3::Bound;
@@ -230,25 +250,20 @@ impl PyAPIRouter {
             let py = args.py();
             let func: Py<PyAny> = args.get_item(0)?.unbind();
 
-            let path_param_names = extract_path_param_names(&path);
             ensure_unfrozen(&frozen)?;
-            let mut nodes = parse_dependencies(py, func.bind(py), &path_param_names)?;
             let markers =
                 chained_markers(py, &[router_dependencies.as_ref(), dependencies.as_ref()])?;
-            if !markers.is_empty() {
-                let external = parse_external_dependencies(py, &markers, &path_param_names)?;
-                nodes = merge_dependencies(external, nodes);
-            }
-            let deps: SmallVec<[DependencyNode; 4]> = nodes.into();
-            let signature = parse_websocket_signature(py, func.bind(py), &path, &deps)?;
+            let (deps, signature) = websocket_plan(py, func.bind(py), &path, &markers)?;
 
             let entry = WebSocketEntry {
                 path: path.clone(),
                 name: name.clone().unwrap_or_else(|| func_name(func.bind(py))),
                 handler: func.clone_ref(py),
                 websocket_arg: signature.websocket_arg,
+                injected: signature.injected,
                 params: signature.params,
                 deps,
+                dependency_markers: markers,
                 dependency_overrides: None,
                 host: None,
             };

@@ -214,7 +214,9 @@ mod fastrapi {
         add_plain_submodules, add_starlette_middleware, register_asyncio_alias,
         register_starlette_bases, register_submodules_in_sys_modules,
     };
-    use crate::ffi::compat::{TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes};
+    use crate::ffi::compat::{
+        TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes, add_security_imports,
+    };
     use crate::ffi::routing::register as register_routing;
     use fastrapi_http::exceptions::exception_handlers_module;
 
@@ -609,6 +611,7 @@ mod fastrapi {
         encoders::register_tables(&encoders)?;
         m.add("encoders", encoders)?;
         register_submodules_in_sys_modules(m)?;
+        add_security_imports(m)?;
         m.add("exception_handlers", exception_handlers_module(py)?)?;
 
         Ok(())

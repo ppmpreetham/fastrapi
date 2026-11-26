@@ -117,6 +117,192 @@ pub(crate) fn register_security(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// The names that FastAPI's `fastapi.security` submodules import, as
+/// `(submodule, name, source module, source name)`.
+const SECURITY_IMPORTS: &[(&str, &str, &str, &str)] = &[
+    ("api_key", "Annotated", "typing", "Annotated"),
+    ("api_key", "APIKey", "fastrapi.openapi.models", "APIKey"),
+    ("api_key", "APIKeyIn", "fastrapi.openapi.models", "APIKeyIn"),
+    (
+        "api_key",
+        "SecurityBase",
+        "fastrapi.security.base",
+        "SecurityBase",
+    ),
+    (
+        "api_key",
+        "HTTPException",
+        "starlette.exceptions",
+        "HTTPException",
+    ),
+    (
+        "api_key",
+        "HTTPConnection",
+        "starlette.requests",
+        "HTTPConnection",
+    ),
+    (
+        "api_key",
+        "HTTP_401_UNAUTHORIZED",
+        "starlette.status",
+        "HTTP_401_UNAUTHORIZED",
+    ),
+    (
+        "base",
+        "SecurityBaseModel",
+        "fastrapi.openapi.models",
+        "SecurityBase",
+    ),
+    ("http", "binascii", "binascii", ""),
+    ("http", "b64decode", "base64", "b64decode"),
+    ("http", "Annotated", "typing", "Annotated"),
+    (
+        "http",
+        "HTTPException",
+        "fastrapi.exceptions",
+        "HTTPException",
+    ),
+    (
+        "http",
+        "HTTPBaseModel",
+        "fastrapi.openapi.models",
+        "HTTPBase",
+    ),
+    (
+        "http",
+        "HTTPBearerModel",
+        "fastrapi.openapi.models",
+        "HTTPBearer",
+    ),
+    (
+        "http",
+        "SecurityBase",
+        "fastrapi.security.base",
+        "SecurityBase",
+    ),
+    (
+        "http",
+        "get_authorization_scheme_param",
+        "fastrapi.security.utils",
+        "get_authorization_scheme_param",
+    ),
+    ("http", "BaseModel", "pydantic", "BaseModel"),
+    (
+        "http",
+        "HTTPConnection",
+        "starlette.requests",
+        "HTTPConnection",
+    ),
+    (
+        "http",
+        "HTTP_401_UNAUTHORIZED",
+        "starlette.status",
+        "HTTP_401_UNAUTHORIZED",
+    ),
+    ("oauth2", "Annotated", "typing", "Annotated"),
+    ("oauth2", "Any", "typing", "Any"),
+    ("oauth2", "cast", "typing", "cast"),
+    (
+        "oauth2",
+        "HTTPException",
+        "fastrapi.exceptions",
+        "HTTPException",
+    ),
+    ("oauth2", "OAuth2Model", "fastrapi.openapi.models", "OAuth2"),
+    (
+        "oauth2",
+        "OAuthFlowsModel",
+        "fastrapi.openapi.models",
+        "OAuthFlows",
+    ),
+    ("oauth2", "Form", "fastrapi.param_functions", "Form"),
+    (
+        "oauth2",
+        "SecurityBase",
+        "fastrapi.security.base",
+        "SecurityBase",
+    ),
+    (
+        "oauth2",
+        "get_authorization_scheme_param",
+        "fastrapi.security.utils",
+        "get_authorization_scheme_param",
+    ),
+    (
+        "oauth2",
+        "HTTPConnection",
+        "starlette.requests",
+        "HTTPConnection",
+    ),
+    (
+        "oauth2",
+        "HTTP_401_UNAUTHORIZED",
+        "starlette.status",
+        "HTTP_401_UNAUTHORIZED",
+    ),
+    ("open_id_connect_url", "Annotated", "typing", "Annotated"),
+    (
+        "open_id_connect_url",
+        "OpenIdConnectModel",
+        "fastrapi.openapi.models",
+        "OpenIdConnect",
+    ),
+    (
+        "open_id_connect_url",
+        "SecurityBase",
+        "fastrapi.security.base",
+        "SecurityBase",
+    ),
+    (
+        "open_id_connect_url",
+        "HTTPException",
+        "starlette.exceptions",
+        "HTTPException",
+    ),
+    (
+        "open_id_connect_url",
+        "HTTPConnection",
+        "starlette.requests",
+        "HTTPConnection",
+    ),
+    (
+        "open_id_connect_url",
+        "HTTP_401_UNAUTHORIZED",
+        "starlette.status",
+        "HTTP_401_UNAUTHORIZED",
+    ),
+];
+
+/// The submodules of `fastrapi.security` that import `Doc` in FastAPI. `annotated_doc` is not
+/// a dependency of fastrapi, so `Doc` is imported on first use.
+const SECURITY_DOC_SUBMODULES: [&str; 4] = ["api_key", "http", "oauth2", "open_id_connect_url"];
+
+/// Adds the names that FastAPI's security submodules import. like FastAPI,
+/// `fastrapi.security` has no `__all__`. it runs after all submodules are in `sys.modules`.
+pub(crate) fn add_security_imports(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = parent.py();
+    let security = parent.getattr("security")?;
+    if security.hasattr("__all__")? {
+        security.delattr("__all__")?;
+    }
+    for &(submodule, name, source, attribute) in SECURITY_IMPORTS {
+        let module = py.import(source)?;
+        let value = if attribute.is_empty() {
+            module.into_any()
+        } else {
+            module.getattr(attribute)?
+        };
+        security.getattr(submodule)?.setattr(name, value)?;
+    }
+    for submodule in SECURITY_DOC_SUBMODULES {
+        add_lazy_attributes(
+            security.getattr(submodule)?.cast()?,
+            &[("Doc", "annotated_doc")],
+        )?;
+    }
+    Ok(())
+}
+
 #[pyfunction]
 fn get_path_param_names(path: &str) -> HashSet<String> {
     extract_path_param_names(path).into_iter().collect()

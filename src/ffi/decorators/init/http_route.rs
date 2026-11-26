@@ -21,14 +21,15 @@ use fastrapi_routing::dependencies::{
     OverrideCache, merge_dependencies, parse_external_dependencies,
 };
 use fastrapi_routing::route::{
-    ExecutionMode, ExecutionPlan, PayloadSpec, RouteEntry, RouteHandler, ValidationRules,
+    ExecutionMode, ExecutionPlan, PayloadSpec, PydanticValidator, RouteEntry, RouteHandler,
+    ValidationRules,
 };
 use parking_lot::Mutex;
 use pyo3::Bound;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use simd_json::OwnedValue;
 use smallvec::SmallVec;
 use std::iter::once;
@@ -306,6 +307,75 @@ pub(super) struct RouteDecorator {
     pub(super) frozen: Arc<AtomicBool>,
 }
 
+/// The metadata of the endpoint for `path`, with the dependencies of `markers` first.
+fn route_metadata(
+    py: Python<'_>,
+    func: &Bound<'_, PyAny>,
+    path: &str,
+    markers: &[Py<PyAny>],
+) -> PyResult<ParsedRouteMetadata> {
+    let mut metadata = parse_route_metadata(py, func, path)?;
+    if !markers.is_empty() {
+        let external = parse_external_dependencies(py, markers, &extract_path_param_names(path))?;
+        metadata.dependencies = merge_dependencies(external, metadata.dependencies);
+    }
+    Ok(metadata)
+}
+
+/// The parts of a handler that come from the parameters of the endpoint, its dependencies and the path.
+fn path_payload(
+    metadata: ParsedRouteMetadata,
+    body: BodyRules,
+    path: &str,
+) -> (PayloadSpec, Vec<PydanticValidator>) {
+    let analysis = RouteAnalysis::new(&metadata);
+    let payload = PayloadSpec {
+        dependency_needs_request: false,
+        all_deps_sync: true,
+        sync_deps_run_python: false,
+        dependency_needs_response: false,
+        has_generators: false,
+        has_async_dependencies: false,
+        needs_kwargs: analysis.needs_kwargs,
+        request_param: metadata.request_param,
+        connection_param: metadata.connection_param,
+        response_param: metadata.response_param,
+        dependency_overrides: None,
+        body_param_names: metadata.body_param_names,
+        body_param_indices: analysis.body_param_indices,
+        request_param_indices: analysis.request_param_indices,
+        body,
+        dependency_reads_body: false,
+        needs_body: false,
+        override_cache: OverrideCache::default(),
+        dependencies: metadata.dependencies,
+        parsed_params: metadata.parsed_params,
+        has_multiple_query_params: analysis.has_multiple_query_params,
+        path_param_names: extract_path_param_names(path)
+            .iter()
+            .map(|name| Arc::from(name.as_str()))
+            .collect(),
+    };
+    (payload, metadata.param_validators)
+}
+
+/// The handler of a route that a router includes under a prefix with other path parameters.
+/// like FastAPI, the endpoint and the dependencies of its router are analyzed again for the full path.
+pub(crate) fn rebound_handler(
+    py: Python<'_>,
+    handler: &RouteHandler,
+    path: &str,
+    markers: &[Py<PyAny>],
+) -> PyResult<RouteHandler> {
+    let metadata = route_metadata(py, handler.execution.func.bind(py), path, markers)?;
+    let mut rebound = handler.clone();
+    (rebound.payload, rebound.validation.param_validators) =
+        path_payload(metadata, handler.payload.body, path);
+    rebound.payload.refresh_dependency_flags();
+    rebound.assign_execution_mode();
+    Ok(rebound)
+}
+
 impl RouteDecorator {
     /// Adds the route of the endpoint `func` to the router.
     /// Like FastAPI's `APIRoute`, the endpoint must be callable and the route needs a method;
@@ -319,7 +389,12 @@ impl RouteDecorator {
             return Err(PyAssertionError::new_err(()));
         };
         let opts = &self.opts;
-        let metadata = self.metadata(py, func)?;
+        // like FastAPI, the route copies the dependencies of the router when it is added.
+        let markers = chained_markers(
+            py,
+            &[self.dependencies.as_ref(), self.opts.dependencies.as_ref()],
+        )?;
+        let metadata = route_metadata(py, func, &self.path, &markers)?;
         let security = security_requirements(py, &metadata.dependencies);
         let response_class = self.response_class(py);
         let explicit_response_class = response_class.is_some();
@@ -367,10 +442,7 @@ impl RouteDecorator {
                 .map(|responses| responses.clone_ref(py)),
             openapi_extra: opts.openapi_extra.clone().or(overrides.openapi_extra),
             callbacks: opts.callbacks.clone(),
-            dependency_markers: opts
-                .dependencies
-                .as_ref()
-                .map(|markers| markers.clone_ref(py)),
+            dependency_markers: Some(PyList::new(py, markers)?.into_any().unbind()),
             callback_routes: opts
                 .callback_routes
                 .as_ref()
@@ -391,22 +463,6 @@ impl RouteDecorator {
             .collect();
         self.routes.lock().extend(once(entry).chain(others));
         Ok(())
-    }
-
-    /// The metadata of the endpoint, with the dependencies of the router and of the route.
-    fn metadata(&self, py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult<ParsedRouteMetadata> {
-        let mut metadata = parse_route_metadata(py, func, &self.path)?;
-        // like FastAPI, the route copies the dependencies of the router when it is added.
-        let markers = chained_markers(
-            py,
-            &[self.dependencies.as_ref(), self.opts.dependencies.as_ref()],
-        )?;
-        if !markers.is_empty() {
-            let path_param_names = extract_path_param_names(&self.path);
-            let external = parse_external_dependencies(py, &markers, &path_param_names)?;
-            metadata.dependencies = merge_dependencies(external, metadata.dependencies);
-        }
-        Ok(metadata)
     }
 
     /// The response class of the route, else of the route class, else of the router.
@@ -463,7 +519,6 @@ impl RouteDecorator {
         response_class: Option<Py<PyAny>>,
     ) -> PyResult<RouteHandler> {
         let opts = &self.opts;
-        let analysis = RouteAnalysis::new(&metadata);
         let stream_factory = generator_stream_factory(
             py,
             func,
@@ -476,10 +531,6 @@ impl RouteDecorator {
             .map_or(metadata.response_type, |class| {
                 response_class_type(py, class.bind(py))
             });
-        let path_param_names: Vec<Arc<str>> = extract_path_param_names(&self.path)
-            .into_iter()
-            .map(|s| Arc::from(s.as_str()))
-            .collect();
         let response_model = self.response_model(py, func)?;
         let serialization_hint = if opts.bypass_serialization {
             SerializationHint::Unknown
@@ -489,47 +540,33 @@ impl RouteDecorator {
             metadata.serialization_hint
         };
 
+        let execution_flags = (
+            metadata.is_async,
+            metadata.inline_async,
+            metadata.is_fast_path,
+        );
+        let body = BodyRules {
+            strict_content_type: opts.strict_content_type,
+            ..BodyRules::default()
+        };
+        let (payload, param_validators) = path_payload(metadata, body, &self.path);
+        let (is_async, inline_async, is_fast_path) = execution_flags;
         let mut handler = RouteHandler {
             execution: ExecutionPlan {
                 func: func.clone().unbind(),
                 call_layout: CallLayout::of(func).map(Arc::new),
-                is_async: metadata.is_async,
-                inline_async: metadata.inline_async,
-                is_fast_path: metadata.is_fast_path,
+                is_async,
+                inline_async,
+                is_fast_path,
                 execution_mode: ExecutionMode::SyncNoArgs,
                 cache_response: opts.cache_resp,
                 rate_limit_per_second: opts.rate_limit,
                 custom_handler: OnceLock::new(),
                 operation_spans: false,
             },
-            payload: PayloadSpec {
-                dependency_needs_request: false,
-                all_deps_sync: true,
-                sync_deps_run_python: false,
-                dependency_needs_response: false,
-                has_generators: false,
-                has_async_dependencies: false,
-                needs_kwargs: analysis.needs_kwargs,
-                request_param: metadata.request_param.clone(),
-                response_param: metadata.response_param.clone(),
-                dependency_overrides: None,
-                body_param_names: metadata.body_param_names,
-                body_param_indices: analysis.body_param_indices,
-                request_param_indices: analysis.request_param_indices,
-                body: BodyRules {
-                    strict_content_type: opts.strict_content_type,
-                    ..BodyRules::default()
-                },
-                dependency_reads_body: false,
-                needs_body: false,
-                override_cache: OverrideCache::default(),
-                dependencies: metadata.dependencies,
-                parsed_params: metadata.parsed_params,
-                has_multiple_query_params: analysis.has_multiple_query_params,
-                path_param_names,
-            },
+            payload,
             validation: ValidationRules {
-                param_validators: metadata.param_validators,
+                param_validators,
                 bypass_serialization: opts.bypass_serialization,
             },
             response: ResponseFormatter {

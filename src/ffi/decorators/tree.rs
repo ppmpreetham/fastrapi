@@ -1,7 +1,7 @@
 //! The flattening of a tree of `APIRouter` objects into one list of routes.
 //! It applies the prefixes and the dependencies of the parent routers to each route.
 
-use super::init::{merge_tags, security_requirements};
+use super::init::{merge_tags, rebound_handler, security_requirements, websocket_plan};
 use super::router::SubRouterMount;
 use super::router::collect_router_routes;
 use crate::ffi::decorators::PyAPIRouter;
@@ -314,6 +314,7 @@ impl<'a> Scope<'a> {
         let level = self.level;
         entry.tags = merge_tags(self.tags.clone(), entry.tags);
         entry.path = join_path(&self.full_prefix, &entry.path);
+        entry.handler = handler_for_path(py, &entry)?;
         entry.responses = merge_responses(py, &[self.responses.as_ref(), entry.responses.as_ref()]);
         if entry.generate_unique_id_function.is_none() {
             entry.generate_unique_id_function = level
@@ -350,12 +351,29 @@ impl<'a> Scope<'a> {
     }
 
     /// A WebSocket route of the router, with the prefix and the dependencies of the parent routers.
-    fn websocket(&self, mut ws: WebSocketEntry, chain: &[DependencyNode]) -> WebSocketEntry {
+    /// like FastAPI, a prefix that changes the path parameters makes the route analyze its endpoint again.
+    fn websocket(
+        &self,
+        py: Python<'_>,
+        mut ws: WebSocketEntry,
+        chain_cache: &mut ChainCache,
+    ) -> PyResult<WebSocketEntry> {
+        let local_names = extract_path_param_names(&ws.path);
         ws.path = join_path(&self.full_prefix, &ws.path);
-        if !chain.is_empty() {
+        let names = extract_path_param_names(&ws.path);
+        if names != local_names {
+            let (deps, signature) =
+                websocket_plan(py, ws.handler.bind(py), &ws.path, &ws.dependency_markers)?;
+            ws.deps = deps;
+            ws.websocket_arg = signature.websocket_arg;
+            ws.injected = signature.injected;
+            ws.params = signature.params;
+        }
+        if !self.level.dependencies.is_empty() {
+            let chain = chain_nodes(py, &self.level.dependencies, names, chain_cache)?;
             ws.deps = merge_dependencies(chain.to_vec(), ws.deps.into_vec()).into();
         }
-        ws
+        Ok(ws)
     }
 
     /// The level of a router that the router of this level includes.
@@ -509,11 +527,6 @@ fn flatten_level(
             .push(scope.route(py, entry, &mut chain_cache)?);
     }
     let ws_entries = router.websocket_entries.lock().clone();
-    let ws_chain = if scope.level.dependencies.is_empty() || ws_entries.is_empty() {
-        Vec::new()
-    } else {
-        chain_nodes(py, &scope.level.dependencies, Vec::new(), &mut chain_cache)?.to_vec()
-    };
     let mut routes = router.route_entries.lock().clone().into_iter();
     let mut websockets = ws_entries.into_iter();
     let (mut routes_taken, mut websockets_taken) = (0, 0);
@@ -525,12 +538,13 @@ fn flatten_level(
         {
             flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
         }
-        flat.websockets.extend(
-            websockets
-                .by_ref()
-                .take(sub.websockets_before.saturating_sub(websockets_taken))
-                .map(|ws| scope.websocket(ws, &ws_chain)),
-        );
+        for ws in websockets
+            .by_ref()
+            .take(sub.websockets_before.saturating_sub(websockets_taken))
+        {
+            flat.websockets
+                .push(scope.websocket(py, ws, &mut chain_cache)?);
+        }
         routes_taken = routes_taken.max(sub.routes_before);
         websockets_taken = websockets_taken.max(sub.websockets_before);
         flatten_level(py, scope.child(py, sub)?, freeze, flat)?;
@@ -538,9 +552,28 @@ fn flatten_level(
     for entry in routes {
         flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
     }
-    flat.websockets
-        .extend(websockets.map(|ws| scope.websocket(ws, &ws_chain)));
+    for ws in websockets {
+        flat.websockets
+            .push(scope.websocket(py, ws, &mut chain_cache)?);
+    }
     Ok(())
+}
+
+/// The handler of `entry` for its full path.
+/// like FastAPI, a prefix that changes the path parameters makes the route analyze its endpoint again.
+fn handler_for_path(py: Python<'_>, entry: &RouteEntry) -> PyResult<Arc<RouteHandler>> {
+    let handler = &entry.handler;
+    let names = extract_path_param_names(&entry.path);
+    let known = &handler.payload.path_param_names;
+    if names
+        .iter()
+        .map(String::as_str)
+        .eq(known.iter().map(AsRef::as_ref))
+    {
+        return Ok(Arc::clone(handler));
+    }
+    let markers = listed_markers(py, &[entry.dependency_markers.as_ref()])?;
+    rebound_handler(py, handler, &entry.path, &markers).map(Arc::new)
 }
 
 fn chain_nodes<'c>(
