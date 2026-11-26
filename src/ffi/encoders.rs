@@ -1,7 +1,7 @@
 //! The native `fastrapi.encoders` Python module.
 //! It contains `jsonable_encoder`, which converts Python objects into values that JSON can encode.
 
-use pyo3::exceptions::{PyAssertionError, PyRecursionError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyRecursionError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -11,6 +11,7 @@ use pyo3::types::{
 
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::config::MAX_JSON_DEPTH;
+use fastrapi_pyutil::json::object_fields;
 use pyo3::Bound;
 
 cached_py_import!(BASE_MODEL, "pydantic", "BaseModel");
@@ -21,7 +22,6 @@ cached_py_import!(GENERATOR_TYPE, "types", "GeneratorType");
 cached_py_import!(DEQUE, "collections", "deque");
 cached_py_import!(IS_DATACLASS, "dataclasses", "is_dataclass");
 cached_py_import!(AS_DICT, "dataclasses", "asdict");
-cached_py_import!(VARS, "builtins", "vars");
 
 static TABLES: PyOnceLock<(Py<PyDict>, Py<PyDict>)> = PyOnceLock::new();
 
@@ -170,24 +170,7 @@ fn encode_fallback<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Fallback<'py>> {
             return encoder.call1((obj,)).map(Fallback::Encoded);
         }
     }
-    let data = match py.get_type::<PyDict>().call1((obj,)) {
-        Ok(data) => Ok(data),
-        Err(dict_error) => VARS.get(py)?.call1((obj,)).map_err(|vars_error| {
-            let errors = PyList::new(
-                py,
-                [
-                    dict_error.into_value(py),
-                    vars_error.clone_ref(py).into_value(py),
-                ],
-            );
-            let error = match errors {
-                Ok(errors) => PyValueError::new_err((errors.unbind(),)),
-                Err(error) => error,
-            };
-            error.set_cause(py, Some(vars_error));
-            error
-        }),
-    }?;
+    let data = object_fields(py, obj)?;
     Ok(Fallback::Data(data))
 }
 

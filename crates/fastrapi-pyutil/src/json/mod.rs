@@ -11,11 +11,13 @@ mod write;
 
 pub use classify::{
     PyJsonKind, SerializationHint, classify_py_value, dataclasses_asdict, is_enum_instance,
+    object_fields,
 };
 pub use keys::cached_key;
 pub use response::{
-    json_response, json_response_with_status, py_json_response, py_json_response_with_dump_options,
-    py_json_response_with_status, py_json_response_with_status_hint,
+    json_response, json_response_with_status, plain_json_response_with_status, py_json_response,
+    py_json_response_with_dump_options, py_json_response_with_status,
+    py_json_response_with_status_hint,
 };
 pub use scalars::{
     json_io_error, json_ser_error, write_json_bytes, write_json_float, write_json_string,

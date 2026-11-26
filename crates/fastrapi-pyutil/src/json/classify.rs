@@ -3,6 +3,7 @@
 use crate::cached_py_import;
 use crate::lazy::LazyPyAttr;
 use crate::type_cache::TypeCache;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyMemoryView;
@@ -21,6 +22,7 @@ cached_py_import!(DECIMAL_TYPE, "decimal", "Decimal");
 cached_py_import!(UUID_TYPE, "uuid", "UUID");
 cached_py_import!(PURE_PATH_TYPE, "pathlib", "PurePath");
 cached_py_import!(IP_ADDRESS_BASE, "ipaddress", "_IPAddressBase");
+cached_py_import!(VARS, "builtins", "vars");
 
 static BY_ALIAS: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
 
@@ -176,14 +178,36 @@ fn probe_object_kind(py: Python<'_>, value: &Bound<'_, PyAny>) -> ObjKind {
     }
 }
 
-pub(super) fn object_fields<'py>(
+/// The fields of a plain object: `dict(value)`, else `vars(value)`.
+/// like `jsonable_encoder`, the error is a `ValueError` that holds both errors.
+pub fn object_fields<'py>(
     py: Python<'py>,
     value: &Bound<'py, PyAny>,
-) -> Option<Bound<'py, PyAny>> {
+) -> PyResult<Bound<'py, PyAny>> {
     py.get_type::<PyDict>()
         .call1((value,))
-        .or_else(|_| value.getattr(intern!(py, "__dict__")))
-        .ok()
+        .or_else(|dict_error| {
+            VARS.get(py)?
+                .call1((value,))
+                .map_err(|vars_error| unencodable_error(py, dict_error, vars_error))
+        })
+}
+
+#[cold]
+fn unencodable_error(py: Python<'_>, dict_error: PyErr, vars_error: PyErr) -> PyErr {
+    let error = PyList::new(
+        py,
+        [
+            dict_error.into_value(py),
+            vars_error.clone_ref(py).into_value(py),
+        ],
+    )
+    .map_or_else(
+        |error| error,
+        |errors| PyValueError::new_err((errors.unbind(),)),
+    );
+    error.set_cause(py, Some(vars_error));
+    error
 }
 
 pub(super) fn decimal_number<'py>(

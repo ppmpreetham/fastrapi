@@ -224,7 +224,7 @@ fn leaf_to_json(
         ),
 
         PyJsonKind::Object => object_fields(py, value).map_or_else(
-            || text_or_null(value),
+            |_| text_or_null(value),
             |fields| py_any_to_json_at(py, &fields, next),
         ),
 

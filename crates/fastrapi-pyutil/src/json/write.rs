@@ -128,7 +128,7 @@ fn write_json_object_at<W: Write>(
     writer.write_all(b"}").map_err(json_io_error)
 }
 
-fn write_plain_json<W: Write>(
+pub(super) fn write_plain_json<W: Write>(
     value: &Bound<'_, PyAny>,
     writer: &mut W,
     depth: usize,
@@ -324,10 +324,7 @@ fn write_json_leaf<W: Write>(
             write_json_array_at(py, writer, items, depth)
         }
 
-        PyJsonKind::Object => match object_fields(py, value) {
-            Some(fields) => write_py_json_at(py, &fields, writer, depth + 1),
-            None => write_json_text_or_null(writer, value),
-        },
+        PyJsonKind::Object => write_py_json_at(py, &object_fields(py, value)?, writer, depth + 1),
 
         PyJsonKind::Decimal => match decimal_number(py, value) {
             Ok(number) => write_py_json_at(py, &number, writer, depth + 1),

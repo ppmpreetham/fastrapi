@@ -1,11 +1,14 @@
 //! The axum JSON responses.
 
 use super::classify::SerializationHint;
-use super::write::{write_dataclass_json, write_py_json, write_pydantic_model_json_opts};
+use super::write::{
+    write_dataclass_json, write_plain_json, write_py_json, write_pydantic_model_json_opts,
+};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response as AxumResponse;
-use bytes::{BufMut, BytesMut};
+use bytes::buf::Writer;
+use bytes::{BufMut, Bytes, BytesMut};
 use pyo3::Bound;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -67,54 +70,58 @@ pub fn py_json_response_with_dump_options(
     hint: SerializationHint,
     dump_options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<AxumResponse> {
-    let bytes = RESPONSE_BUF.with(|cell| {
+    let bytes = buffered_json(|writer| {
+        let written = match hint {
+            SerializationHint::PydanticModel => {
+                write_pydantic_model_json_opts(py, value, writer, dump_options)?
+            }
+            SerializationHint::Dataclass => write_dataclass_json(py, value, writer)?,
+            SerializationHint::PlainDict | SerializationHint::Unknown => false,
+        };
+        if !written {
+            write_py_json(py, value, writer)?;
+        }
+        Ok(true)
+    })?;
+    Ok(json_body_response(status, bytes.unwrap_or_default()))
+}
+
+/// The JSON response of `value` as `json.dumps` writes it, or `None` when `value` is not
+/// made of exact JSON types.
+#[inline]
+pub fn plain_json_response_with_status(
+    status: StatusCode,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Option<AxumResponse>> {
+    let bytes = buffered_json(|writer| write_plain_json(value, writer, 0))?;
+    Ok(bytes.map(|bytes| json_body_response(status, bytes)))
+}
+
+/// Runs `write` on the reused buffer of this thread. it gives the bytes when `write` returns `true`.
+#[inline]
+fn buffered_json(
+    write: impl FnOnce(&mut Writer<&mut BytesMut>) -> PyResult<bool>,
+) -> PyResult<Option<Bytes>> {
+    RESPONSE_BUF.with(|cell| {
         let mut buf = cell.take();
         buf.clear();
+        let written = write(&mut (&mut buf).writer());
+        let bytes = matches!(written, Ok(true)).then(|| buf.split().freeze());
+        cell.replace(buf);
+        written.map(|_| bytes)
+    })
+}
 
-        let write_result = {
-            let mut writer = (&mut buf).writer();
-            match hint {
-                SerializationHint::PydanticModel => {
-                    if write_pydantic_model_json_opts(py, value, &mut writer, dump_options)? {
-                        Ok(())
-                    } else {
-                        write_py_json(py, value, &mut writer)
-                    }
-                }
-                SerializationHint::Dataclass => {
-                    if write_dataclass_json(py, value, &mut writer)? {
-                        Ok(())
-                    } else {
-                        write_py_json(py, value, &mut writer)
-                    }
-                }
-                SerializationHint::PlainDict | SerializationHint::Unknown => {
-                    write_py_json(py, value, &mut writer)
-                }
-            }
-        };
-
-        match write_result {
-            Ok(()) => {
-                let bytes = buf.split().freeze();
-                cell.replace(buf);
-                Ok(bytes)
-            }
-            Err(err) => {
-                cell.replace(buf);
-                Err(err)
-            }
-        }
-    })?;
-
-    Ok(AxumResponse::builder()
+#[inline]
+fn json_body_response(status: StatusCode, bytes: Bytes) -> AxumResponse {
+    AxumResponse::builder()
         .status(status)
         .header(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )
         .body(Body::from(bytes))
-        .expect("Failed to build response"))
+        .expect("Failed to build response")
 }
 
 #[inline]
