@@ -1,10 +1,11 @@
 //! This module contains the Python exception classes of fastrapi.
 //! The classes are Rust pyclasses, and `HTTPException` subclasses the starlette class with a Rust `__init__`.
 
+use crate::response_api::render;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use fastrapi_pyutil::json::py_json_response_with_status;
+use fastrapi_pyutil::json::{plain_json_response_with_status, py_json_response_with_status};
 use fastrapi_runtime::py_bridge::EventLoop;
 use fastrapi_runtime::server_state::current_server;
 use pyo3::PyClassInitializer;
@@ -12,7 +13,7 @@ use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyUserWarning};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyCFunction, PyDict, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyBytes, PyCFunction, PyDict, PyModule, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
 const HANDLERS_SOURCE: &str = include_str!("py/exception_handlers.py");
@@ -664,9 +665,28 @@ pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
     let detail = value.getattr(intern!(py, "detail")).ok()?;
     let content = PyDict::new(py);
     content.set_item(intern!(py, "detail"), detail).ok()?;
-    let mut response = py_json_response_with_status(py, status, content.as_any()).ok()?;
+    let mut response = match plain_json_response_with_status(status, content.as_any()).ok()? {
+        Some(response) => response,
+        None => dumped_json_response(status, content.as_any())?,
+    };
     response.headers_mut().extend(headers);
     Some(response)
+}
+
+/// The response of a detail that is not made of exact JSON types. like FastAPI's
+/// `JSONResponse`, it uses `json.dumps`, so a value it cannot encode gives `None` (a 500).
+#[cold]
+fn dumped_json_response(status: StatusCode, content: &Bound<'_, PyAny>) -> Option<Response> {
+    let rendered = render(content.py(), content, "JSONResponse", "utf-8").ok()?;
+    let body = rendered.cast::<PyBytes>().ok()?.as_bytes().to_vec();
+    Some(
+        (
+            status,
+            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            body,
+        )
+            .into_response(),
+    )
 }
 
 pub fn validation_error_response(value: &Bound<'_, PyAny>) -> Option<Response> {
