@@ -12,6 +12,7 @@ fastrapi-routing.workspace = true
 pyo3.workspace = true
 indexmap.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 simd-json.workspace = true
 tracing.workspace = true
 

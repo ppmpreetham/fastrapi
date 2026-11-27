@@ -601,6 +601,7 @@ dependencies = [
  "indexmap",
  "pyo3",
  "serde",
+ "serde_json",
  "simd-json",
  "tracing",
 ]
