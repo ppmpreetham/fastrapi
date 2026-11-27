@@ -1,6 +1,7 @@
 //! The start of the HTTP server and the shared application state.
 //! This module runs the server, waits for the shutdown signal and supports the reload mode.
 
+use super::docs_routes::served_openapi;
 use super::lifecycle::{
     run_shutdown_phase, run_startup_phase, start_background_asyncio_loop,
     stop_background_asyncio_loop,
@@ -174,7 +175,7 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
         .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
     let app_bound = app.bind(py);
     app_bound.borrow_mut().apply_router_mounts(py)?;
-    let custom_openapi = super::routes::custom_openapi_spec(py, app_bound.as_any());
+    let openapi = served_openapi(py, app_bound)?;
     let app_config = app_bound.borrow();
     let app_state = AppState::of(py, event_loop, app, &app_config).leak();
     let hooks = lifecycle_hooks(py, &app_config)?;
@@ -183,7 +184,7 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
         py,
         app_state,
         &app_config,
-        custom_openapi,
+        openapi,
         telemetry.is_some_and(|telemetry| telemetry.operation_spans(py)),
     )?;
     Ok(PreparedApp {

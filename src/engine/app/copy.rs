@@ -99,6 +99,7 @@ impl FastrAPI {
             prometheus_config: self.prometheus_config.clone(),
             middlewares: self.middlewares.clone(),
             openapi_schema: Mutex::new(self.openapi_schema.lock().clone()),
+            openapi_routes_version: Mutex::new(*self.openapi_routes_version.lock()),
             asgi: Arc::new(copied_cell(py, &self.asgi)),
             stack_override: self.stack_override.clone(),
             docs_routes: copied_cell(py, &self.docs_routes),

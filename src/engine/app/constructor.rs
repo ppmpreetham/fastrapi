@@ -318,6 +318,7 @@ impl FastrAPI {
             prometheus_config: None,
             middlewares: MiddlewareContainer::default(),
             openapi_schema: Mutex::new(None),
+            openapi_routes_version: Mutex::new(None),
             asgi: new_asgi_cell(),
             stack_override: None,
             docs_routes: PyOnceLock::new(),

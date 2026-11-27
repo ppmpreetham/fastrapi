@@ -10,6 +10,12 @@ use std::sync::Arc;
 use crate::ffi::decorators::PyAPIRouter;
 use fastrapi_http::middleware::MiddlewareContainer;
 
+/// The schema URL in the bundled Scalar and Elements pages, which the app's URL replaces.
+pub(crate) const DOCS_SPEC_URL: &str = "/api-docs/openapi.json";
+
+/// Stands for the root path in a prepared docs page. It is plain ASCII that no URL has.
+pub(crate) const ROOT_PATH_SLOT: &str = "{fastrapi-root-path}";
+
 /// The documentation paths that FastAPI registers once, in `setup()` when the app is created.
 #[derive(Clone, Debug, Default)]
 pub struct DocsPaths {
@@ -227,6 +233,8 @@ pub struct FastrAPI {
     pub(crate) prometheus_config: Option<PrometheusConfig>,
     pub(crate) middlewares: MiddlewareContainer,
     pub(crate) openapi_schema: parking_lot::Mutex<Option<Py<PyAny>>>,
+    /// The routes version that `openapi_schema` was made for, like FastAPI's `_openapi_routes_version`.
+    pub(crate) openapi_routes_version: parking_lot::Mutex<Option<usize>>,
     pub(crate) asgi: crate::engine::server::asgi_app::AsgiCell,
     pub(crate) stack_override: Option<Py<PyAny>>,
     pub(crate) docs_routes: pyo3::sync::PyOnceLock<Py<PyList>>,

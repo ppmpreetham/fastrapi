@@ -3,23 +3,23 @@
 //! It also contains the 404 and 405 responses.
 
 use super::custom_route::install_custom_handlers;
-use super::dispatch::{dispatch_or_not_found, finish_method_not_allowed, has_method_route};
+use super::dispatch::dispatch_or_not_found;
+use super::docs_routes::{register_docs_endpoints, root_paths, served_openapi};
 use super::files::{add_static_mount, serve_frontend_mounts};
 use super::middleware_stack;
 use super::mount_path::{keep_mounted_slashes, mount_path_redirect, temporary_redirect};
 use super::serve::AppState;
-use crate::engine::handler_errors::log_python_error;
 
 use crate::engine::config::{AsgiMount as AsgiAppMount, FastrAPI, SubAppMount};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Extension, OriginalUri, Request, State};
+use axum::extract::{ConnectInfo, OriginalUri, Request, State};
 use axum::handler::Handler;
 use axum::http::header::{CONTENT_TYPE, HOST};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, map_request};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, get, on};
 use bytes::Bytes;
 use fastrapi_core::connection::PeerAddrs;
@@ -27,7 +27,6 @@ use percent_encoding::{CONTROLS, utf8_percent_encode};
 use pyo3::intern;
 use pyo3::prelude::*;
 use regex::{Captures, Regex, RegexBuilder};
-use simd_json::OwnedValue as JsonValue;
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::future::Future;
@@ -44,11 +43,9 @@ use crate::engine::exception_dispatch::{
 use crate::engine::executor::{
     render_no_request_json_response, render_no_request_response, run_py_handler_no_request,
 };
-use crate::engine::metrics::prometheus_handle;
 use crate::engine::server::websocket::{
     WsPathLayout, WsRouteState, is_websocket_request, ws_handler, ws_host_handler, ws_param_names,
 };
-use crate::ffi::docs;
 use crate::ffi::routing::websocket_route_object;
 use fastrapi_core::method::{HttpMethod, allow_header};
 use fastrapi_core::path::{host_without_port, strip_root_path};
@@ -57,7 +54,6 @@ use fastrapi_http::middleware::asgi::mounted_asgi;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
 use fastrapi_http::request_input::{AsgiMount, HostPathParams, RequestInput};
 use fastrapi_http::response_type::ResponseType;
-use fastrapi_openapi::spec::with_root_path_server;
 use fastrapi_routing::route::{ExecutionMode, RouteEntry, RouteHandler, WebSocketEntry};
 use fastrapi_runtime::py_bridge::{self, EventLoop};
 use metrics::SharedString;
@@ -67,7 +63,7 @@ pub(crate) fn build_router(
     py: Python,
     app_state: &'static AppState,
     app_config: &FastrAPI,
-    custom_openapi: Option<JsonValue>,
+    openapi: Option<Py<PyAny>>,
     operation_spans: bool,
 ) -> PyResult<Router> {
     let mut middlewares = app_config.middlewares.clone();
@@ -109,7 +105,7 @@ pub(crate) fn build_router(
         frozen_router,
         host_apps,
     )?;
-    let app = register_docs_endpoints(app, py, app_state, app_config, custom_openapi)?;
+    let app = register_docs_endpoints(app, py, app_state, app_config, openapi)?;
     let app = nest_sub_apps(py, app, app_state, app_config)?;
     middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
 }
@@ -419,12 +415,12 @@ fn sub_app_router(
     event_loop
         .server()
         .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
-    let custom_openapi = custom_openapi_spec(py, bound.as_any());
+    let openapi = served_openapi(py, bound)?;
     let config = bound.borrow();
     let mut state = AppState::of(py, event_loop, app, &config);
     state.mount_prefix = mount_prefix.into();
     let state = state.leak();
-    build_router(py, state, &config, custom_openapi, false)
+    build_router(py, state, &config, openapi, false)
 }
 
 fn mark_mounted(request: &mut Request, prefix: &str) {
@@ -775,7 +771,7 @@ pub(crate) fn request_scheme(request: &Request) -> &str {
 }
 
 /// Returns the 404 Not Found response.
-fn json_body(status: StatusCode, body: Bytes) -> Response {
+pub(super) fn json_body(status: StatusCode, body: Bytes) -> Response {
     (
         status,
         [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
@@ -784,7 +780,7 @@ fn json_body(status: StatusCode, body: Bytes) -> Response {
         .into_response()
 }
 
-fn not_found_response() -> Response {
+pub(super) fn not_found_response() -> Response {
     json_body(
         StatusCode::NOT_FOUND,
         Bytes::from_static(br#"{"detail":"Not Found"}"#),
@@ -828,218 +824,6 @@ pub(crate) fn method_not_allowed_response(
                 .into_response()
         },
     )
-}
-
-pub(crate) fn register_docs_endpoints(
-    mut app: Router,
-    py: Python<'_>,
-    state: &'static AppState,
-    app_config: &FastrAPI,
-    custom_openapi: Option<JsonValue>,
-) -> PyResult<Router> {
-    // like FastAPI, the paths are the ones of init and the pages read the current settings.
-    let paths = &app_config.docs_paths;
-    let Some(openapi_path) = paths.openapi.as_deref() else {
-        return register_metrics_endpoint(app, app_config, &AHashSet::new());
-    };
-    let openapi_json = match custom_openapi {
-        Some(spec) => spec,
-        None => match app_config.openapi_schema.lock().as_ref() {
-            Some(schema) => fastrapi_pyutil::json::py_any_to_json(py, schema.bind(py)),
-            None => app_config.openapi_spec(py, true)?,
-        },
-    };
-    let openapi_body = serde_json::to_vec(&openapi_json).ok().map(Bytes::from);
-    let root_path_in_servers = app_config.root_path_in_servers;
-    let openapi_route = docs_get(state, move |mount: Option<Extension<AsgiMount>>| {
-        let body = mount
-            .filter(|_| root_path_in_servers)
-            .and_then(|Extension(mount)| with_root_path_server(&openapi_json, &mount.root_path))
-            .map_or_else(
-                || openapi_body.clone(),
-                |document| serde_json::to_vec(&document).ok().map(Bytes::from),
-            );
-        async move {
-            body.map_or_else(
-                || StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                |body| json_body(StatusCode::OK, body),
-            )
-        }
-    });
-    let mut taken = AHashSet::new();
-    app = add_docs_route(app, state, &mut taken, openapi_path, &openapi_route);
-    // A mounted app's schema is under its mount path, like the root path of FastAPI's scope.
-    let root_path = if state.root_path.is_empty() {
-        &*state.mount_prefix
-    } else {
-        &*state.root_path
-    };
-    let openapi_url = app_config.openapi_url.as_deref().unwrap_or(openapi_path);
-    let spec_url = format!("{root_path}{openapi_url}");
-    let title = &app_config.title;
-    if let Some(docs) = &paths.docs {
-        match swagger_html(py, app_config, &spec_url, root_path) {
-            Ok(html) => app = html_route(app, state, &mut taken, docs, html),
-            Err(err) => log_python_error(py, "Swagger UI page setup failed", &err),
-        }
-    }
-    if let Some(redirect) = &paths.oauth2_redirect {
-        app = html_route(
-            app,
-            state,
-            &mut taken,
-            redirect,
-            docs::OAUTH2_REDIRECT_HTML.to_owned(),
-        );
-    }
-    if let Some(redoc) = &paths.redoc {
-        let html = docs::redoc_page(
-            &spec_url,
-            &format!("{title} - ReDoc"),
-            docs::REDOC_JS_URL,
-            docs::FAVICON_URL,
-            true,
-        );
-        app = html_route(app, state, &mut taken, redoc, html);
-    }
-    if let Some(scalar) = &app_config.scalar_url {
-        let html = include_str!("../../../static/scalar.html").replace(DOCS_SPEC_URL, &spec_url);
-        app = html_route(app, state, &mut taken, scalar, html);
-    }
-    if let Some(elements) = &app_config.elements_url {
-        let html = include_str!("../../../static/elements.html").replace(DOCS_SPEC_URL, &spec_url);
-        app = html_route(app, state, &mut taken, elements, html);
-    }
-
-    register_metrics_endpoint(app, app_config, &taken)
-}
-
-/// The Swagger UI page of the app, with the current settings of the app.
-fn swagger_html(
-    py: Python<'_>,
-    app_config: &FastrAPI,
-    spec_url: &str,
-    root_path: &str,
-) -> PyResult<String> {
-    let oauth2_redirect_url = app_config
-        .swagger_ui_oauth2_redirect_url
-        .as_deref()
-        .map(|url| format!("{root_path}{url}"));
-    let page = docs::SwaggerPage {
-        openapi_url: spec_url,
-        title: &format!("{} - Swagger UI", app_config.title),
-        swagger_js_url: docs::SWAGGER_JS_URL,
-        swagger_css_url: docs::SWAGGER_CSS_URL,
-        swagger_favicon_url: docs::FAVICON_URL,
-        oauth2_redirect_url: oauth2_redirect_url.as_deref(),
-        init_oauth: app_config
-            .swagger_ui_init_oauth
-            .as_ref()
-            .map(|init| init.bind(py)),
-        swagger_ui_parameters: app_config
-            .swagger_ui_parameters
-            .as_ref()
-            .map(|params| params.bind(py)),
-    };
-    docs::swagger_ui_page(py, &page)
-}
-
-pub(crate) fn custom_openapi_spec(py: Python<'_>, app: &Bound<'_, PyAny>) -> Option<JsonValue> {
-    let openapi = app
-        .getattr(pyo3::intern!(py, "__dict__"))
-        .ok()?
-        .get_item("openapi")
-        .ok()?;
-    match openapi.call0() {
-        Ok(schema) => Some(fastrapi_pyutil::json::py_any_to_json(py, &schema)),
-        Err(err) => {
-            log_python_error(py, "Custom openapi() failed", &err);
-            None
-        }
-    }
-}
-
-const DOCS_SPEC_URL: &str = "/api-docs/openapi.json";
-
-/// A docs route answers `GET` and `HEAD`, and any other method with FastAPI's 405.
-fn docs_get<H, T>(state: &'static AppState, handler: H) -> MethodRouter
-where
-    H: Handler<T, ()>,
-    T: 'static,
-{
-    let allowed = HttpMethod::GET.bit() | HttpMethod::HEAD.bit();
-    get(handler).fallback(move |req: Request| async move {
-        // like Starlette, a route of the app for another method on the path still matches.
-        if let Some(router) = state.router.get().copied()
-            && has_method_route(router, state, &req)
-        {
-            return dispatch_or_not_found(router, state, req)
-                .await
-                .unwrap_or_else(|_| not_found_response());
-        }
-        let response = method_not_allowed_response(state, &req, allowed);
-        finish_method_not_allowed(response, allowed).await
-    })
-}
-
-fn html_route(
-    app: Router,
-    state: &'static AppState,
-    taken: &mut AHashSet<String>,
-    path: &str,
-    html: String,
-) -> Router {
-    let html: Arc<[u8]> = Arc::from(html.into_bytes());
-    let route = docs_get(state, move || {
-        let html = html.clone();
-        async move { Html(Bytes::from_owner(html)) }
-    });
-    add_docs_route(app, state, taken, path, &route)
-}
-
-/// Adds a docs route on `path` and on the same path under the root path. Like Starlette,
-/// which matches in order, a path that an earlier docs route took keeps that route.
-fn add_docs_route(
-    app: Router,
-    state: &AppState,
-    taken: &mut AHashSet<String>,
-    path: &str,
-    route: &MethodRouter,
-) -> Router {
-    root_paths(state, path)
-        .into_iter()
-        .filter(|path| taken.insert(path.clone()))
-        .fold(app, |app, path| app.route(&path, route.clone()))
-}
-
-/// A docs path, and the same path under the app's `root_path`, which FastAPI serves too.
-fn root_paths(state: &AppState, path: &str) -> Vec<String> {
-    let mut paths = vec![path.to_owned()];
-    if !state.root_path.is_empty() {
-        paths.push(format!("{}{path}", state.root_path));
-    }
-    paths
-}
-
-fn register_metrics_endpoint(
-    mut app: Router,
-    app_config: &FastrAPI,
-    taken: &AHashSet<String>,
-) -> PyResult<Router> {
-    if let Some(config) = &app_config.prometheus_config
-        && !taken.contains(&config.metrics_path)
-    {
-        let handle = prometheus_handle()?;
-        app = app.route(
-            &config.metrics_path,
-            get(move || {
-                let handle = handle.clone();
-                async move { handle.render() }
-            }),
-        );
-    }
-
-    Ok(app)
 }
 
 /// Registers the `middleware=[...]` list of the app. Like Starlette's

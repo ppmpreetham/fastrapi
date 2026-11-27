@@ -5,6 +5,7 @@ pub(crate) mod asgi_app;
 pub(crate) mod asgi_websocket;
 pub(crate) mod custom_route;
 pub mod dispatch;
+mod docs_routes;
 pub mod files;
 pub mod lifecycle;
 pub(crate) mod middleware_stack;

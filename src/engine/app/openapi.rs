@@ -4,11 +4,9 @@ use crate::engine::config::FastrAPI;
 use crate::ffi::compat::py_helpers;
 use crate::ffi::decorators::collect_router_routes;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
-use fastrapi_pyutil::json::json_value_to_py;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList};
 use pyo3::{Bound, intern};
-use simd_json::OwnedValue;
 
 impl FastrAPI {
     /// The built-in documentation routes, made once.
@@ -41,14 +39,10 @@ impl FastrAPI {
             .map_err(PyErr::from)
     }
 
-    /// The `/openapi.json` route adds the `root_path` server, but a direct `openapi()` call does not.
-    pub(crate) fn openapi_spec(
-        &self,
-        py: Python<'_>,
-        with_root_path_server: bool,
-    ) -> PyResult<OwnedValue> {
+    /// The OpenAPI document of the app. Unlike FastAPI's `/openapi.json` route, it has no
+    /// `root_path` server: the route adds it.
+    fn openapi_document<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let flat = self.router.bind(py).borrow().flatten(py)?;
-        let routes = &flat.0;
         let document = AppDocument {
             openapi_version: &self.openapi_version,
             title: &self.title,
@@ -59,15 +53,13 @@ impl FastrAPI {
             contact: self.contact.as_ref(),
             license_info: self.license_info.as_ref(),
             servers: self.servers.as_ref(),
-            root_path_in_servers: self.root_path_in_servers && with_root_path_server,
-            root_path: &self.root_path,
             openapi_tags: self.openapi_tags.as_ref(),
             openapi_external_docs: self.openapi_external_docs.as_ref(),
             responses: self.responses.as_ref(),
             webhooks: self.webhooks.as_ref(),
             generate_unique_id_function: self.generate_unique_id_function.as_ref(),
             separate_input_output_schemas: self.separate_input_output_schemas,
-            routes,
+            routes: &flat.0,
         };
         build_openapi_spec(py, &document, collect_router_routes)
     }
@@ -87,13 +79,18 @@ impl FastrAPI {
     /// Read more in the
     /// [FastAPI docs for OpenAPI](https://fastapi.tiangolo.com/how-to/extending-openapi/).
     #[pyo3(signature = ())]
-    fn openapi(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some(schema) = self.get_openapi_schema(py) {
+    pub(crate) fn openapi(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        // like FastAPI, the schema is made again when it is empty or the routes changed.
+        let version = self.router.bind(py).borrow().routes_version(py)?;
+        if let Some(schema) = self.get_openapi_schema(py)
+            && schema.bind(py).is_truthy()?
+            && *self.openapi_routes_version.lock() == Some(version)
+        {
             return Ok(schema);
         }
-        let spec = self.openapi_spec(py, false)?;
-        let schema = json_value_to_py(py, &spec)?.unbind();
+        let schema = self.openapi_document(py)?.unbind();
         *self.openapi_schema.lock() = Some(schema.clone_ref(py));
+        *self.openapi_routes_version.lock() = Some(version);
         Ok(schema)
     }
 
