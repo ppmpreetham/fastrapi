@@ -66,27 +66,9 @@ pub struct OpenApiInfo {
     pub license: Option<JsonValue>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PathItem {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub get: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub post: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub put: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delete: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub patch: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub head: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trace: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<Vec<Parameter>>,
-}
+/// The operations of a path by lower-case method, in the order of the routes, like FastAPI's
+/// `paths.setdefault(path, {}).update(...)`.
+pub type PathItem = IndexMap<String, JsonValue>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,7 +90,7 @@ pub struct Operation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub callbacks: Option<IndexMap<String, JsonValue>>,
+    pub callbacks: Option<JsonValue>,
     pub responses: IndexMap<String, Response>,
 }
 
@@ -124,18 +106,18 @@ pub struct Parameter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub deprecated: Option<bool>,
+    pub examples: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub example: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub examples: Option<JsonValue>,
+    pub deprecated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBody {
-    pub content: IndexMap<String, MediaType>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    pub content: IndexMap<String, MediaType>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -145,9 +127,9 @@ pub struct MediaType {
     #[serde(skip_serializing_if = "Option::is_none", rename = "itemSchema")]
     pub item_schema: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub example: Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub examples: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

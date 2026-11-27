@@ -4,7 +4,7 @@ use super::parameters::{
     annotated_field, field_examples, marker_attr, marker_media_type, marker_title,
 };
 use crate::document::{MediaType, RequestBody};
-use crate::registry::SchemaRegistry;
+use crate::registry::{SchemaRegistry, TitleRule};
 use crate::schema::schema_title;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_pyutil::json::py_any_to_json;
@@ -25,42 +25,29 @@ fn body_field_schema(
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
 ) -> JsonValue {
-    field_schema(py, param, registry, None)
+    field_schema(py, param, registry, TitleRule::Field, None)
 }
 
+/// A field of a `Body_*` schema, which FastAPI makes from a pydantic model of the fields.
 fn embedded_field_schema(
     py: Python<'_>,
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
 ) -> JsonValue {
-    field_schema(py, param, registry, jsonable_default(py, param))
+    let default = jsonable_default(py, param);
+    field_schema(py, param, registry, TitleRule::ModelField, default)
 }
 
 fn field_schema(
     py: Python<'_>,
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
+    title_rule: TitleRule,
     default: Option<JsonValue>,
 ) -> JsonValue {
     let title = marker_title(py, param);
     if param.is_file {
-        let binary = json!({ "type": "string", "contentMediaType": "application/octet-stream" });
-        let mut schema = if param.is_list {
-            json!({ "type": "array", "items": binary })
-        } else {
-            binary
-        };
-        if param
-            .annotation
-            .as_ref()
-            .is_some_and(|annotation| strip_optional(py, annotation.bind(py)).is_some())
-        {
-            schema = json!({ "anyOf": [schema, { "type": "null" }] });
-        }
-        if let Some(object) = schema.as_object_mut() {
-            object.insert("title".to_string(), json!(title));
-        }
-        return schema;
+        return file_schema(py, param, &title);
     }
     let Some(annotation) = param.annotation.as_ref() else {
         return json!({ "title": title.as_str() });
@@ -77,7 +64,33 @@ fn field_schema(
             .and_then(|marker| annotated_field(marker.bind(py)))
             .unwrap_or_else(|| annotation.bind(py).clone()),
     };
-    registry.field_with_default(&annotation, "validation", Some(title), default)
+    registry.body_field(&annotation, title, title_rule, default)
+}
+
+/// The schema of a file field: a binary string, or a list of them, with the metadata of the marker.
+fn file_schema(py: Python<'_>, param: &ParsedParameter, title: &str) -> JsonValue {
+    let binary = json!({ "type": "string", "contentMediaType": "application/octet-stream" });
+    let mut schema = if param.is_list {
+        json!({ "type": "array", "items": binary })
+    } else {
+        binary
+    };
+    if param
+        .annotation
+        .as_ref()
+        .is_some_and(|annotation| strip_optional(py, annotation.bind(py)).is_some())
+    {
+        schema = json!({ "anyOf": [schema, { "type": "null" }] });
+    }
+    if let Some(object) = schema.as_object_mut() {
+        object.insert("title".to_owned(), json!(title));
+        for name in [intern!(py, "description"), intern!(py, "examples")] {
+            if let Some(value) = marker_attr(py, param, name) {
+                object.insert(name.to_string(), py_any_to_json(py, &value));
+            }
+        }
+    }
+    schema
 }
 
 fn jsonable_default(py: Python<'_>, param: &ParsedParameter) -> Option<JsonValue> {
@@ -339,7 +352,7 @@ pub(super) fn build_request_body(
             ..MediaType::default()
         },
     );
-    Some(RequestBody { content, required })
+    Some(RequestBody { required, content })
 }
 
 /// The form body of the OAuth2 password form classes. Their `__new__` is Rust, so

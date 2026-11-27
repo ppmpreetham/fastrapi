@@ -17,7 +17,6 @@ use super::spec::RouteCollector;
 use body::{build_request_body, password_form_body};
 use callbacks::operation_callbacks;
 use extra_responses::{additional_responses, combined_responses};
-use fastrapi_core::method::HttpMethod;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::strip_path_convertors;
 use fastrapi_http::status::body_allowed;
@@ -210,28 +209,14 @@ pub fn build_paths_from_routes(
             settings,
             &mut registry,
         )?;
-        let path_item = paths
+        paths
             .entry(strip_path_convertors(&route.path))
-            .or_insert_with(empty_path_item);
-        *operation_slot(path_item, route.method) = Some(operation);
+            .or_default()
+            .insert(route.method.as_ref().to_ascii_lowercase(), operation);
     }
     let resolved = registry.resolve(py, settings.separate_input_output_schemas, schemas);
-    for path_item in paths.values_mut() {
-        for operation in [
-            &mut path_item.get,
-            &mut path_item.post,
-            &mut path_item.put,
-            &mut path_item.delete,
-            &mut path_item.patch,
-            &mut path_item.head,
-            &mut path_item.options,
-            &mut path_item.trace,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            substitute(operation, &resolved);
-        }
+    for operation in paths.values_mut().flat_map(IndexMap::values_mut) {
+        substitute(operation, &resolved);
     }
     for schema in schemas.values_mut() {
         substitute(schema, &resolved);
@@ -253,33 +238,6 @@ fn effective_route<'a>(py: Python<'_>, route: &'a RouteEntry) -> Cow<'a, RouteEn
     let mut entry = route.clone();
     apply_route_overrides(object.bind(py), &mut entry);
     Cow::Owned(entry)
-}
-
-const fn empty_path_item() -> PathItem {
-    PathItem {
-        get: None,
-        post: None,
-        put: None,
-        delete: None,
-        patch: None,
-        head: None,
-        options: None,
-        trace: None,
-        parameters: None,
-    }
-}
-
-const fn operation_slot(path_item: &mut PathItem, method: HttpMethod) -> &mut Option<JsonValue> {
-    match method {
-        HttpMethod::GET => &mut path_item.get,
-        HttpMethod::POST => &mut path_item.post,
-        HttpMethod::PUT => &mut path_item.put,
-        HttpMethod::DELETE => &mut path_item.delete,
-        HttpMethod::PATCH => &mut path_item.patch,
-        HttpMethod::HEAD => &mut path_item.head,
-        HttpMethod::OPTIONS => &mut path_item.options,
-        HttpMethod::TRACE => &mut path_item.trace,
-    }
 }
 
 /// The operation id of a route: the explicit id, else the id that the `generate_unique_id_function`
@@ -377,6 +335,7 @@ fn build_operation(
         );
     let response_class = ResponseClass::of(py, handler.response.response_class.as_ref());
     let success = success_response(py, route, &response_class, &operation_id, registry);
+    let callbacks = operation_callbacks(py, route, settings.collect, schemas)?;
     let operation = Operation {
         summary: route
             .summary
@@ -394,7 +353,7 @@ fn build_operation(
         parameters,
         request_body,
         responses: IndexMap::from([success]),
-        callbacks: None,
+        callbacks,
         security,
     };
 
@@ -425,11 +384,6 @@ fn build_operation(
             .and_then(ValueAsMutObject::as_object_mut)
     {
         add_validation_error(responses, schemas);
-    }
-    if let Some(callbacks) = operation_callbacks(py, route, settings.collect, schemas)?
-        && let Some(op_obj) = operation_val.as_object_mut()
-    {
-        op_obj.insert("callbacks".to_string(), callbacks);
     }
     if let Some(extra) = &route.openapi_extra {
         deep_merge_json(&mut operation_val, extra.clone());

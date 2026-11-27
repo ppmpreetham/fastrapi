@@ -12,6 +12,7 @@ use simd_json::prelude::{
 };
 
 /// Bare builtin return annotations (`-> dict`): FastAPI documents them as the response schema but fastrapi never validates responses against them.
+/// `-> Any` is documented the same way.
 pub const BARE_BUILTIN_RETURNS: [&str; 10] = [
     "dict", "list", "str", "int", "float", "bool", "bytes", "object", "tuple", "set",
 ];

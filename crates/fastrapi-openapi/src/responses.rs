@@ -10,6 +10,7 @@ use fastrapi_http::responses::PyJSONResponse;
 use fastrapi_http::responses::PyPlainTextResponse;
 use fastrapi_http::sse::PyEventSourceResponse;
 use fastrapi_http::sse::PyServerSentEvent;
+use fastrapi_pyutil::imports::TYPING;
 use fastrapi_routing::params::params_module;
 use fastrapi_routing::route::RouteHandler;
 use indexmap::IndexMap;
@@ -190,20 +191,20 @@ fn builtin_return_schema(
         )
         .ok()?;
     let builtins = py.import(intern!(py, "builtins")).ok()?;
-    BARE_BUILTIN_RETURNS
-        .iter()
-        .any(|name| {
+    let any = TYPING.get(py).ok()?.getattr(intern!(py, "Any")).ok()?;
+    (annotation.is(&any)
+        || BARE_BUILTIN_RETURNS.iter().any(|name| {
             builtins
                 .getattr(*name)
                 .is_ok_and(|builtin| annotation.is(&builtin))
-        })
-        .then(|| {
-            registry.field(
-                &annotation,
-                "serialization",
-                Some(schema_title(&format!("Response_{operation_id}"))),
-            )
-        })
+        }))
+    .then(|| {
+        registry.field(
+            &annotation,
+            "serialization",
+            Some(schema_title(&format!("Response_{operation_id}"))),
+        )
+    })
 }
 
 /// The schema of the items a generator endpoint yields, from its return annotation.

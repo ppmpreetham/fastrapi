@@ -10,7 +10,6 @@ use crate::ffi::decorators::{PyAPIRouter, collect_router_routes, new_api_router}
 use crate::ffi::routing::{PyRouteEntry, method_flags};
 use fastrapi_core::method::methods_in;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
-use fastrapi_pyutil::json::json_to_py_object;
 use fastrapi_routing::route::RouteEntry;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule, PySet};
@@ -66,8 +65,6 @@ pub fn get_openapi(
         contact: contact.as_ref(),
         license_info: license_info.as_ref(),
         servers: servers.as_ref(),
-        root_path_in_servers: false,
-        root_path: "",
         openapi_tags: tags.as_ref(),
         openapi_external_docs: external_docs.as_ref(),
         responses: None,
@@ -76,8 +73,7 @@ pub fn get_openapi(
         separate_input_output_schemas,
         routes: &routes,
     };
-    let spec = build_openapi_spec(py, &document, collect_router_routes)?;
-    Ok(json_to_py_object(py, &spec))
+    build_openapi_spec(py, &document, collect_router_routes).map(Bound::unbind)
 }
 
 const ROUTE_OPTIONS: [&str; 22] = [

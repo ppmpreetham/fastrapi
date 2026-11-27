@@ -3,6 +3,7 @@ use fastrapi_pyutil::imports::python_source_module;
 use fastrapi_pyutil::json::py_any_to_json;
 use fastrapi_routing::route::SchemaAliases;
 use indexmap::IndexMap;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -10,6 +11,7 @@ use simd_json::json;
 use simd_json::owned::Object;
 use simd_json::owned::Value as JsonValue;
 use simd_json::prelude::{ValueAsMutObject, ValueAsScalar, ValueObjectAccess};
+use std::mem::take;
 
 const MARKER: &str = "$fastrapi_schema";
 const REF_TEMPLATE: &str = "#/components/schemas/{model}";
@@ -33,10 +35,21 @@ fn generator_class(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .map(|class| class.bind(py))
 }
 
+/// How a field schema gets its title.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleRule {
+    /// FastAPI's `get_schema_from_model_field`: each schema without a `$ref` has the title.
+    Field,
+    /// A field of a model such as FastAPI's `Body_*` models: pydantic gives the title only
+    /// when `field_title_should_be_set`, so an optional model has none.
+    ModelField,
+}
+
 struct Field {
     annotation: Py<PyAny>,
     mode: &'static str,
     title: Option<String>,
+    title_rule: TitleRule,
     default: Option<JsonValue>,
     form_aliases: Option<SchemaAliases>,
 }
@@ -53,20 +66,29 @@ impl SchemaRegistry {
         mode: &'static str,
         title: Option<String>,
     ) -> JsonValue {
-        self.field_with_default(annotation, mode, title, None)
-    }
-
-    pub(crate) fn field_with_default(
-        &mut self,
-        annotation: &Bound<'_, PyAny>,
-        mode: &'static str,
-        title: Option<String>,
-        default: Option<JsonValue>,
-    ) -> JsonValue {
         self.push(Field {
             annotation: annotation.clone().unbind(),
             mode,
             title,
+            title_rule: TitleRule::Field,
+            default: None,
+            form_aliases: None,
+        })
+    }
+
+    /// A body field, with its default, titled by `title_rule`.
+    pub(crate) fn body_field(
+        &mut self,
+        annotation: &Bound<'_, PyAny>,
+        title: String,
+        title_rule: TitleRule,
+        default: Option<JsonValue>,
+    ) -> JsonValue {
+        self.push(Field {
+            annotation: annotation.clone().unbind(),
+            mode: "validation",
+            title: Some(title),
+            title_rule,
             default,
             form_aliases: None,
         })
@@ -83,6 +105,7 @@ impl SchemaRegistry {
             annotation: annotation.clone().unbind(),
             mode: "validation",
             title,
+            title_rule: TitleRule::Field,
             default: None,
             form_aliases: aliases.cloned(),
         })
@@ -91,7 +114,8 @@ impl SchemaRegistry {
     fn push(&mut self, field: Field) -> JsonValue {
         let index = self.fields.len();
         self.fields.push(field);
-        json!({ MARKER: index })
+        // a list, so that merging two schemas keeps both markers, like FastAPI's deep update.
+        json!({ MARKER: [index] })
     }
 
     pub(crate) fn resolve(
@@ -139,18 +163,27 @@ impl SchemaRegistry {
         let generator = generator_class(py)?.call((), Some(&kwargs))?;
         let type_adapter = py.import("pydantic")?.getattr("TypeAdapter")?;
         let inputs = PyList::empty(py);
+        let mut model_titles = Vec::new();
         for &index in indices {
             let field = &self.fields[index];
-            let mode = if separate_input_output_schemas {
-                field.mode
-            } else {
-                "validation"
-            };
             let adapter_kwargs = PyDict::new(py);
             adapter_kwargs.set_item("_parent_depth", 0)?;
             let core_schema = type_adapter
                 .call((field.annotation.bind(py),), Some(&adapter_kwargs))?
                 .getattr("core_schema")?;
+            // like FastAPI, a model with computed fields keeps its two schemas.
+            let mode = if separate_input_output_schemas || has_computed_fields(&core_schema)? {
+                field.mode
+            } else {
+                "validation"
+            };
+            if field.title_rule == TitleRule::ModelField
+                && generator
+                    .call_method1(intern!(py, "field_title_should_be_set"), (&core_schema,))?
+                    .is_truthy()?
+            {
+                model_titles.push(index);
+            }
             inputs.append((index, mode, core_schema))?;
         }
         let kwargs = PyDict::new(py);
@@ -171,9 +204,13 @@ impl SchemaRegistry {
             let (index, _mode): (usize, String) = key.extract()?;
             let mut schema = py_any_to_json(py, &schema);
             let field = &self.fields[index];
+            let titled = match field.title_rule {
+                TitleRule::Field => schema.get("$ref").is_none(),
+                TitleRule::ModelField => model_titles.contains(&index),
+            };
             if let Some(object) = schema.as_object_mut() {
                 if let Some(title) = &field.title
-                    && !object.contains_key("$ref")
+                    && titled
                 {
                     object.insert("title".to_string(), json!(title.as_str()));
                 }
@@ -254,6 +291,17 @@ fn renamed_form_model(
     renamed
 }
 
+/// FastAPI's `_has_computed_fields`: the core schema of a model with `@computed_field`s.
+fn has_computed_fields(core_schema: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = core_schema.py();
+    let Ok(schema) = core_schema.get_item(intern!(py, "schema")) else {
+        return Ok(false);
+    };
+    schema
+        .call_method1(intern!(py, "get"), (intern!(py, "computed_fields"),))?
+        .is_truthy()
+}
+
 fn trim_description(definition: &mut JsonValue) {
     let Some(description) = definition
         .get("description")
@@ -273,13 +321,14 @@ fn trim_description(definition: &mut JsonValue) {
 pub(crate) fn substitute(value: &mut JsonValue, resolved: &[JsonValue]) {
     match value {
         JsonValue::Object(object) => {
-            if let Some(index) = object
-                .remove(MARKER)
-                .as_ref()
-                .and_then(ValueAsScalar::as_usize)
-            {
-                let mut merged = resolved.get(index).cloned().unwrap_or_else(|| json!({}));
-                deep_merge_json(&mut merged, std::mem::take(value));
+            if let Some(JsonValue::Array(indices)) = object.remove(MARKER) {
+                // the schemas of all merged markers, in order, and then the keys of `value`.
+                let mut merged = json!({});
+                for index in indices.iter().filter_map(ValueAsScalar::as_usize) {
+                    let schema = resolved.get(index).cloned().unwrap_or_else(|| json!({}));
+                    deep_merge_json(&mut merged, schema);
+                }
+                deep_merge_json(&mut merged, take(value));
                 *value = merged;
                 return;
             }
