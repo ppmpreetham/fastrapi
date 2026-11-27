@@ -441,7 +441,8 @@ impl RouteDecorator {
                 .as_ref()
                 .map(|responses| responses.clone_ref(py)),
             openapi_extra: opts.openapi_extra.clone().or(overrides.openapi_extra),
-            callbacks: opts.callbacks.clone(),
+            // the own callbacks are documented from `callback_routes`.
+            callbacks: None,
             dependency_markers: Some(PyList::new(py, markers)?.into_any().unbind()),
             callback_routes: opts
                 .callback_routes
@@ -622,7 +623,7 @@ impl RouteDecorator {
             "generate_unique_id_function",
             self.unique_id_function.as_ref(),
         )?;
-        call_kwargs.set_item("callbacks", to_py(opts.callbacks.as_ref()))?;
+        call_kwargs.set_item("callbacks", opts.callback_routes.as_ref())?;
         let instance = class.bind(py).call1((self.path.as_str(), func))?;
         for (key, value) in call_kwargs.iter() {
             let key_str: String = key.extract()?;

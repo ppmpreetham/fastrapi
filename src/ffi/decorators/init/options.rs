@@ -1,8 +1,6 @@
 //! The options of a route decorator, read from its keyword arguments.
 
 use super::{merge_tags, parse_tags};
-use crate::ffi::decorators::router::collect_router_routes;
-use fastrapi_openapi::paths::parse_callbacks_to_json;
 use fastrapi_pyutil::json::py_any_to_json;
 use hyper::StatusCode;
 use pyo3::Bound;
@@ -268,7 +266,6 @@ pub(super) struct RouteOptions {
     pub(super) operation_id: Option<String>,
     pub(super) responses: Option<Py<PyAny>>,
     pub(super) openapi_extra: Option<OwnedValue>,
-    pub(super) callbacks: Option<OwnedValue>,
     pub(super) callback_routes: Option<Py<PyAny>>,
     pub(super) bypass_serialization: bool,
     pub(super) merged_tags: Vec<String>,
@@ -305,11 +302,6 @@ impl RouteOptions {
         let dump_options = build_dump_options(py, kwargs)?;
         let openapi_extra = extract_bound(kwargs, "openapi_extra").map(|d| py_any_to_json(py, &d));
         let callback_routes = extract_bound(kwargs, "callbacks").filter(|routes| !routes.is_none());
-        let callbacks = callback_routes
-            .as_ref()
-            .map(|routes| parse_callbacks_to_json(py, routes, collect_router_routes))
-            .transpose()?
-            .flatten();
 
         Ok(Self {
             name,
@@ -335,7 +327,6 @@ impl RouteOptions {
                 .filter(|responses| !responses.is_none())
                 .map(Bound::unbind),
             openapi_extra,
-            callbacks,
             callback_routes: callback_routes.map(Bound::unbind),
             merged_tags: merge_tags(
                 parent_tags.to_vec(),

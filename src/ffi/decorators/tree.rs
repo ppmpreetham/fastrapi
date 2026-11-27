@@ -173,6 +173,21 @@ impl PyAPIRouter {
         Err(PyErr::from_value(no_match.call1((name, params_dict))?))
     }
 
+    /// A number that changes when routes are added anywhere in the tree, like FastAPI's
+    /// `_get_routes_version`: the cached OpenAPI document is made again when it changes.
+    pub(crate) fn routes_version(&self, py: Python<'_>) -> PyResult<usize> {
+        let mut version = 0;
+        walk_routers(py, self, |router, _| {
+            version += router.route_entries.lock().len()
+                + router.websocket_entries.lock().len()
+                + router.sub_routers.lock().len()
+                + router.mounts.lock().len()
+                + router.low_priority_routes.bind(py).len();
+            Ok(None::<()>)
+        })?;
+        Ok(version)
+    }
+
     pub fn mark_frozen(&self) {
         self.frozen.store(true, Ordering::Release);
     }
