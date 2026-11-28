@@ -19,6 +19,7 @@ use fastrapi_http::upload_file::upload_file_type;
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_pyutil::imports::register_module;
 use fastrapi_routing::params::{PyDepends, PySecurity, params_module};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule, PyString};
 use std::collections::HashSet;
@@ -57,40 +58,57 @@ fn add_websocket_state(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-fn register_submodules_in_sys_modules(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    fn walk(
-        module: &Bound<'_, PyModule>,
-        qualified_name: &str,
-        visited: &mut HashSet<usize>,
-    ) -> PyResult<()> {
-        if !visited.insert(module.as_ptr() as usize) {
-            return Ok(());
-        }
+/// Submodules that FastAPI exposes only as attributes, so `import fastapi.<name>` fails.
+const ATTRIBUTE_ONLY_SUBMODULES: [&str; 1] = ["fastrapi.status"];
 
-        let py = module.py();
-        let sys_modules = py.import("sys")?.getattr("modules")?;
-        let dict = module.dict();
+/// Whether `module` belongs to another package and a fastrapi module only imports it.
+fn is_foreign_module(
+    module: &Bound<'_, PyModule>,
+    sys_modules: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    let name = module.name()?;
+    let name = name.to_cow()?;
+    Ok(!name.starts_with("fastrapi")
+        && sys_modules
+            .get_item(name.as_ref())
+            .is_ok_and(|registered| registered.is(module)))
+}
 
-        for (key, value) in dict.iter() {
-            let Ok(key) = key.cast::<PyString>() else {
-                continue;
-            };
-            let Ok(value_module) = value.cast::<PyModule>() else {
-                continue;
-            };
-
-            let child_name = format!("{}.{}", qualified_name, key.to_str()?);
-            if !sys_modules.contains(child_name.as_str())? {
-                sys_modules.set_item(child_name.as_str(), value_module)?;
-            }
-            walk(value_module, &child_name, visited)?;
-        }
-
-        Ok(())
+/// Adds the native submodules of `module` to `sys.modules`, at any depth. like FastAPI's
+/// modules, they have no `__all__`.
+fn register_submodules(
+    module: &Bound<'_, PyModule>,
+    qualified_name: &str,
+    sys_modules: &Bound<'_, PyAny>,
+    visited: &mut HashSet<usize>,
+) -> PyResult<()> {
+    if !visited.insert(module.as_ptr() as usize) {
+        return Ok(());
     }
-
-    walk(m, "fastrapi", &mut HashSet::default())?;
+    for (key, value) in module.dict().iter() {
+        let (Ok(key), Ok(child)) = (key.cast::<PyString>(), value.cast::<PyModule>()) else {
+            continue;
+        };
+        let child_name = format!("{qualified_name}.{}", key.to_str()?);
+        if ATTRIBUTE_ONLY_SUBMODULES.contains(&child_name.as_str())
+            || is_foreign_module(child, sys_modules)?
+        {
+            continue;
+        }
+        if !sys_modules.contains(child_name.as_str())? {
+            sys_modules.set_item(child_name.as_str(), child)?;
+        }
+        if child.hasattr(intern!(child.py(), "__all__"))? {
+            child.delattr(intern!(child.py(), "__all__"))?;
+        }
+        register_submodules(child, &child_name, sys_modules, visited)?;
+    }
     Ok(())
+}
+
+fn register_submodules_in_sys_modules(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sys_modules = m.py().import("sys")?.getattr("modules")?;
+    register_submodules(m, "fastrapi", &sys_modules, &mut HashSet::default())
 }
 
 /// Adds the classes and the attributes of the top-level module.
@@ -217,6 +235,7 @@ mod fastrapi {
     use crate::ffi::compat::{
         TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes, add_security_imports,
     };
+    use crate::ffi::namespace::add_module_imports;
     use crate::ffi::routing::register as register_routing;
     use fastrapi_http::exceptions::exception_handlers_module;
 
@@ -612,6 +631,7 @@ mod fastrapi {
         m.add("encoders", encoders)?;
         register_submodules_in_sys_modules(m)?;
         add_security_imports(m)?;
+        add_module_imports(m)?;
         m.add("exception_handlers", exception_handlers_module(py)?)?;
 
         Ok(())

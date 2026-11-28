@@ -176,25 +176,9 @@ impl PyAPIRoute {
             }
             _ => PySet::new(slf.py(), ["GET"])?.into_any().unbind(),
         };
-        let default_name: Py<PyAny> = match name {
-            Some(name) if !name.is_none() => name.clone().unbind(),
-            _ => match endpoint.and_then(|endpoint| endpoint.getattr("__name__").ok()) {
-                Some(endpoint_name) => endpoint_name.unbind(),
-                None => path.into_pyobject(slf.py())?.unbind().into(),
-            },
-        };
-        let attrs = PyDict::new(slf.py());
-        attrs.set_item("endpoint", endpoint)?;
+        let attrs = route_attributes(py, path, endpoint, name)?;
         attrs.set_item("methods", &methods)?;
-        attrs.set_item("name", default_name)?;
         attrs.set_item("include_in_schema", include_in_schema)?;
-        let (path_regex, path_format, param_convertors) = COMPILE_PATH
-            .get(py)?
-            .call1((path,))?
-            .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
-        attrs.set_item("path_regex", path_regex)?;
-        attrs.set_item("path_format", path_format)?;
-        attrs.set_item("param_convertors", param_convertors)?;
         let placeholder = DEFAULT_PLACEHOLDER.get(py)?;
         attrs.set_item(
             "response_class",
@@ -301,27 +285,35 @@ impl PyAPIRoute {
 
     #[getter]
     fn dependant<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        cached_route_value(slf, intern!(slf.py(), "_dependant"), "route_dependant")
+        cached_route_value(
+            slf.as_any(),
+            intern!(slf.py(), "_dependant"),
+            "route_dependant",
+        )
     }
 
     #[getter]
     fn body_field<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        cached_route_value(slf, intern!(slf.py(), "_body_field"), "route_body_field")
+        cached_route_value(
+            slf.as_any(),
+            intern!(slf.py(), "_body_field"),
+            "route_body_field",
+        )
     }
 
     #[getter]
     fn response_field<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         cached_route_value(
-            slf,
+            slf.as_any(),
             intern!(slf.py(), "_response_field"),
             "route_response_field",
         )
     }
 
+    /// The ASGI app of the route, as FastAPI's `APIRoute.app`.
     #[getter]
     fn app<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.as_any()
-            .getattr(intern!(slf.py(), "dependency_overrides_provider"))
+        starlette_route(slf)?.getattr(intern!(slf.py(), "app"))
     }
 
     fn get_route_handler(slf: &Bound<'_, Self>, py: Python<'_>) -> Py<PyAny> {
@@ -338,15 +330,7 @@ impl PyAPIRoute {
         receive: Py<PyAny>,
         send: Py<PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let route = py.import("starlette.routing")?.getattr("Route")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("methods", slf.getattr("methods")?)?;
-        kwargs.set_item("name", slf.getattr("name")?)?;
-        let delegate = route.call(
-            (slf.borrow().path.clone(), slf.getattr("endpoint")?),
-            Some(&kwargs),
-        )?;
-        delegate.call_method1("handle", (scope, receive, send))
+        starlette_route(slf)?.call_method1(intern!(py, "handle"), (scope, receive, send))
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
@@ -357,6 +341,64 @@ impl PyAPIRoute {
 }
 
 /// Starlette's `repr` of a route: `Class(path='/x', name='x', methods=['GET'])`.
+/// The attributes that `APIRoute` and `APIWebSocketRoute` share: the endpoint, the name
+/// and the compiled path. like FastAPI, the name defaults to the name of the endpoint.
+fn route_attributes<'py>(
+    py: Python<'py>,
+    path: &str,
+    endpoint: Option<&Bound<'py, PyAny>>,
+    name: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let name = match name.filter(|name| !name.is_none()) {
+        Some(name) => name.clone(),
+        None => {
+            match endpoint.and_then(|endpoint| endpoint.getattr(intern!(py, "__name__")).ok()) {
+                Some(endpoint_name) => endpoint_name,
+                None => path.into_pyobject(py)?.into_any(),
+            }
+        }
+    };
+    let (path_regex, path_format, param_convertors) = COMPILE_PATH
+        .get(py)?
+        .call1((path,))?
+        .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+    let attrs = PyDict::new(py);
+    attrs.set_item("endpoint", endpoint)?;
+    attrs.set_item("name", name)?;
+    attrs.set_item("path_regex", path_regex)?;
+    attrs.set_item("path_format", path_format)?;
+    attrs.set_item("param_convertors", param_convertors)?;
+    Ok(attrs)
+}
+
+/// The Starlette `Route` that serves an `APIRoute`.
+fn starlette_route<'py>(route: &Bound<'py, PyAPIRoute>) -> PyResult<Bound<'py, PyAny>> {
+    let py = route.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("methods", route.getattr(intern!(py, "methods"))?)?;
+    kwargs.set_item("name", route.getattr(intern!(py, "name"))?)?;
+    py.import("starlette.routing")?.getattr("Route")?.call(
+        (
+            route.borrow().path.clone(),
+            route.getattr(intern!(py, "endpoint"))?,
+        ),
+        Some(&kwargs),
+    )
+}
+
+/// The Starlette `WebSocketRoute` that serves an `APIWebSocketRoute`.
+fn starlette_websocket_route<'py>(
+    route: &Bound<'py, PyAPIWebSocketRoute>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = route.py();
+    py.import("starlette.routing")?
+        .getattr("WebSocketRoute")?
+        .call1((
+            route.borrow().path.clone(),
+            route.getattr(intern!(py, "endpoint"))?,
+        ))
+}
+
 fn route_repr(route: &Bound<'_, PyAny>, methods: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
     let class = route.get_type().name()?;
     let path = route.getattr("path")?.repr()?;
@@ -482,18 +524,23 @@ pub(crate) fn route_objects<'py>(
                 option(key)?.is_some_and(|value| value.is_truthy().unwrap_or(false)),
             )?;
         }
-        kwargs.set_item(
-            "_fastrapi_entry",
+        // like FastAPI, the route object is an instance of the route class of the router.
+        let class = entry.route_instance.as_ref().map_or_else(
+            || py.get_type::<PyAPIRoute>().into_any(),
+            |instance| instance.bind(py).get_type().into_any(),
+        );
+        let route = class.call(
+            (entry.path.as_str(), entry.handler.execution.func.bind(py)),
+            Some(&kwargs),
+        )?;
+        route.setattr(
+            intern!(py, "_fastrapi_entry"),
             Py::new(
                 py,
                 PyRouteEntry {
                     entry: entry.clone(),
                 },
             )?,
-        )?;
-        let route = py.get_type::<PyAPIRoute>().call(
-            (entry.path.as_str(), entry.handler.execution.func.bind(py)),
-            Some(&kwargs),
         )?;
         *entry.route_object.lock() = Some(route.clone().unbind());
         objects.append(route)?;
@@ -546,19 +593,23 @@ impl PyAPIWebSocketRoute {
         }
     }
 
-    #[pyo3(signature = (path, endpoint=None, *, name=None, **kwargs))]
+    #[pyo3(signature = (path, endpoint=None, *, name=None, dependencies=None, **kwargs))]
     fn __init__(
         slf: &Bound<'_, Self>,
         path: &str,
         endpoint: Option<&Bound<'_, PyAny>>,
         name: Option<&Bound<'_, PyAny>>,
+        dependencies: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let py = slf.py();
         path.clone_into(&mut slf.borrow_mut().path);
-        let attrs = PyDict::new(py);
-        attrs.set_item("endpoint", endpoint)?;
-        attrs.set_item("name", name.unwrap_or(&path.into_pyobject(py)?.into_any()))?;
+        let attrs = route_attributes(py, path, endpoint, name)?;
+        let dependencies = match dependencies.filter(|dependencies| !dependencies.is_none()) {
+            Some(dependencies) => py.get_type::<PyList>().call1((dependencies,))?,
+            None => PyList::empty(py).into_any(),
+        };
+        attrs.set_item("dependencies", dependencies)?;
         if let Some(kwargs) = kwargs {
             attrs.update(kwargs.as_mapping())?;
         }
@@ -566,6 +617,21 @@ impl PyAPIWebSocketRoute {
             .getattr("__dict__")?
             .call_method1("update", (attrs,))?;
         Ok(())
+    }
+
+    /// The ASGI app of the route, as FastAPI's `APIWebSocketRoute.app`.
+    #[getter]
+    fn app<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        starlette_websocket_route(slf)?.getattr(intern!(slf.py(), "app"))
+    }
+
+    #[getter]
+    fn dependant<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        cached_route_value(
+            slf.as_any(),
+            intern!(slf.py(), "_dependant"),
+            "route_dependant",
+        )
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
@@ -577,10 +643,7 @@ impl PyAPIWebSocketRoute {
         py: Python<'py>,
         scope: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let route = py.import("starlette.routing")?.getattr("WebSocketRoute")?;
-        let delegate =
-            route.call1((slf.borrow().path.clone(), slf.as_any().getattr("endpoint")?))?;
-        let matched = delegate.call_method1("matches", (scope,))?;
+        let matched = starlette_websocket_route(slf)?.call_method1("matches", (scope,))?;
         let (kind, child_scope) = matched.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>()?;
         // Like FastAPI's `APIWebSocketRoute.matches`, which adds the route to a match.
         if !kind.is(&match_enum(py)?.getattr("NONE")?) {
@@ -704,12 +767,12 @@ pub fn iter_route_contexts(py: Python<'_>, routes: &Bound<'_, PyAny>) -> PyResul
 }
 
 fn cached_route_value<'py>(
-    route: &Bound<'py, PyAPIRoute>,
+    route: &Bound<'py, PyAny>,
     slot: &Bound<'py, PyString>,
     builder: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = route.py();
-    let instance = route.as_any().getattr(intern!(py, "__dict__"))?;
+    let instance = route.getattr(intern!(py, "__dict__"))?;
     let instance = instance.cast::<PyDict>()?;
     if let Some(value) = instance.get_item(slot)? {
         return Ok(value);
@@ -727,11 +790,5 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyAPIWebSocketRoute>()?;
     module.add_class::<PyRouteContext>()?;
     module.add_function(wrap_pyfunction!(iter_route_contexts, module)?)?;
-    let py = module.py();
-    let match_enum = match_enum(py)?;
-    module.setattr("Match", match_enum)?;
-    for name in ["NONE", "PARTIAL", "FULL"] {
-        module.setattr(name, match_enum.getattr(name)?)?;
-    }
-    Ok(())
+    module.setattr("Match", match_enum(module.py())?)
 }

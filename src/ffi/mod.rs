@@ -5,5 +5,6 @@ pub(crate) mod compat;
 pub mod decorators;
 pub(crate) mod docs;
 pub mod encoders;
+pub(crate) mod namespace;
 pub mod openapi;
 pub mod routing;

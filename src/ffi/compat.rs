@@ -6,10 +6,11 @@ use fastrapi_http::exceptions::deprecation_warning_type;
 use fastrapi_openapi::schema::native_operation_id;
 pub(crate) use fastrapi_pyutil::imports::python_source_module;
 use fastrapi_routing::dependencies::register_shared_rules;
-use pyo3::Bound;
+use pyo3::exceptions::PyAssertionError;
 use pyo3::prelude::*;
 use pyo3::types::IntoPyDict;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule, PyTuple, PyType};
+use pyo3::{Bound, intern};
 use std::collections::HashSet;
 
 const PY_HELPERS: &str = include_str!("py/helpers.py");
@@ -308,28 +309,28 @@ fn get_path_param_names(path: &str) -> HashSet<String> {
     extract_path_param_names(path).into_iter().collect()
 }
 
+/// FastAPI's `generate_unique_id`: a route without `path_format` raises `AttributeError`,
+/// and one without methods raises `AssertionError`.
 #[pyfunction]
 #[pyo3(signature = (route))]
-fn generate_unique_id(route: &Bound<'_, PyAny>) -> String {
-    let name = route
-        .getattr("name")
-        .ok()
-        .and_then(|v| v.extract().ok())
-        .unwrap_or_else(|| "route".to_owned());
-    let path = route
-        .getattr("path_format")
-        .or_else(|_| route.getattr("path"))
-        .ok()
-        .and_then(|v| v.extract().ok())
-        .unwrap_or_else(|| "/".to_owned());
-    let method = route
-        .getattr("methods")
-        .ok()
-        .and_then(|v| v.try_iter().ok())
-        .and_then(|mut it| it.next().transpose().ok().flatten())
-        .and_then(|v| v.extract().ok())
-        .unwrap_or_else(|| "get".to_owned());
-    native_operation_id(&name, &path, &method)
+fn generate_unique_id(route: &Bound<'_, PyAny>) -> PyResult<String> {
+    let py = route.py();
+    let name = route.getattr(intern!(py, "name"))?.str()?;
+    let path = route.getattr(intern!(py, "path_format"))?.str()?;
+    let methods = route.getattr(intern!(py, "methods"))?;
+    let Some(method) = methods
+        .is_truthy()?
+        .then(|| methods.try_iter())
+        .transpose()?
+        .and_then(|mut methods| methods.next())
+    else {
+        return Err(PyAssertionError::new_err(()));
+    };
+    Ok(native_operation_id(
+        &name.to_cow()?,
+        &path.to_cow()?,
+        &method?.str()?.to_cow()?,
+    ))
 }
 
 #[pyclass(
@@ -545,15 +546,19 @@ fn generate_operation_id_for_path(
     Ok(native_operation_id(name, path, method))
 }
 
+/// FastAPI's `deep_dict_update`. like FastAPI, it reads `update_dict.items()`, so `None`
+/// raises `AttributeError`.
 #[pyfunction]
-fn deep_dict_update(
-    main_dict: &Bound<'_, PyDict>,
-    update_dict: &Bound<'_, PyDict>,
-) -> PyResult<()> {
-    for (key, value) in update_dict.iter() {
+fn deep_dict_update(main_dict: &Bound<'_, PyDict>, update_dict: &Bound<'_, PyAny>) -> PyResult<()> {
+    for item in update_dict
+        .call_method0(intern!(update_dict.py(), "items"))?
+        .try_iter()?
+    {
+        let (key, value) = item?.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
         if let Some(existing) = main_dict.get_item(&key)? {
-            if let (Ok(left), Ok(right)) = (existing.cast::<PyDict>(), value.cast::<PyDict>()) {
-                deep_dict_update(left, right)?;
+            if let (Ok(left), true) = (existing.cast::<PyDict>(), value.is_instance_of::<PyDict>())
+            {
+                deep_dict_update(left, &value)?;
                 continue;
             }
             if existing.is_instance_of::<PyList>() && value.is_instance_of::<PyList>() {
@@ -648,20 +653,6 @@ pub(crate) fn register_compat_modules(parent: &Bound<'_, PyModule>) -> PyResult<
         ("fastrapi.param_functions", &params),
     ] {
         fastrapi_pyutil::imports::register_module(py, name, module)?;
-    }
-    let openapi = parent.getattr("openapi")?;
-    let openapi_utils = openapi.getattr("utils")?;
-    let constants = openapi.getattr("constants")?;
-    let types = parent.getattr("types")?;
-    for (source, name) in [
-        (&constants, "REF_PREFIX"),
-        (&constants, "METHODS_WITH_BODY"),
-        (utils.as_any(), "deep_dict_update"),
-        (utils.as_any(), "is_body_allowed_for_status_code"),
-        (&types, "ModelNameMap"),
-        (&types, "DependencyCacheKey"),
-    ] {
-        openapi_utils.setattr(name, source.getattr(name)?)?;
     }
     Ok(())
 }

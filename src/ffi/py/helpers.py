@@ -1,9 +1,7 @@
 import abc
-import dataclasses
 import datetime
 import importlib
 import re
-import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -19,17 +17,19 @@ from ipaddress import (
 )
 from pathlib import Path
 from types import GeneratorType
-from typing import Annotated, Any
+from typing import Any
 from uuid import UUID
 
 import anyio
 import anyio.to_thread
-from pydantic import AnyUrl, NameEmail, SecretBytes, SecretStr
-from pydantic import TypeAdapter, ValidationError
+from pydantic import AnyUrl, NameEmail, PydanticSchemaGenerationError, SecretBytes, SecretStr
 from pydantic.fields import FieldInfo
 from pydantic.main import IncEx
 from pydantic_core import PydanticUndefined, Url
 from starlette.concurrency import run_in_threadpool
+
+from fastrapi._compat.shared import annotation_is_pydantic_v1, is_pydantic_v1_model_instance
+from fastrapi._compat.v2 import ModelField
 
 
 def install_lazy_attributes(module, sources):
@@ -60,16 +60,6 @@ except ImportError:
 
 def get_path_param_names(path):
     return set(re.findall("{(.*?)}", path))
-
-
-def is_pydantic_v1_model_instance(obj):
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            from pydantic import v1
-    except ImportError:
-        return False
-    return isinstance(obj, v1.BaseModel)
 
 
 def isoformat(o: datetime.date | datetime.time) -> str:
@@ -193,6 +183,30 @@ class _DefaultLifespan:
         return self
 
 
+_endpoint_context_cache = {}
+
+
+def extract_endpoint_context(func):
+    """FastAPI's `_extract_endpoint_context`: the file, line and name of an endpoint, cached by id."""
+    import inspect
+
+    func_id = id(func)
+    if func_id in _endpoint_context_cache:
+        return _endpoint_context_cache[func_id]
+    try:
+        ctx = {}
+        if (source_file := inspect.getsourcefile(func)) is not None:
+            ctx["file"] = source_file
+        if (line_number := inspect.getsourcelines(func)[1]) is not None:
+            ctx["line"] = line_number
+        if (func_name := getattr(func, "__name__", None)) is not None:
+            ctx["function"] = func_name
+    except Exception:
+        ctx = {}
+    _endpoint_context_cache[func_id] = ctx
+    return ctx
+
+
 def request_endpoint(endpoint):
     import inspect
 
@@ -278,57 +292,27 @@ class AsyncExitStackMiddleware:
             await self.app(scope, receive, send)
 
 
-@dataclasses.dataclass
-class ModelField:
-    field_info: FieldInfo
-    name: str
-    mode: str = "validation"
-    config: Any = None
-
-    def __post_init__(self):
-        self._type_adapter = TypeAdapter(Annotated[self.field_info.annotation, self.field_info], config=self.config)
-
-    @property
-    def alias(self):
-        return self.field_info.alias if self.field_info.alias is not None else self.name
-
-    @property
-    def validation_alias(self):
-        alias = self.field_info.validation_alias
-        return alias if isinstance(alias, str) and alias else None
-
-    @property
-    def serialization_alias(self):
-        return self.field_info.serialization_alias or None
-
-    @property
-    def default(self):
-        return self.get_default()
-
-    def get_default(self):
-        if self.field_info.is_required():
-            return PydanticUndefined
-        return self.field_info.get_default(call_default_factory=True)
-
-    def validate(self, value, values={}, *, loc=()):
-        try:
-            return self._type_adapter.validate_python(value, from_attributes=True), []
-        except ValidationError as exc:
-            return None, [{**error, "loc": loc + error.get("loc", ())} for error in exc.errors(include_url=False)]
-
-    def serialize(self, value, *, mode="json", **options):
-        return self._type_adapter.dump_python(value, mode=mode, **options)
-
-    def serialize_json(self, value, **options):
-        return self._type_adapter.dump_json(value, **options)
-
-    def __hash__(self):
-        return id(self)
+_invalid_args_message = (
+    "Invalid args for response field! Hint: "
+    "check that {type_} is a valid Pydantic field type. "
+    "If you are using a return type annotation that is not a valid Pydantic "
+    "field (e.g. Union[Response, dict, None]) you can disable generating the "
+    "response model from the type annotation with the path operation decorator "
+    "parameter response_model=None. Read more: "
+    "https://fastapi.tiangolo.com/tutorial/response-model/"
+)
 
 
 def create_model_field(name, type_, default=PydanticUndefined, field_info=None, alias=None, mode="validation"):
+    from fastrapi.exceptions import FastAPIError, PydanticV1NotSupportedError
+
+    if annotation_is_pydantic_v1(type_):
+        raise PydanticV1NotSupportedError(f"pydantic.v1 models are no longer supported by FastAPI. Please update the response model {type_!r}.")
     field_info = field_info or FieldInfo(annotation=type_, default=default, alias=alias)
-    return ModelField(mode=mode, name=name, field_info=field_info)
+    try:
+        return ModelField(mode=mode, name=name, field_info=field_info)
+    except PydanticSchemaGenerationError:
+        raise FastAPIError(_invalid_args_message.format(type_=type_)) from None
 
 
 def docs_routes(app, openapi_path, docs_path, oauth2_redirect_path, redoc_path):

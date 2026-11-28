@@ -49,6 +49,7 @@ def _path_format(route: Any) -> str:
 
 def generate_operation_id(*, route: Any, method: str) -> str:
     from fastrapi.exceptions import FastAPIDeprecationWarning
+    from fastrapi.utils import generate_operation_id_for_path
 
     warnings.warn(
         message="fastapi.openapi.utils.generate_operation_id() was deprecated, "
@@ -58,8 +59,7 @@ def generate_operation_id(*, route: Any, method: str) -> str:
     )
     if route.operation_id:
         return route.operation_id
-    operation_id = re.sub(r"\W", "_", f"{route.name}{_path_format(route)}")
-    return f"{operation_id}_{method.lower()}"
+    return generate_operation_id_for_path(name=route.name, path=_path_format(route), method=method)
 
 
 def generate_operation_summary(*, route: Any, method: str) -> str:

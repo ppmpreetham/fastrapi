@@ -241,8 +241,6 @@ pub fn create_status_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
         .strip_suffix(".fastrapi")
         .unwrap_or(&parent_name);
     let full_name = format!("{base_name}.status");
-    status_module.setattr(pyo3::intern!(py, "__name__"), &full_name)?;
-    fastrapi_pyutil::imports::register_module(py, &full_name, &status_module)?;
-
-    Ok(())
+    // like FastAPI, the module is only an attribute: it is not in `sys.modules`.
+    status_module.setattr(pyo3::intern!(py, "__name__"), &full_name)
 }
