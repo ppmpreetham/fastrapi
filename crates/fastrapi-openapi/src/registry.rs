@@ -118,37 +118,23 @@ impl SchemaRegistry {
         json!({ MARKER: [index] })
     }
 
+    /// The schemas of all fields. Like FastAPI, a field that pydantic cannot document (such as
+    /// an unresolved forward reference) raises the error of pydantic.
     pub(crate) fn resolve(
         &self,
         py: Python<'_>,
         separate_input_output_schemas: bool,
         schemas: &mut IndexMap<String, JsonValue>,
-    ) -> Vec<JsonValue> {
+    ) -> PyResult<Vec<JsonValue>> {
         let indices: Vec<usize> = (0..self.fields.len()).collect();
         let mut resolved = vec![json!({}); self.fields.len()];
         if indices.is_empty() {
-            return resolved;
+            return Ok(resolved);
         }
-        match self.generate(py, &indices, separate_input_output_schemas, schemas) {
-            Ok(values) => {
-                for (index, value) in values {
-                    resolved[index] = value;
-                }
-            }
-            Err(error) => {
-                tracing::debug!("OpenAPI schema generation fell back to single fields: {error}");
-                for index in indices {
-                    if let Ok(values) =
-                        self.generate(py, &[index], separate_input_output_schemas, schemas)
-                    {
-                        for (index, value) in values {
-                            resolved[index] = value;
-                        }
-                    }
-                }
-            }
+        for (index, value) in self.generate(py, &indices, separate_input_output_schemas, schemas)? {
+            resolved[index] = value;
         }
-        resolved
+        Ok(resolved)
     }
 
     fn generate(

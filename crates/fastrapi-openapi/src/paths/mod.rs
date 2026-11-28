@@ -214,7 +214,7 @@ pub fn build_paths_from_routes(
             .or_default()
             .insert(route.method.as_ref().to_ascii_lowercase(), operation);
     }
-    let resolved = registry.resolve(py, settings.separate_input_output_schemas, schemas);
+    let resolved = registry.resolve(py, settings.separate_input_output_schemas, schemas)?;
     for operation in paths.values_mut().flat_map(IndexMap::values_mut) {
         substitute(operation, &resolved);
     }

@@ -8,7 +8,6 @@ use crate::registry::{SchemaRegistry, TitleRule};
 use crate::schema::schema_title;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_routing::annotations::strip_optional;
 use fastrapi_routing::route::{
     ModelPresence, ParamModel, ParsedParameter, RouteEntry, embeds_body_fields,
 };
@@ -45,10 +44,9 @@ fn field_schema(
     title_rule: TitleRule,
     default: Option<JsonValue>,
 ) -> JsonValue {
+    // like FastAPI, a file field gets its schema from its type too: `bytes` and `UploadFile`
+    // are binary strings, and any other type (such as a `NamedTuple`) keeps its own schema.
     let title = marker_title(py, param);
-    if param.is_file {
-        return file_schema(py, param, &title);
-    }
     let Some(annotation) = param.annotation.as_ref() else {
         return json!({ "title": title.as_str() });
     };
@@ -65,32 +63,6 @@ fn field_schema(
             .unwrap_or_else(|| annotation.bind(py).clone()),
     };
     registry.body_field(&annotation, title, title_rule, default)
-}
-
-/// The schema of a file field: a binary string, or a list of them, with the metadata of the marker.
-fn file_schema(py: Python<'_>, param: &ParsedParameter, title: &str) -> JsonValue {
-    let binary = json!({ "type": "string", "contentMediaType": "application/octet-stream" });
-    let mut schema = if param.is_list {
-        json!({ "type": "array", "items": binary })
-    } else {
-        binary
-    };
-    if param
-        .annotation
-        .as_ref()
-        .is_some_and(|annotation| strip_optional(py, annotation.bind(py)).is_some())
-    {
-        schema = json!({ "anyOf": [schema, { "type": "null" }] });
-    }
-    if let Some(object) = schema.as_object_mut() {
-        object.insert("title".to_owned(), json!(title));
-        for name in [intern!(py, "description"), intern!(py, "examples")] {
-            if let Some(value) = marker_attr(py, param, name) {
-                object.insert(name.to_string(), py_any_to_json(py, &value));
-            }
-        }
-    }
-    schema
 }
 
 fn jsonable_default(py: Python<'_>, param: &ParsedParameter) -> Option<JsonValue> {
