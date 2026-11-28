@@ -8,7 +8,7 @@ use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_ha
 use fastrapi_http::middleware::MiddlewareContainer;
 use fastrapi_pyutil::imports::STARLETTE_STATE;
 use parking_lot::Mutex;
-use pyo3::exceptions::{PyAssertionError, PyTypeError};
+use pyo3::exceptions::{PyAssertionError, PyTypeError, PyUserWarning};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{IntoPyDict, PyAny, PyDict, PyList, PyMapping, PyTuple};
@@ -45,8 +45,24 @@ fn telemetry_config(py: Python<'_>, overrides: Option<Bound<'_, PyAny>>) -> PyRe
             )));
         };
         config.update(mapping)?;
+        warn_without_opentelemetry(py)?;
     }
     Ok(config.unbind())
+}
+
+/// FastAPI always has OpenTelemetry. in fastrapi it is an extra, so explicit telemetry settings
+/// without it would do nothing.
+#[cold]
+fn warn_without_opentelemetry(py: Python<'_>) -> PyResult<()> {
+    if py.import(intern!(py, "opentelemetry")).is_ok() {
+        return Ok(());
+    }
+    PyErr::warn(
+        py,
+        &py.get_type::<PyUserWarning>(),
+        c"FastAPI(telemetry=...) needs OpenTelemetry, which is not installed, so no telemetry is recorded. Install fastrapi[opentelemetry].",
+        1,
+    )
 }
 
 /// An app with an OpenAPI URL must have a title, a version and a routed OpenAPI path.

@@ -45,13 +45,16 @@ impl Telemetry {
         if !wanted {
             return None;
         }
+        // without OpenTelemetry there is nothing to report to. the constructor warns about it.
+        py.import(intern!(py, "opentelemetry")).ok()?;
         let native = py
-            .import(intern!(py, "fastrapi.telemetry"))
+            .import(intern!(py, "fastrapi.telemetry._asgi"))
             .and_then(|module| {
                 module
                     .getattr(intern!(py, "NativeTelemetry"))?
                     .call1((config,))
             })
+            .inspect_err(|err| err.print(py))
             .ok()?;
         Some(Box::leak(Box::new(Self {
             native: native.unbind(),
@@ -104,8 +107,8 @@ impl Telemetry {
     /// Flushes the exporters `auto_configure` added, after the lifespan shuts down.
     pub(crate) fn flush(py: Python<'_>) {
         if let Err(err) = py
-            .import(intern!(py, "fastrapi.telemetry"))
-            .and_then(|module| module.call_method0(intern!(py, "flush")))
+            .import(intern!(py, "fastrapi.telemetry._runtime"))
+            .and_then(|module| module.call_method0(intern!(py, "_flush")))
         {
             err.print(py);
         }
@@ -164,8 +167,16 @@ impl Telemetry {
     }
 }
 
-fastrapi_pyutil::cached_py_import!(START_OPERATION, "fastrapi.telemetry", "start_operation");
-fastrapi_pyutil::cached_py_import!(FINISH_OPERATION, "fastrapi.telemetry", "finish_operation");
+fastrapi_pyutil::cached_py_import!(
+    START_OPERATION,
+    "fastrapi.telemetry._api",
+    "start_operation"
+);
+fastrapi_pyutil::cached_py_import!(
+    FINISH_OPERATION,
+    "fastrapi.telemetry._api",
+    "finish_operation"
+);
 
 /// A `fastapi.dependencies`, `fastapi.endpoint` or `fastapi.serialization` span, current in the
 /// request's context while it is open. It does nothing on routes without operation spans.
