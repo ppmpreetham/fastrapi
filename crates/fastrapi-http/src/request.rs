@@ -15,9 +15,11 @@ use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::current_server;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
-use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{
+    PyAny, PyBytes, PyDict, PyGenericAlias, PyList, PySequence, PyString, PyTuple, PyType,
+};
 use pyo3::{Py, PyClassInitializer, intern};
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -207,21 +209,24 @@ impl PyHTTPConnection {
     #[new]
     #[pyo3(signature = (scope, receive=None))]
     pub fn new(py: Python<'_>, scope: Py<PyAny>, receive: Option<Py<PyAny>>) -> PyResult<Self> {
-        let scope_bound = scope.bind(py);
-
-        if let Ok(scope_type) = scope_bound.get_item(intern!(py, "type")) {
-            let type_str: String = scope_type.extract()?;
-            if type_str != "http" && type_str != "websocket" {
-                return Err(PyValueError::new_err(
-                    "Scope type must be 'http' or 'websocket'",
-                ));
-            }
+        // like Starlette's `assert scope["type"] in ("http", "websocket")`.
+        let scope_type = scope.bind(py).get_item(intern!(py, "type"))?;
+        if !scope_type.eq(intern!(py, "http"))? && !scope_type.eq(intern!(py, "websocket"))? {
+            return Err(PyAssertionError::new_err(()));
         }
-
         Ok(Self::from_scope(
             scope,
             receive.unwrap_or_else(|| py.None()),
         ))
+    }
+
+    /// Like Starlette's generic `HTTPConnection[StateT]`, so `Request[State]` is a type hint.
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyGenericAlias>> {
+        PyGenericAlias::new(cls.py(), cls.as_any(), item)
     }
 
     #[getter(scope)]
@@ -1060,6 +1065,15 @@ impl PyRequest {
         receive: Option<Py<PyAny>>,
         send: Option<Py<PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
+        // like Starlette's `assert scope["type"] == "http"`, which raises the same errors as the
+        // check of `HTTPConnection` for a scope that is not a request.
+        if !scope
+            .bind(py)
+            .get_item(intern!(py, "type"))?
+            .eq(intern!(py, "http"))?
+        {
+            return Err(PyAssertionError::new_err(()));
+        }
         let conn = PyHTTPConnection::new(py, scope, receive)?;
         let req = Self {
             send: send.unwrap_or_else(|| py.None()),

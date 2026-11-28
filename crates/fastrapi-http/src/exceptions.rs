@@ -1,6 +1,7 @@
 //! This module contains the Python exception classes of fastrapi.
 //! The classes are Rust pyclasses, and `HTTPException` subclasses the starlette class with a Rust `__init__`.
 
+use crate::config::EXCEPTIONS_MODULE;
 use crate::response_api::render;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -51,7 +52,7 @@ pub struct PyFastAPIError;
 #[pymethods]
 impl PyFastAPIError {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(signature = (*_args, **_kwargs), text_signature = None)]
     const fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
         Self
     }
@@ -68,7 +69,7 @@ pub struct PyDependencyScopeError;
 #[pymethods]
 impl PyDependencyScopeError {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(signature = (*_args, **_kwargs), text_signature = None)]
     fn new(
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
@@ -88,7 +89,7 @@ pub struct PyPydanticV1NotSupportedError;
 #[pymethods]
 impl PyPydanticV1NotSupportedError {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(signature = (*_args, **_kwargs), text_signature = None)]
     fn new(
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
@@ -108,7 +109,7 @@ pub struct PyFastAPIDeprecationWarning;
 #[pymethods]
 impl PyFastAPIDeprecationWarning {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(signature = (*_args, **_kwargs), text_signature = None)]
     const fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
         Self
     }
@@ -445,15 +446,27 @@ fn endpoint_context_type(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("total", false)?;
-    py.import("typing")?
+    let context = py
+        .import("typing")?
         .getattr("TypedDict")?
-        .call(("EndpointContext", fields), Some(&kwargs))
+        .call(("EndpointContext", fields), Some(&kwargs))?;
+    context.setattr(intern!(py, "__module__"), EXCEPTIONS_MODULE)?;
+    Ok(context)
+}
+
+/// The `RequestErrorModel` or `WebSocketErrorModel` of FastAPI: an empty pydantic model.
+fn error_model<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "__module__"), EXCEPTIONS_MODULE)?;
+    py.import("pydantic")?
+        .getattr("create_model")?
+        .call((name,), Some(&kwargs))
 }
 
 pub fn exceptions_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     EXCEPTIONS
         .get_or_try_init(py, || {
-            let module = PyModule::new(py, "fastrapi.exceptions")?;
+            let module = PyModule::new(py, EXCEPTIONS_MODULE)?;
             module.add("HTTPException", http_exception_type(py)?)?;
             module.add("FastAPIError", py.get_type::<PyFastAPIError>())?;
             module.add(
@@ -490,10 +503,9 @@ pub fn exceptions_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
                 py.get_type::<PyWebSocketDisconnect>(),
             )?;
             module.add("EndpointContext", endpoint_context_type(py)?)?;
-            let create_model = py.import("pydantic")?.getattr("create_model")?;
-            module.add("RequestErrorModel", create_model.call1(("Request",))?)?;
-            module.add("WebSocketErrorModel", create_model.call1(("WebSocket",))?)?;
-            fastrapi_pyutil::imports::register_module(py, "fastrapi.exceptions", &module)?;
+            module.add("RequestErrorModel", error_model(py, "Request")?)?;
+            module.add("WebSocketErrorModel", error_model(py, "WebSocket")?)?;
+            fastrapi_pyutil::imports::register_module(py, EXCEPTIONS_MODULE, &module)?;
             Ok::<_, PyErr>(module.unbind())
         })
         .map(|module| module.bind(py))

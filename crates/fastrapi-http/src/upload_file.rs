@@ -177,6 +177,23 @@ impl PyUploadFile {
             )
     }
 
+    /// Like FastAPI's `UploadFile`, a binary string in JSON schemas.
+    #[classmethod]
+    fn __get_pydantic_json_schema__<'py>(
+        cls: &Bound<'py, PyType>,
+        _core_schema: &Bound<'py, PyAny>,
+        _handler: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let py = cls.py();
+        let schema = PyDict::new(py);
+        schema.set_item(intern!(py, "type"), intern!(py, "string"))?;
+        schema.set_item(
+            intern!(py, "contentMediaType"),
+            intern!(py, "application/octet-stream"),
+        )?;
+        Ok(schema)
+    }
+
     #[classmethod]
     fn _validate<'py>(
         _cls: &Bound<'py, PyType>,
