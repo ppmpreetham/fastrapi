@@ -459,6 +459,19 @@ async def run_endpoint_function(*, dependant, values, is_coroutine):
     return await run_in_threadpool(dependant.call, **values)
 
 
+def _is_json_request(request, strict_content_type):
+    """FastAPI's content type check: a JSON type, or no type when the route is not strict."""
+    import email.message
+
+    content_type = request.headers.get("content-type")
+    if not content_type:
+        return not strict_content_type
+    message = email.message.Message()
+    message["content-type"] = content_type
+    subtype = message.get_content_subtype()
+    return message.get_content_maintype() == "application" and (subtype == "json" or subtype.endswith("+json"))
+
+
 def get_request_handler(
     dependant,
     body_field=None,
@@ -473,7 +486,9 @@ def get_request_handler(
     response_model_exclude_none=False,
     dependency_overrides_provider=None,
     embed_body_fields=False,
-    **_options,
+    strict_content_type=True,
+    stream_item_field=None,
+    is_json_stream=False,
 ):
     from contextlib import AsyncExitStack
 
@@ -483,6 +498,7 @@ def get_request_handler(
     from fastrapi.params import is_coroutine_callable
 
     response_class = getattr(response_class, "value", response_class) or JSONResponse
+    strict_content_type = getattr(strict_content_type, "value", strict_content_type)
     is_coroutine = is_coroutine_callable(dependant.call)
 
     async def app(request):
@@ -491,7 +507,12 @@ def get_request_handler(
             raw = await request.body()
             if raw:
                 form = isinstance(body_field.field_info, _fastrapi().params.Form)
-                body = await request.form() if form else await request.json()
+                if form:
+                    body = await request.form()
+                elif _is_json_request(request, strict_content_type):
+                    body = await request.json()
+                else:
+                    body = raw
         async with AsyncExitStack() as stack:
             solved = await solve_dependencies(
                 request=request,

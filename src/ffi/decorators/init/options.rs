@@ -79,7 +79,7 @@ where
 }
 
 /// The keyword options of the route decorators such as `FastAPI.get` and of `FastAPI.add_api_route`.
-const ROUTE_OPTIONS: [&str; 25] = [
+const ROUTE_OPTIONS: [&str; 24] = [
     "response_model",
     "status_code",
     "tags",
@@ -102,13 +102,12 @@ const ROUTE_OPTIONS: [&str; 25] = [
     "callbacks",
     "openapi_extra",
     "generate_unique_id_function",
-    "strict_content_type",
     "cache_resp",
     "rate_limit",
 ];
 
-/// The option that only `APIRouter.add_api_route` takes.
-const ROUTE_CLASS_OVERRIDE: &str = "route_class_override";
+/// The options that only `APIRouter.add_api_route` takes.
+const ROUTER_ADD_API_ROUTE_OPTIONS: [&str; 2] = ["route_class_override", "strict_content_type"];
 
 /// The positional parameters of the route decorators, with `self`.
 const DECORATOR_POSITIONALS: usize = 2;
@@ -118,14 +117,14 @@ const DECORATOR_POSITIONALS: usize = 2;
 pub(crate) enum RouteOptionSet {
     /// The route decorators and `FastAPI.add_api_route`.
     Decorator,
-    /// `APIRouter.add_api_route`, which also takes `route_class_override`.
+    /// `APIRouter.add_api_route`, which also takes `route_class_override` and `strict_content_type`.
     RouterAddApiRoute,
 }
 
 impl RouteOptionSet {
     fn takes(self, name: &str) -> bool {
         ROUTE_OPTIONS.contains(&name)
-            || (self == Self::RouterAddApiRoute && name == ROUTE_CLASS_OVERRIDE)
+            || (self == Self::RouterAddApiRoute && ROUTER_ADD_API_ROUTE_OPTIONS.contains(&name))
     }
 }
 
