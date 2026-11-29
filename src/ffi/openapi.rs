@@ -7,12 +7,13 @@
 
 use crate::ffi::compat::{DefaultPlaceholder, python_source_module, register_openapi_helpers};
 use crate::ffi::decorators::{PyAPIRouter, collect_router_routes, new_api_router};
-use crate::ffi::routing::{PyRouteEntry, method_flags};
+use crate::ffi::routing::{PyAPIWebSocketRoute, PyRouteEntry, method_flags};
 use fastrapi_core::method::methods_in;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
-use fastrapi_routing::route::RouteEntry;
+use fastrapi_routing::route::{RouteEntry, WebSocketRouteClass};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyModule, PySet};
+use std::collections::HashSet;
 
 /// The values of `fastapi.openapi.constants`.
 pub(crate) const REF_PREFIX: &str = "#/components/schemas/";
@@ -162,13 +163,22 @@ pub(crate) fn add_route_objects(
         if endpoint.is_none() {
             continue;
         }
+        if is_plain_starlette_route(py, &route) {
+            add_plain_route(router, &route, &path, &endpoint)?;
+            continue;
+        }
         let Some(methods) = route.getattr("methods").ok().filter(|m| !m.is_none()) else {
             let name = route
                 .getattr("name")
                 .ok()
                 .and_then(|name| name.extract::<String>().ok());
+            let class = if route.is_instance_of::<PyAPIWebSocketRoute>() {
+                WebSocketRouteClass::Api
+            } else {
+                WebSocketRouteClass::Starlette
+            };
             router
-                .create_ws_decorator(py, path, name, None)?
+                .create_ws_decorator(py, path, name, None, class)?
                 .bind(py)
                 .call1((endpoint,))?;
             continue;
@@ -186,6 +196,26 @@ pub(crate) fn add_route_objects(
         router.add_api_route_impl(py, &path, &endpoint, methods, &kwargs)?;
     }
     Ok(())
+}
+
+/// Adds a plain Starlette `Route` as `add_route` does: like FastAPI, the endpoint gets the request.
+fn add_plain_route(
+    router: &PyAPIRouter,
+    route: &Bound<'_, PyAny>,
+    path: &str,
+    endpoint: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    router.add_starlette_route(
+        route.py(),
+        path,
+        endpoint,
+        route
+            .getattr("methods")?
+            .extract::<Option<HashSet<String>>>()?
+            .map(|methods| methods.into_iter().collect()),
+        route.getattr("name")?.extract()?,
+        route.getattr("include_in_schema")?.extract()?,
+    )
 }
 
 /// Adds the `fastrapi.openapi` module (`constants` and `utils`) to the parent module.

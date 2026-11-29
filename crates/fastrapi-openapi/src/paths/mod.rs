@@ -225,7 +225,11 @@ pub fn build_paths_from_routes(
 }
 
 /// The route with the attributes that the user set on its route object.
+/// A plain Starlette route keeps its entry: like FastAPI, it is never documented.
 fn effective_route<'a>(py: Python<'_>, route: &'a RouteEntry) -> Cow<'a, RouteEntry> {
+    if route.starlette_route.is_some() {
+        return Cow::Borrowed(route);
+    }
     // The object is cloned out first: reading its attributes calls Python, which must not run under the lock.
     let object = route
         .route_object

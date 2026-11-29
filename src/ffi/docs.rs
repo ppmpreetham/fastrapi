@@ -1,4 +1,5 @@
 use fastrapi_http::responses::PyHTMLResponse;
+use fastrapi_pyutil::imports::python_source_module;
 use fastrapi_pyutil::json::write_py_json;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -334,12 +335,27 @@ fn get_swagger_ui_oauth2_redirect_html(py: Python<'_>) -> PyResult<Py<PyAny>> {
     html_response(py, OAUTH2_REDIRECT_HTML.to_owned())
 }
 
-pub(crate) fn register(docs: &Bound<'_, PyModule>) -> PyResult<()> {
-    docs.add_function(wrap_pyfunction!(get_swagger_ui_html, docs)?)?;
-    docs.add_function(wrap_pyfunction!(get_redoc_html, docs)?)?;
-    docs.add_function(wrap_pyfunction!(get_swagger_ui_oauth2_redirect_html, docs)?)?;
+/// The `fastrapi.openapi.docs` module: the Python functions with FastAPI's signatures call
+/// the native functions, which the module keeps under private names.
+pub(crate) fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let docs = python_source_module(
+        py,
+        include_str!("py/docs.py"),
+        c"fastrapi/openapi/docs.py",
+        c"fastrapi.openapi.docs",
+    )?;
+    docs.add(
+        "_swagger_ui_html",
+        wrap_pyfunction!(get_swagger_ui_html, &docs)?,
+    )?;
+    docs.add("_redoc_html", wrap_pyfunction!(get_redoc_html, &docs)?)?;
+    docs.add(
+        "_swagger_ui_oauth2_redirect_html",
+        wrap_pyfunction!(get_swagger_ui_oauth2_redirect_html, &docs)?,
+    )?;
     docs.add(
         "swagger_ui_default_parameters",
-        swagger_ui_default_parameters(docs.py())?,
-    )
+        swagger_ui_default_parameters(py)?,
+    )?;
+    Ok(docs)
 }
