@@ -242,6 +242,9 @@ pub struct FastrAPI {
     pub(crate) asgi: crate::engine::server::asgi_app::AsgiCell,
     pub(crate) stack_override: Option<Py<PyAny>>,
     pub(crate) docs_routes: pyo3::sync::PyOnceLock<Py<PyList>>,
+    /// The number of route objects from the `routes` argument. Like FastAPI, they come
+    /// before the documentation routes.
+    pub(crate) routes_before_docs: usize,
     /// The documentation routes of each later `setup()` call, with the number of user routes
     /// at that time. Like the router of a FastAPI app, copies of the app share them.
     pub(crate) setup_docs_routes: SetupDocsRoutes,

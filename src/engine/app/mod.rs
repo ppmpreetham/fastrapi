@@ -19,6 +19,7 @@ use crate::ffi::decorators::{
     ensure_positional_count, ensure_websocket_arguments, keyword_count, warn_on_event_deprecated,
 };
 use crate::ffi::routing::{method_flags, route_objects};
+use fastrapi_routing::route::WebSocketRouteClass;
 use fastrapi_runtime::tokio_runtime::set_threads;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -85,7 +86,7 @@ impl FastrAPI {
     ///         data = await websocket.receive_text()
     ///         await websocket.send_text(f"Message text was: {data}")
     /// ```
-    #[pyo3(signature = (path, name=None, *args, dependencies=None))]
+    #[pyo3(signature = (path, name=None, *args, dependencies=None), text_signature = "(self, path, name=None, *, dependencies=None)")]
     fn websocket(
         &self,
         py: Python<'_>,
@@ -95,10 +96,13 @@ impl FastrAPI {
         dependencies: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         ensure_websocket_arguments("FastAPI.websocket", args, dependencies.as_ref())?;
-        self.router
-            .bind(py)
-            .borrow()
-            .create_ws_decorator(py, path, name, dependencies)
+        self.router.bind(py).borrow().create_ws_decorator(
+            py,
+            path,
+            name,
+            dependencies,
+            WebSocketRouteClass::Api,
+        )
     }
 
     /// Add an event handler for the application.
@@ -139,7 +143,7 @@ impl FastrAPI {
         Ok(())
     }
 
-    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs))]
+    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs), text_signature = "(self, path, endpoint, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, openapi_extra=None, generate_unique_id_function=None)")]
     fn add_api_route(
         &self,
         py: Python<'_>,
@@ -182,9 +186,11 @@ impl FastrAPI {
     fn get_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
         let extend = intern!(slf.py(), "extend");
         let user_routes = Self::user_routes(slf)?;
-        let all = PyList::new(slf.py(), &Self::docs_routes(slf)?)?;
-        // like FastAPI, the routes of a later `setup()` come after the user routes of that time.
-        let mut start = 0;
+        // like FastAPI, the routes of the `routes` argument come first, and the routes of a
+        // later `setup()` come after the user routes of that time.
+        let mut start = slf.borrow().routes_before_docs.min(user_routes.len());
+        let all = user_routes.get_slice(0, start);
+        all.call_method1(extend, (Self::docs_routes(slf)?,))?;
         for (position, setup_routes) in slf.borrow().setup_docs_routes.lock().iter() {
             let end = (*position).clamp(start, user_routes.len());
             all.call_method1(extend, (user_routes.get_slice(start, end),))?;
@@ -224,7 +230,7 @@ impl FastrAPI {
         Err(err)
     }
 
-    #[pyo3(signature = (path, *args, methods=None, **kwargs))]
+    #[pyo3(signature = (path, *args, methods=None, **kwargs), text_signature = "(self, path, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, openapi_extra=None, generate_unique_id_function=None)")]
     fn api_route(
         &self,
         py: Python<'_>,

@@ -4,7 +4,7 @@ use crate::engine::config::FastrAPI;
 use crate::engine::server::asgi_app::{call, new_asgi_cell};
 use fastrapi_http::middleware::{DeclaredLayer, PyMiddleware};
 use fastrapi_pyutil::cached_py_import;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyException, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyAny, PyCFunction, PyDict, PyTuple};
 use pyo3::{Bound, intern};
@@ -18,6 +18,40 @@ cached_py_import!(
     "starlette.middleware.base",
     "BaseHTTPMiddleware"
 );
+
+cached_py_import!(
+    SERVER_ERROR_MIDDLEWARE,
+    "starlette.middleware.errors",
+    "ServerErrorMiddleware"
+);
+
+/// The handler of `500` or `Exception`, as FastAPI's `build_middleware_stack` picks it:
+/// the last of the two keys in `exception_handlers` wins.
+fn server_error_handler<'py>(handlers: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = handlers.py();
+    let exception = py.get_type::<PyException>();
+    handlers
+        .call_method0(intern!(py, "items"))?
+        .try_iter()?
+        .try_fold(None, |handler, item| {
+            let (key, value) = item?.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>()?;
+            let server_error = key.is(&exception) || key.eq(500)?;
+            Ok(if server_error { Some(value) } else { handler })
+        })
+}
+
+/// The `ServerErrorMiddleware` over the native stack of `app`, as the outer layer of FastAPI's stack.
+fn server_error_stack<'py>(app: &Bound<'py, FastrAPI>) -> PyResult<Bound<'py, PyAny>> {
+    let py = app.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "app"), app.getattr(intern!(py, "_asgi"))?)?;
+    kwargs.set_item(
+        intern!(py, "handler"),
+        server_error_handler(&app.getattr(intern!(py, "exception_handlers"))?)?,
+    )?;
+    kwargs.set_item(intern!(py, "debug"), app.getattr(intern!(py, "debug"))?)?;
+    SERVER_ERROR_MIDDLEWARE.get(py)?.call((), Some(&kwargs))
+}
 
 #[pymethods]
 impl FastrAPI {
@@ -115,8 +149,8 @@ impl FastrAPI {
         if app.asgi.get(slf.py()).is_none() {
             return Ok(None);
         }
-        slf.getattr(intern!(slf.py(), "_asgi"))
-            .map(|stack| Some(stack.unbind()))
+        drop(app);
+        server_error_stack(slf).map(|stack| Some(stack.unbind()))
     }
 
     #[setter]
@@ -134,9 +168,11 @@ impl FastrAPI {
             .map(|stack| stack.clone_ref(py))
     }
 
+    /// Like FastAPI, the stack is a `ServerErrorMiddleware` with the handler of `500` or
+    /// `Exception`. It wraps the native stack, which has the other layers.
     fn build_middleware_stack<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         slf.borrow_mut().asgi = new_asgi_cell();
-        slf.getattr(intern!(slf.py(), "_asgi"))
+        server_error_stack(slf)
     }
 
     fn _asgi<'py>(

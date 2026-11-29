@@ -246,10 +246,15 @@ impl FastrAPI {
             return Ok(());
         }
 
-        if let Ok(static_files) = app.extract::<PyRef<'_, PyStaticFiles>>() {
+        // the server sends the files of a `StaticFiles` with a directory. a subclass runs
+        // Starlette's code as an ASGI app, so that the methods it overrides are used.
+        if app.is_exact_instance_of::<PyStaticFiles>()
+            && let Ok(static_files) = app.extract::<PyRef<'_, PyStaticFiles>>()
+            && let Some(directory) = &static_files.directory
+        {
             self.static_mounts.push(StaticMount {
                 path: normalized_path,
-                directory: static_files.directory.clone(),
+                directory: directory.clone(),
                 directories: static_files.directories.clone(),
                 html: static_files.html,
                 follow_symlink: static_files.follow_symlink,

@@ -2,8 +2,9 @@
 
 use crate::engine::config::{DocsPaths, FastrAPI, SetupDocsRoutes};
 use crate::engine::server::asgi_app::new_asgi_cell;
-use crate::ffi::decorators::{ensure_routed_path, new_api_router};
+use crate::ffi::decorators::{PyAPIRouter, ensure_routed_path, new_api_router};
 use crate::ffi::openapi::add_route_objects;
+use crate::ffi::routing::route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
 use fastrapi_http::middleware::MiddlewareContainer;
 use fastrapi_pyutil::imports::STARLETTE_STATE;
@@ -109,6 +110,17 @@ fn user_middleware(py: Python<'_>, middleware: Option<&Py<PyAny>>) -> PyResult<P
 }
 
 /// The exception handlers of the app: the given handlers and then the default handlers.
+/// Adds the routes of the `routes` argument and returns the number of their route objects.
+fn constructor_routes(
+    py: Python<'_>,
+    router: &PyAPIRouter,
+    routes: &Bound<'_, PyAny>,
+) -> PyResult<usize> {
+    add_route_objects(py, router, routes)?;
+    let (routes, websockets) = router.snapshot(py)?;
+    Ok(route_objects(py, &routes, &websockets)?.len())
+}
+
 fn exception_registry(py: Python<'_>, handlers: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let registry = PyDict::new(py);
     if let Some(handlers) = handlers {
@@ -262,9 +274,10 @@ impl FastrAPI {
         router_options.set_item(intern!(py, "callbacks"), callbacks.as_ref())?;
         router_options.set_item(intern!(py, "dependencies"), dependencies.as_ref())?;
         let base_router = new_api_router(py, Some(&router_options))?.unbind();
-        if let Some(routes) = &routes {
-            add_route_objects(py, &base_router.borrow(py), routes.bind(py))?;
-        }
+        let routes_before_docs = match &routes {
+            Some(routes) => constructor_routes(py, &base_router.borrow(py), routes.bind(py))?,
+            None => 0,
+        };
 
         // like FastAPI's `servers or []`.
         let servers = match servers {
@@ -343,6 +356,7 @@ impl FastrAPI {
             asgi: new_asgi_cell(),
             stack_override: None,
             docs_routes: PyOnceLock::new(),
+            routes_before_docs,
             setup_docs_routes: SetupDocsRoutes::default(),
             docs_paths,
             openapi_version: "3.1.0".to_string(),
