@@ -1,12 +1,10 @@
 //! The tokio runtime that runs the Python handlers.
 
-use std::future::Future;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::thread::available_parallelism;
 use tokio::runtime::{Builder, Runtime};
-use tokio::task::JoinHandle;
 
 static REQUESTED_THREADS: OnceLock<usize> = OnceLock::new();
 static RUNTIME_BUILT: AtomicBool = AtomicBool::new(false);
@@ -77,18 +75,9 @@ pub static PYTHON_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .expect("Failed to create Python runtime")
 });
 
-#[inline]
-pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    PYTHON_RUNTIME.spawn(future)
-}
-
 #[derive(Debug)]
-pub struct Config {
-    pub sync_threads: usize,
+struct Config {
+    sync_threads: usize,
 }
 
 impl Default for Config {
@@ -99,7 +88,7 @@ impl Default for Config {
 }
 
 #[must_use]
-pub fn config() -> &'static Config {
+fn config() -> &'static Config {
     static CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
     &CONFIG
 }

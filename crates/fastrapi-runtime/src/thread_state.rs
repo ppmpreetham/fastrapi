@@ -76,4 +76,5 @@ mod imp {
     pub fn flush() {}
 }
 
-pub use imp::{flush, hold, mark_worker};
+pub use imp::hold;
+pub(crate) use imp::{flush, mark_worker};
