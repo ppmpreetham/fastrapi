@@ -1371,6 +1371,60 @@ def test_dependant_model_matches_fastapi():
     both(run)
 
 
+def test_request_handler_parameter_names():
+    import inspect
+
+    def names(lib):
+        routing = __import__(f"{lib.__name__}.routing", fromlist=["_"])
+        return list(inspect.signature(routing.get_request_handler).parameters)
+
+    assert names(fastrapi) == names(fastapi)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_request_handler_strict_content_type(strict):
+    import asyncio
+
+    from pydantic import BaseModel
+    from starlette.requests import Request
+
+    class Item(BaseModel):
+        name: str
+
+    def run(lib):
+        app = lib.FastAPI()
+
+        @app.post("/items")
+        def create(item: Item):
+            return item
+
+        route = next(r for r in app.routes if getattr(r, "path", "") == "/items")
+        routing = __import__(f"{lib.__name__}.routing", fromlist=["_"])
+        handler = routing.get_request_handler(
+            route.dependant, body_field=route.body_field, strict_content_type=strict, embed_body_fields=False
+        )
+
+        async def receive():
+            return {"type": "http.request", "body": b'{"name": "n"}', "more_body": False}
+
+        async def call():
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as stack:
+                scope = {"type": "http", "method": "POST", "path": "/items", "query_string": b"", "headers": []}
+                scope["fastapi_middleware_astack"] = stack
+                scope["fastapi_inner_astack"] = stack
+                scope["fastapi_function_astack"] = stack
+                return await handler(Request(scope, receive))
+
+        try:
+            return bytes(asyncio.run(call()).body)
+        except Exception as exc:
+            return type(exc).__name__
+
+    assert run(fastrapi) == run(fastapi)
+
+
 def test_request_handler_from_dependant():
     import asyncio
     import json

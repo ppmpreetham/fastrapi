@@ -237,3 +237,39 @@ def test_error_in_context_middleware_gives_starlette_server_error():
     # the same response as Starlette's ServerErrorMiddleware.
     assert (response.status_code, response.text) == (500, "Internal Server Error")
     assert response.headers["content-type"] == "text/plain; charset=utf-8"
+
+
+def test_builtin_middleware_is_matched_by_class_identity():
+    class CORSMiddleware:
+        def __init__(self, app, tag):
+            self.app = app
+            self.tag = tag
+
+        async def __call__(self, scope, receive, send):
+            async def tagged(message):
+                if message["type"] == "http.response.start":
+                    message["headers"] = [*message.get("headers", []), (b"x-tag", self.tag.encode())]
+                await send(message)
+
+            await self.app(scope, receive, tagged)
+
+    def run(lib):
+        trusted = submodule(lib, "middleware.trustedhost").TrustedHostMiddleware
+        app = new_app(lib)
+        app.add_middleware(CORSMiddleware, tag="user")
+        app.add_middleware(trusted, allowed_hosts=["testserver"])
+        app.add_middleware(trusted, allowed_hosts=["other"])
+
+        @app.get("/x")
+        def x():
+            return 1
+
+        response = client(app).get("/x")
+        allowed = new_app(lib)
+        allowed.add_middleware(trusted, allowed_hosts=["other", "testserver"])
+        allowed.add_middleware(CORSMiddleware, tag="user")
+        allowed.get("/x")(x)
+        tagged = client(allowed).get("/x")
+        return response.status_code, response.text, tagged.status_code, tagged.headers.get("x-tag")
+
+    both(run)

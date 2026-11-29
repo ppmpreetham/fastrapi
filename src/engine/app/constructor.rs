@@ -1,6 +1,6 @@
 //! The constructor of the `FastrAPI` application class.
 
-use crate::engine::config::{DocsPaths, FastrAPI};
+use crate::engine::config::{DocsPaths, FastrAPI, SetupDocsRoutes};
 use crate::engine::server::asgi_app::new_asgi_cell;
 use crate::ffi::decorators::{ensure_routed_path, new_api_router};
 use crate::ffi::openapi::add_route_objects;
@@ -266,6 +266,11 @@ impl FastrAPI {
             add_route_objects(py, &base_router.borrow(py), routes.bind(py))?;
         }
 
+        // like FastAPI's `servers or []`.
+        let servers = match servers {
+            Some(servers) if servers.bind(py).is_truthy()? => servers,
+            _ => PyList::empty(py).into_any().unbind(),
+        };
         let docs_paths = DocsPaths::new(
             openapi_url.as_deref(),
             docs_url.as_deref(),
@@ -282,7 +287,7 @@ impl FastrAPI {
             version,
             openapi_url,
             openapi_tags,
-            servers,
+            servers: Some(servers),
             dependencies,
             default_response_class,
             redirect_slashes,
@@ -338,6 +343,7 @@ impl FastrAPI {
             asgi: new_asgi_cell(),
             stack_override: None,
             docs_routes: PyOnceLock::new(),
+            setup_docs_routes: SetupDocsRoutes::default(),
             docs_paths,
             openapi_version: "3.1.0".to_string(),
             telemetry: telemetry_config(py, telemetry)?,

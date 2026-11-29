@@ -19,6 +19,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use bytes::Bytes;
 use fastrapi_core::method::HttpMethod;
+use fastrapi_http::exceptions::server_error_response;
 use fastrapi_http::request_input::AsgiMount;
 use fastrapi_openapi::spec::with_root_path_server;
 use fastrapi_pyutil::json::write_py_json;
@@ -27,27 +28,41 @@ use pyo3::prelude::*;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// What the `/openapi.json` route serves.
+pub(crate) enum ServedOpenapi {
+    /// The app has no `openapi_url`, so there is no route.
+    Off,
+    /// The document, made once at startup.
+    Document(Py<PyAny>),
+    /// Like FastAPI, where `app.openapi()` raises on each request, a document that cannot be
+    /// made gives a 500 response.
+    Failed(Arc<PyErr>),
+}
+
 /// The document that `/openapi.json` serves: like FastAPI, the result of `app.openapi()`,
 /// which also fills `app.openapi_schema`. A failing replacement of `openapi` is logged and
 /// the built-in document is served.
-pub(crate) fn served_openapi(
-    py: Python<'_>,
-    app: &Bound<'_, FastrAPI>,
-) -> PyResult<Option<Py<PyAny>>> {
+pub(crate) fn served_openapi(py: Python<'_>, app: &Bound<'_, FastrAPI>) -> ServedOpenapi {
     if app.borrow().docs_paths.openapi.is_none() {
-        return Ok(None);
+        return ServedOpenapi::Off;
     }
     let replaced = app
         .getattr(intern!(py, "__dict__"))
         .and_then(|attributes| attributes.get_item(intern!(py, "openapi")))
         .is_ok();
-    match app.call_method0(intern!(py, "openapi")) {
-        Ok(document) => Ok(Some(document.unbind())),
-        Err(err) if replaced => {
+    let document = app
+        .call_method0(intern!(py, "openapi"))
+        .map(Bound::unbind)
+        .or_else(|err| {
+            if !replaced {
+                return Err(err);
+            }
             log_python_error(py, "Custom openapi() failed", &err);
-            app.borrow().openapi(py).map(Some)
-        }
-        Err(err) => Err(err),
+            app.borrow().openapi(py)
+        });
+    match document {
+        Ok(document) => ServedOpenapi::Document(document),
+        Err(err) => ServedOpenapi::Failed(Arc::new(err)),
     }
 }
 
@@ -56,15 +71,21 @@ pub(crate) fn register_docs_endpoints(
     py: Python<'_>,
     state: &'static AppState,
     app_config: &FastrAPI,
-    openapi: Option<Py<PyAny>>,
+    openapi: ServedOpenapi,
 ) -> PyResult<Router> {
     // like FastAPI, the paths are the ones of init and the pages read the current settings.
     let paths = &app_config.docs_paths;
-    let (Some(openapi_path), Some(openapi)) = (paths.openapi.as_deref(), openapi) else {
+    let Some(openapi_path) = paths.openapi.as_deref() else {
         return register_metrics_endpoint(app, app_config, &AHashSet::new());
     };
+    let route = match openapi {
+        ServedOpenapi::Off => return register_metrics_endpoint(app, app_config, &AHashSet::new()),
+        ServedOpenapi::Document(document) => {
+            openapi_route(py, state, app_config, document.bind(py))
+        }
+        ServedOpenapi::Failed(err) => failed_openapi_route(state, err),
+    };
     let mut taken = AHashSet::new();
-    let route = openapi_route(py, state, app_config, openapi.bind(py));
     app = add_docs_route(app, state, &mut taken, openapi_path, &route);
     let openapi_url = app_config.openapi_url.as_deref().unwrap_or(openapi_path);
     let spec_url = format!("{ROOT_PATH_SLOT}{openapi_url}");
@@ -150,6 +171,18 @@ fn openapi_route(
             .map(|document| serde_json::to_vec(&document).ok().map(Bytes::from));
         let body = rooted.unwrap_or_else(|| body.clone());
         async move { openapi_response(body) }
+    })
+}
+
+/// The `/openapi.json` route of a document that cannot be made: like the exception of
+/// FastAPI's route, the error is logged and gives a 500 response for each request.
+fn failed_openapi_route(state: &'static AppState, err: Arc<PyErr>) -> MethodRouter {
+    docs_get(state, move || {
+        let response = Python::attach(|py| {
+            log_python_error(py, "OpenAPI document error", &err);
+            server_error_response(py, &err, None)
+        });
+        async move { response }
     })
 }
 

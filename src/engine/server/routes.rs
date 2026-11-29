@@ -4,7 +4,7 @@
 
 use super::custom_route::install_custom_handlers;
 use super::dispatch::dispatch_or_not_found;
-use super::docs_routes::{register_docs_endpoints, root_paths, served_openapi};
+use super::docs_routes::{ServedOpenapi, register_docs_endpoints, root_paths, served_openapi};
 use super::files::{add_static_mount, serve_frontend_mounts};
 use super::middleware_stack;
 use super::mount_path::{keep_mounted_slashes, mount_path_redirect, temporary_redirect};
@@ -63,7 +63,7 @@ pub(crate) fn build_router(
     py: Python,
     app_state: &'static AppState,
     app_config: &FastrAPI,
-    openapi: Option<Py<PyAny>>,
+    openapi: ServedOpenapi,
     operation_spans: bool,
 ) -> PyResult<Router> {
     let mut middlewares = app_config.middlewares.clone();
@@ -415,7 +415,7 @@ fn sub_app_router(
     event_loop
         .server()
         .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
-    let openapi = served_openapi(py, bound)?;
+    let openapi = served_openapi(py, bound);
     let config = bound.borrow();
     let mut state = AppState::of(py, event_loop, app, &config);
     state.mount_prefix = mount_prefix.into();

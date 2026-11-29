@@ -28,6 +28,17 @@ use std::env::var_os;
 use std::num::NonZero;
 
 impl FastrAPI {
+    /// The route objects of the router, without the documentation routes.
+    fn user_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        let py = slf.py();
+        let (routes, websockets) = slf.borrow().router.bind(py).borrow().snapshot(py)?;
+        let objects = route_objects(py, &routes, &websockets)?;
+        for route in &objects {
+            route.setattr(intern!(py, "dependency_overrides_provider"), slf)?;
+        }
+        Ok(objects)
+    }
+
     fn push_event_handler(
         &mut self,
         py: Python<'_>,
@@ -155,17 +166,32 @@ impl FastrAPI {
         )
     }
 
+    /// FastAPI's routes version that `openapi_schema` was made for, `None` before the first
+    /// `openapi()` call.
+    #[getter(_openapi_routes_version)]
+    fn get_openapi_routes_version(&self) -> Option<usize> {
+        *self.openapi_routes_version.lock()
+    }
+
+    #[setter(_openapi_routes_version)]
+    fn set_openapi_routes_version(&self, version: Option<usize>) {
+        *self.openapi_routes_version.lock() = version;
+    }
+
     #[getter(routes)]
     fn get_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
-        let py = slf.py();
-        let app = slf.borrow();
-        let docs = Self::docs_routes(slf)?;
-        let all = PyList::new(py, &docs)?;
-        let (routes, websockets) = app.router.bind(py).borrow().snapshot(py)?;
-        for route in route_objects(py, &routes, &websockets)? {
-            route.setattr(intern!(py, "dependency_overrides_provider"), slf)?;
-            all.append(route)?;
+        let extend = intern!(slf.py(), "extend");
+        let user_routes = Self::user_routes(slf)?;
+        let all = PyList::new(slf.py(), &Self::docs_routes(slf)?)?;
+        // like FastAPI, the routes of a later `setup()` come after the user routes of that time.
+        let mut start = 0;
+        for (position, setup_routes) in slf.borrow().setup_docs_routes.lock().iter() {
+            let end = (*position).clamp(start, user_routes.len());
+            all.call_method1(extend, (user_routes.get_slice(start, end),))?;
+            all.call_method1(extend, (setup_routes,))?;
+            start = end;
         }
+        all.call_method1(extend, (user_routes.get_slice(start, user_routes.len()),))?;
         Ok(all)
     }
 
@@ -256,10 +282,13 @@ impl FastrAPI {
 
     /// FastAPI's `__init__` calls `setup`, and each later call adds the documentation routes again.
     fn setup(slf: &Bound<'_, Self>) -> PyResult<()> {
-        let docs = Self::docs_routes(slf)?;
-        for route in Self::new_docs_routes(slf)?.iter() {
-            docs.append(route)?;
-        }
+        Self::docs_routes(slf)?;
+        let position = Self::user_routes(slf)?.len();
+        let routes = Self::new_docs_routes(slf)?.unbind();
+        slf.borrow()
+            .setup_docs_routes
+            .lock()
+            .push((position, routes));
         Ok(())
     }
 

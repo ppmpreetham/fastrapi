@@ -139,6 +139,32 @@ def test_unknown_or_missing_scope_type(scope):
     both(run)
 
 
+@pytest.mark.parametrize("scope", [{"type": "websocket"}, {}, {"type": "lifespan"}, {"type": 1}])
+@pytest.mark.parametrize("name", ["Request", "HTTPConnection"])
+def test_connection_constructors_check_the_scope_type(name, scope):
+    def run(lib):
+        cls = getattr(import_module(lib.__name__ + ".requests"), name)
+        try:
+            cls(dict(scope))
+        except BaseException as exc:
+            return type(exc).__name__, exc.args
+        return "ok"
+
+    both(run)
+
+
+def test_connection_classes_are_generic():
+    def run(lib):
+        requests = import_module(lib.__name__ + ".requests")
+        state = import_module(lib.__name__ + ".datastructures").State
+        return [
+            (alias.__origin__.__name__, alias.__args__ == (state,), type(alias).__name__)
+            for alias in (requests.Request[state], requests.HTTPConnection[state])
+        ]
+
+    both(run)
+
+
 def test_validation_errors_follow_fastapis_source_order():
     def register(app, lib):
         @app.post("/o/{pid}")

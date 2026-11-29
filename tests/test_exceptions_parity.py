@@ -199,3 +199,24 @@ def test_validation_exception_str_matches_fastapi():
         actual = fastrapi.exceptions.RequestValidationError([{"a": 1}, {"b": 2}], **kwargs)
         assert str(actual) == str(expected)
         assert actual.endpoint_line == expected.endpoint_line
+
+
+def test_exception_module_and_signatures_match_fastapi():
+    import inspect
+
+    def surface(lib):
+        exceptions = lib.exceptions
+        prefix = lib.__name__ + "."
+        modules = [
+            getattr(exceptions, name).__module__.removeprefix(prefix)
+            for name in ("EndpointContext", "RequestErrorModel", "WebSocketErrorModel", "FastAPIError")
+        ]
+        signatures = []
+        for name in ("FastAPIError", "DependencyScopeError", "PydanticV1NotSupportedError", "FastAPIDeprecationWarning"):
+            try:
+                signatures.append(str(inspect.signature(getattr(exceptions, name))))
+            except ValueError:
+                signatures.append("ValueError")
+        return modules, signatures
+
+    assert surface(fastrapi) == surface(fastapi)

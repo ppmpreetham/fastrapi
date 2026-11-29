@@ -175,7 +175,7 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
         .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
     let app_bound = app.bind(py);
     app_bound.borrow_mut().apply_router_mounts(py)?;
-    let openapi = served_openapi(py, app_bound)?;
+    let openapi = served_openapi(py, app_bound);
     let app_config = app_bound.borrow();
     let app_state = AppState::of(py, event_loop, app, &app_config).leak();
     let hooks = lifecycle_hooks(py, &app_config)?;

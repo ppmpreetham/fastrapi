@@ -77,6 +77,8 @@ def test_copy_shares_the_router_and_state():
         lambda app: app.add_api_websocket_route("/x", len, "n", "z"),
         lambda app: app.get("/x", route_class_override=None),
         lambda app: app.api_route("/x", route_class_override=None),
+        lambda app: app.get("/x", strict_content_type=False),
+        lambda app: app.api_route("/x", strict_content_type=False),
         lambda app: app.get("/x")("not callable"),
     ],
 )
@@ -129,6 +131,53 @@ def test_setup_adds_the_documentation_routes_again():
         before = len(app.routes)
         app.setup()
         return before, len(app.routes)
+
+    both(run)
+
+
+def test_later_setup_routes_come_after_the_user_routes_of_that_time():
+    def run(lib):
+        app = new_app(lib)
+        app.get("/a")(lambda: 1)
+        app.setup()
+        app.get("/b")(lambda: 1)
+        app.setup()
+        return [(type(route).__name__, route.path) for route in app.routes]
+
+    both(run)
+
+
+def unresolved_annotation_app(lib):
+    app = new_app(lib)
+
+    def read(q: "MissingType"):  # noqa: F821 - the name is missing on purpose
+        return 1
+
+    app.get("/x")(read)
+    app.get("/ok")(lambda: 1)
+    return app
+
+
+def test_unresolved_annotation_fails_the_openapi_document():
+    def run(lib):
+        failure = error_of(unresolved_annotation_app(lib).openapi)
+        return failure[0].__name__, "is not fully defined" in failure[1]
+
+    both(run)
+    requests = ["/openapi.json", "/ok", "/docs"]
+    with LiveServerTestClient(unresolved_annotation_app(fastrapi)) as actual:
+        got = [(actual.get(path).status_code, path) for path in requests]
+    expected = TestClient(unresolved_annotation_app(fastapi), raise_server_exceptions=False)
+    assert got == [(expected.get(path).status_code, path) for path in requests]
+
+
+def test_servers_default_and_openapi_routes_version():
+    def run(lib):
+        app = new_app(lib)
+        before = app._openapi_routes_version
+        app.openapi()
+        given = new_app(lib, servers=[{"url": "/x"}]).servers
+        return app.servers, new_app(lib, servers=None).servers, given, before, app._openapi_routes_version is not None
 
     both(run)
 

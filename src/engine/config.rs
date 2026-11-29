@@ -1,6 +1,7 @@
 //! The `FastrAPI` application class and its configuration data.
 //! This module also contains the mount types for sub-apps, hosts, static files and frontends.
 
+use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use smart_default::SmartDefault;
@@ -15,6 +16,9 @@ pub(crate) const DOCS_SPEC_URL: &str = "/api-docs/openapi.json";
 
 /// Stands for the root path in a prepared docs page. It is plain ASCII that no URL has.
 pub(crate) const ROOT_PATH_SLOT: &str = "{fastrapi-root-path}";
+
+/// The documentation routes of each later `setup()` call, with the position in `app.routes`.
+pub(crate) type SetupDocsRoutes = Arc<Mutex<Vec<(usize, Py<PyList>)>>>;
 
 /// The documentation paths that FastAPI registers once, in `setup()` when the app is created.
 #[derive(Clone, Debug, Default)]
@@ -238,5 +242,8 @@ pub struct FastrAPI {
     pub(crate) asgi: crate::engine::server::asgi_app::AsgiCell,
     pub(crate) stack_override: Option<Py<PyAny>>,
     pub(crate) docs_routes: pyo3::sync::PyOnceLock<Py<PyList>>,
+    /// The documentation routes of each later `setup()` call, with the number of user routes
+    /// at that time. Like the router of a FastAPI app, copies of the app share them.
+    pub(crate) setup_docs_routes: SetupDocsRoutes,
     pub(crate) docs_paths: DocsPaths,
 }

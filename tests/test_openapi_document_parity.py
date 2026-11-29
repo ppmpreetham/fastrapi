@@ -232,3 +232,32 @@ def test_docs_pages_use_the_request_root_path():
         )
 
     assert run(fastrapi) == run(fastapi)
+
+
+def test_file_fields_take_their_schema_from_their_type():
+    from typing import NamedTuple
+
+    class NT(NamedTuple):
+        a: int
+        b: str
+
+    def run(lib):
+        app = new_app(lib)
+
+        @app.post("/o")
+        def o(o: NT):
+            return o
+
+        @app.post("/f")
+        def f(
+            a: lib.UploadFile,
+            b: bytes = lib.File(),
+            c: list[lib.UploadFile] = lib.File(description="d"),
+            d: Optional[lib.UploadFile] = None,
+            g: list[bytes] = lib.File(examples=["x"]),
+        ):
+            return 1
+
+        return json.dumps(app.openapi(), sort_keys=True)
+
+    assert run(fastrapi) == run(fastapi)
