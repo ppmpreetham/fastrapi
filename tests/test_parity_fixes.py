@@ -1412,7 +1412,7 @@ def test_openapi_utils_helpers():
     ids = set()
     metadata = get_openapi_operation_metadata(route=route, method="GET", operation_ids=ids)
     assert metadata["operationId"] == "read_item_items__item_id__get"
-    path, security, schemas = get_openapi_path(route=route, operation_ids=set())
+    path, security, schemas = get_openapi_path(route=route, operation_ids=set(), model_name_map={}, field_mapping={})
     assert path["get"]["parameters"][0]["name"] == "item_id"
     assert "HTTPValidationError" in schemas
 

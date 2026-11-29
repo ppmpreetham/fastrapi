@@ -514,8 +514,7 @@ pub(crate) fn register_dependencies(parent: &Bound<'_, PyModule>) -> PyResult<()
 
 pub(crate) fn register_openapi_helpers(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
-    let docs = PyModule::new(py, "docs")?;
-    crate::ffi::docs::register(&docs)?;
+    let docs = crate::ffi::docs::module(py)?;
     module.add_submodule(&docs)?;
     fastrapi_pyutil::imports::register_module(py, "fastrapi.openapi.docs", &docs)?;
     let models = python_source_module(

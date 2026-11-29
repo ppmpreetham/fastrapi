@@ -47,7 +47,12 @@ def install_lazy_attributes(module, sources):
         setattr(module, name, value)
         return value
 
+    def __dir__():
+        # like a module that imports the names, `dir()` lists them before their first use.
+        return sorted({*vars(module), *sources})
+
     module.__getattr__ = __getattr__
+    module.__dir__ = __dir__
 
 
 try:

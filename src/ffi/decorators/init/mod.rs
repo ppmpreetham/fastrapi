@@ -21,7 +21,7 @@ use fastrapi_routing::analysis::{WebSocketSignature, parse_websocket_signature};
 use fastrapi_routing::dependencies::{
     DependencyNode, merge_dependencies, parse_dependencies, parse_external_dependencies,
 };
-use fastrapi_routing::route::WebSocketEntry;
+use fastrapi_routing::route::{RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass};
 use fastrapi_routing::security::describe_scheme;
 pub(crate) use http_route::rebound_handler;
 
@@ -239,6 +239,7 @@ impl PyAPIRouter {
         path: String,
         name: Option<String>,
         dependencies: Option<Py<PyAny>>,
+        route_class: WebSocketRouteClass,
     ) -> PyResult<Py<PyAny>> {
         self.ensure_mutable()?;
         let websockets = Arc::clone(&self.websocket_entries);
@@ -266,6 +267,7 @@ impl PyAPIRouter {
                 dependency_markers: markers,
                 dependency_overrides: None,
                 host: None,
+                route_class,
             };
             websockets.lock().push(entry);
             Ok(func)
@@ -291,7 +293,7 @@ impl PyAPIRouter {
         endpoint: &Bound<'_, PyAny>,
         methods: Option<Vec<String>>,
         name: Option<String>,
-        _include_in_schema: bool,
+        include_in_schema: bool,
     ) -> PyResult<()> {
         let mut methods = match methods {
             Some(methods) => methods.iter().try_fold(0, |flags, method| {
@@ -309,7 +311,13 @@ impl PyAPIRouter {
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", name.unwrap_or_else(|| func_name(endpoint)))?;
         kwargs.set_item("include_in_schema", false)?;
-        self.add_api_route_impl(py, path, &wrapped, methods, &kwargs)
+        self.add_api_route_impl(py, path, &wrapped, methods, &kwargs)?;
+        let starlette_route = StarletteRoute {
+            endpoint: endpoint.clone().unbind(),
+            include_in_schema,
+        };
+        mark_plain_route(&mut self.route_entries.lock(), &starlette_route);
+        Ok(())
     }
 
     /// Adds the route of `endpoint` for the methods in `methods`, as `HttpMethod::bit` flags.
@@ -325,4 +333,17 @@ impl PyAPIRouter {
             .call1(py, (endpoint,))?;
         Ok(())
     }
+}
+
+/// Marks the entries of the last declaration as the plain Starlette route `starlette_route`.
+/// The entries of one declaration share the route object of the last entry.
+fn mark_plain_route(entries: &mut [RouteEntry], starlette_route: &StarletteRoute) {
+    let Some(added) = entries.last().map(|entry| Arc::clone(&entry.route_object)) else {
+        return;
+    };
+    entries
+        .iter_mut()
+        .rev()
+        .take_while(|entry| Arc::ptr_eq(&entry.route_object, &added))
+        .for_each(|entry| entry.starlette_route = Some(starlette_route.clone()));
 }

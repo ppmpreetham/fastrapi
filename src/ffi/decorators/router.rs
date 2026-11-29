@@ -4,7 +4,7 @@
 use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::PyFastAPIError;
 use fastrapi_pyutil::subclass::NativeSubclass;
-use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
+use fastrapi_routing::route::{RouteEntry, WebSocketEntry, WebSocketRouteClass};
 use pyo3::exceptions::{
     PyAssertionError, PyAttributeError, PyDeprecationWarning, PyTypeError, PyValueError,
 };
@@ -19,7 +19,7 @@ use super::tree::{chained_markers, listed_markers};
 use crate::engine::app::{CheckDir, frontend_mount};
 use crate::engine::config::FrontendMount;
 use crate::ffi::compat::{DefaultPlaceholder, py_helpers};
-use crate::ffi::routing::{GENERATE_UNIQUE_ID, method_flags};
+use crate::ffi::routing::{GENERATE_UNIQUE_ID, api_route_type, method_flags};
 use parking_lot::Mutex;
 use pyo3::Bound;
 use pyo3::prelude::{Py, PyAny, PyAnyMethods, PyErr, PyResult, Python, pyclass, pymethods};
@@ -498,15 +498,11 @@ impl PyAPIRouter {
     }
 
     #[getter]
-    fn route_class(&self, py: Python<'_>) -> Py<PyAny> {
-        self.route_class.as_ref().map_or_else(
-            || {
-                py.get_type::<crate::ffi::routing::PyAPIRoute>()
-                    .into_any()
-                    .unbind()
-            },
-            |class| class.clone_ref(py),
-        )
+    fn route_class(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.route_class {
+            Some(class) => Ok(class.clone_ref(py)),
+            None => Ok(api_route_type(py)?.clone().into_any().unbind()),
+        }
     }
 
     #[setter]
@@ -616,7 +612,7 @@ impl PyAPIRouter {
         self.create_method_decorator_kw(py, HttpMethod::GET.bit(), path, Some(&kwargs))
     }
 
-    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs))]
+    #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs), text_signature = "(self, path, endpoint, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, route_class_override=None, callbacks=None, openapi_extra=None, generate_unique_id_function=None, strict_content_type=None)")]
     fn add_api_route(
         &self,
         py: Python<'_>,
@@ -654,7 +650,7 @@ impl PyAPIRouter {
         self.url_path_for_name(py, name, path_params)
     }
 
-    #[pyo3(signature = (path, *args, methods=None, **kwargs))]
+    #[pyo3(signature = (path, *args, methods=None, **kwargs), text_signature = "(self, path, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, callbacks=None, openapi_extra=None, generate_unique_id_function=None)")]
     fn api_route(
         &self,
         py: Python<'_>,
@@ -691,7 +687,7 @@ impl PyAPIRouter {
     ///
     /// app.include_router(router)
     /// ```
-    #[pyo3(signature = (path, name=None, *args, dependencies=None))]
+    #[pyo3(signature = (path, name=None, *args, dependencies=None), text_signature = "(self, path, name=None, *, dependencies=None)")]
     fn websocket(
         &self,
         py: Python<'_>,
@@ -701,7 +697,7 @@ impl PyAPIRouter {
         dependencies: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         ensure_websocket_arguments("APIRouter.websocket", args, dependencies.as_ref())?;
-        self.create_ws_decorator(py, path, name, dependencies)
+        self.create_ws_decorator(py, path, name, dependencies, WebSocketRouteClass::Api)
     }
 
     /// Include another `APIRouter` in the same current `APIRouter`.

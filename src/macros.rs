@@ -62,7 +62,7 @@ macro_rules! generate_http_methods {
                 $crate::ffi::decorators::ensure_decorator_arguments(concat!($class_name, ".head"), args, kwargs)?;
                 self.$get_router(py).create_method_decorator_kw(py, ::fastrapi_core::method::HttpMethod::HEAD.bit(), path, kwargs)
             }
-            #[pyo3(signature = (path, *args, **kwargs))]
+            #[pyo3(signature = (path, *args, **kwargs), text_signature = "(self, path, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, callbacks=None, openapi_extra=None, generate_unique_id_function=None)")]
             fn trace(&self, py: pyo3::prelude::Python<'_>, path: String, args: &pyo3::Bound<'_, pyo3::types::PyTuple>, kwargs: Option<&pyo3::Bound<'_, pyo3::types::PyDict>>) -> pyo3::prelude::PyResult<pyo3::prelude::Py<pyo3::prelude::PyAny>> {
                 $crate::ffi::decorators::ensure_decorator_arguments(concat!($class_name, ".trace"), args, kwargs)?;
                 self.$get_router(py).create_method_decorator_kw(py, ::fastrapi_core::method::HttpMethod::TRACE.bit(), path, kwargs)
@@ -82,19 +82,19 @@ macro_rules! generate_http_methods {
             #[pyo3(signature = (path, $websocket_arg, name=None))]
             fn add_websocket_route(&self, py: pyo3::prelude::Python<'_>, path: String, $websocket_arg: &pyo3::Bound<'_, pyo3::prelude::PyAny>, name: Option<String>) -> pyo3::prelude::PyResult<()> {
                 use pyo3::prelude::PyAnyMethods;
-                self.$get_router(py).create_ws_decorator(py, path, name, None)?.bind(py).call1(($websocket_arg,))?;
+                self.$get_router(py).create_ws_decorator(py, path, name, None, ::fastrapi_routing::route::WebSocketRouteClass::Starlette)?.bind(py).call1(($websocket_arg,))?;
                 Ok(())
             }
             #[pyo3(signature = (path, name=None))]
             fn websocket_route(&self, py: pyo3::prelude::Python<'_>, path: String, name: Option<String>) -> pyo3::prelude::PyResult<pyo3::prelude::Py<pyo3::prelude::PyAny>> {
-                self.$get_router(py).create_ws_decorator(py, path, name, None)
+                self.$get_router(py).create_ws_decorator(py, path, name, None, ::fastrapi_routing::route::WebSocketRouteClass::Starlette)
             }
-            #[pyo3(signature = (path, endpoint, name=None, *args, dependencies=None))]
+            #[pyo3(signature = (path, endpoint, name=None, *args, dependencies=None), text_signature = "(self, path, endpoint, name=None, *, dependencies=None)")]
             fn add_api_websocket_route(&self, py: pyo3::prelude::Python<'_>, path: String, endpoint: &pyo3::Bound<'_, pyo3::prelude::PyAny>, name: Option<String>, args: &pyo3::Bound<'_, pyo3::types::PyTuple>, dependencies: Option<pyo3::prelude::Py<pyo3::prelude::PyAny>>) -> pyo3::prelude::PyResult<()> {
                 use pyo3::prelude::PyAnyMethods;
                 use pyo3::types::PyTupleMethods;
                 $crate::ffi::decorators::ensure_positional_count(concat!($class_name, ".add_api_websocket_route"), (3, 4), 4 + args.len(), usize::from(dependencies.is_some()))?;
-                self.$get_router(py).create_ws_decorator(py, path, name, dependencies)?.bind(py).call1((endpoint,))?;
+                self.$get_router(py).create_ws_decorator(py, path, name, dependencies, ::fastrapi_routing::route::WebSocketRouteClass::Api)?.bind(py).call1((endpoint,))?;
                 Ok(())
             }
         }

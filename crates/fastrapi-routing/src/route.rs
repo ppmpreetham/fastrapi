@@ -256,6 +256,14 @@ pub struct RouteHandler {
     pub response: ResponseFormatter,
 }
 
+/// A plain Starlette route that `add_route` adds. Like FastAPI, its route object is a
+/// Starlette `Route` with the endpoint the user gave, not an `APIRoute`.
+#[derive(Clone)]
+pub struct StarletteRoute {
+    pub endpoint: Py<PyAny>,
+    pub include_in_schema: bool,
+}
+
 #[derive(Clone)]
 pub struct RouteEntry {
     pub method: HttpMethod,
@@ -284,6 +292,8 @@ pub struct RouteEntry {
     pub include_in_schema: bool,
     pub security: Vec<RouteSecurityRequirement>,
     pub host: Option<String>,
+    /// Set for a route that `add_route` adds: see [`StarletteRoute`].
+    pub starlette_route: Option<StarletteRoute>,
 }
 
 /// The parameters of a WebSocket endpoint that FastAPI fills with an injected value.
@@ -343,6 +353,16 @@ pub struct WebSocketEntry {
     pub dependency_markers: Vec<Py<PyAny>>,
     pub dependency_overrides: Option<Py<PyAny>>,
     pub host: Option<String>,
+    pub route_class: WebSocketRouteClass,
+}
+
+/// The class of the route object of a WebSocket route, as FastAPI makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSocketRouteClass {
+    /// FastAPI's `APIWebSocketRoute`, for `websocket` and `add_api_websocket_route`.
+    Api,
+    /// Starlette's `WebSocketRoute`, for `websocket_route` and `add_websocket_route`.
+    Starlette,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

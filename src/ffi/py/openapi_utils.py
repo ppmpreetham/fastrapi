@@ -96,9 +96,9 @@ def get_openapi_operation_metadata(*, route: Any, method: str, operation_ids: se
 def get_openapi_path(
     *,
     route: Any,
-    operation_ids: set[str] | None = None,
-    model_name_map: Any = None,
-    field_mapping: Any = None,
+    operation_ids: set[str],
+    model_name_map: Any,
+    field_mapping: Any,
     separate_input_output_schemas: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     from fastrapi.openapi.utils import get_openapi

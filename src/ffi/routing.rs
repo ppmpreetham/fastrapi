@@ -10,16 +10,23 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
     PyAny, PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PySet, PyString,
-    PyTuple,
+    PyTuple, PyType,
 };
 
 use fastrapi_core::method::{HttpMethod, methods_in};
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_pyutil::json::json_to_py_object;
 use fastrapi_pyutil::lazy::LazyPyAttr;
+use fastrapi_pyutil::subclass::NativeSubclass;
 
 fastrapi_pyutil::cached_py_import!(COMPILE_PATH, "starlette.routing", "compile_path");
 fastrapi_pyutil::cached_py_import!(GET_ROUTE_PATH, "starlette.routing", "get_route_path");
+fastrapi_pyutil::cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
+fastrapi_pyutil::cached_py_import!(
+    STARLETTE_WEBSOCKET_ROUTE,
+    "starlette.routing",
+    "WebSocketRoute"
+);
 fastrapi_pyutil::cached_py_import!(
     DEFAULT_PLACEHOLDER,
     "fastrapi.datastructures",
@@ -31,7 +38,7 @@ fastrapi_pyutil::cached_py_import!(
     "generate_unique_id"
 );
 fastrapi_pyutil::cached_py_import!(JSON_RESPONSE, "fastrapi.responses", "JSONResponse");
-use fastrapi_routing::route::{RouteEntry, WebSocketEntry};
+use fastrapi_routing::route::{RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass};
 use pyo3::Bound;
 
 /// Matches a scope against a route, as `starlette.routing.Route.matches` and FastAPI's
@@ -124,6 +131,23 @@ pub(crate) fn method_flags(methods: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
     })
 }
 
+/// The public `APIRoute` class, which is also a Starlette `Route`, as in FastAPI.
+static PUBLIC_ROUTE: NativeSubclass =
+    NativeSubclass::new("starlette.routing", "Route", "fastrapi.routing");
+/// The public `APIWebSocketRoute` class, which is also a Starlette `WebSocketRoute`.
+static PUBLIC_WEBSOCKET_ROUTE: NativeSubclass =
+    NativeSubclass::new("starlette.routing", "WebSocketRoute", "fastrapi.routing");
+
+/// The public `APIRoute` class that users see and that the route objects use.
+pub(crate) fn api_route_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    PUBLIC_ROUTE.get::<PyAPIRoute>(py)
+}
+
+/// The public `APIWebSocketRoute` class that users see and that the route objects use.
+fn api_websocket_route_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    PUBLIC_WEBSOCKET_ROUTE.get::<PyAPIWebSocketRoute>(py)
+}
+
 #[pyclass(name = "APIRoute", module = "fastrapi.routing", subclass, dict)]
 pub struct PyAPIRoute {
     /// The route path with `{param}` placeholders.
@@ -139,7 +163,7 @@ impl PyAPIRoute {
     /// `super().__init__(path, endpoint, **kwargs)` work the same as with FastAPI.
     /// `__new__` keeps the subtype allocation of pyo3, and `__init__` sets the state.
     #[new]
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (*args, **kwargs), text_signature = "(path, endpoint, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, name=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, dependency_overrides_provider=None, callbacks=None, openapi_extra=None, generate_unique_id_function=None, strict_content_type=None)")]
     const fn py_new(
         #[expect(unused_variables, reason = "`__init__` reads the arguments")] args: &Bound<
             '_,
@@ -436,112 +460,10 @@ pub(crate) fn route_objects<'py>(
             objects.append(existing.bind(py))?;
             continue;
         }
-        let kwargs = PyDict::new(py);
-        kwargs.set_item(
-            "methods",
-            PyList::new(
-                py,
-                methods_in(entry.methods).map(|method| PyString::new(py, method.as_ref())),
-            )?,
-        )?;
-        kwargs.set_item("name", &entry.name)?;
-        kwargs.set_item("include_in_schema", entry.include_in_schema)?;
-        kwargs.set_item("tags", &entry.tags)?;
-        kwargs.set_item("summary", &entry.summary)?;
-        kwargs.set_item(
-            "description",
-            entry.description.as_deref().unwrap_or_default(),
-        )?;
-        kwargs.set_item(
-            "response_description",
-            entry
-                .response_description
-                .as_deref()
-                .unwrap_or("Successful Response"),
-        )?;
-        kwargs.set_item("operation_id", &entry.operation_id)?;
-        kwargs.set_item("deprecated", entry.deprecated)?;
-        match &entry.responses {
-            Some(responses) => kwargs.set_item("responses", responses)?,
-            None => kwargs.set_item("responses", PyDict::new(py))?,
-        }
-        let markers = match &entry.dependency_markers {
-            Some(markers) => py.get_type::<PyList>().call1((markers,))?,
-            None => PyList::empty(py).into_any(),
+        let route = match &entry.starlette_route {
+            Some(starlette) => plain_route_object(py, entry, starlette)?,
+            None => api_route_object(py, entry)?,
         };
-        kwargs.set_item("dependencies", markers)?;
-        let callbacks = match &entry.callback_routes {
-            Some(routes) => py.get_type::<PyList>().call1((routes,))?,
-            None => PyList::empty(py).into_any(),
-        };
-        kwargs.set_item("callbacks", callbacks)?;
-        kwargs.set_item(
-            "response_model",
-            entry.handler.response.response_model.as_ref(),
-        )?;
-        kwargs.set_item(
-            "status_code",
-            entry
-                .handler
-                .response
-                .default_status
-                .map(|status| status.as_u16()),
-        )?;
-        kwargs.set_item(
-            "openapi_extra",
-            entry
-                .openapi_extra
-                .as_ref()
-                .map(|extra| json_to_py_object(py, extra)),
-        )?;
-        let response = &entry.handler.response;
-        if entry.explicit_response_class {
-            kwargs.set_item("response_class", response.response_class.as_ref())?;
-        }
-        if let Some(function) = &entry.generate_unique_id_function {
-            kwargs.set_item("generate_unique_id_function", function)?;
-        }
-        if let Some(strict) = entry.handler.payload.body.strict_content_type {
-            kwargs.set_item("strict_content_type", strict)?;
-        }
-        let options = response
-            .dump_options
-            .as_ref()
-            .map(|options| options.bind(py));
-        let option = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
-            options.map_or(Ok(None), |options| options.get_item(key))
-        };
-        kwargs.set_item("response_model_include", option("include")?)?;
-        kwargs.set_item("response_model_exclude", option("exclude")?)?;
-        for (key, name) in [
-            ("by_alias", "response_model_by_alias"),
-            ("exclude_unset", "response_model_exclude_unset"),
-            ("exclude_defaults", "response_model_exclude_defaults"),
-            ("exclude_none", "response_model_exclude_none"),
-        ] {
-            kwargs.set_item(
-                name,
-                option(key)?.is_some_and(|value| value.is_truthy().unwrap_or(false)),
-            )?;
-        }
-        // like FastAPI, the route object is an instance of the route class of the router.
-        let class = entry.route_instance.as_ref().map_or_else(
-            || py.get_type::<PyAPIRoute>().into_any(),
-            |instance| instance.bind(py).get_type().into_any(),
-        );
-        let route = class.call(
-            (entry.path.as_str(), entry.handler.execution.func.bind(py)),
-            Some(&kwargs),
-        )?;
-        route.setattr(
-            intern!(py, "_fastrapi_entry"),
-            Py::new(
-                py,
-                PyRouteEntry {
-                    entry: entry.clone(),
-                },
-            )?,
-        )?;
         *entry.route_object.lock() = Some(route.clone().unbind());
         objects.append(route)?;
     }
@@ -551,6 +473,135 @@ pub(crate) fn route_objects<'py>(
     Ok(objects)
 }
 
+/// The methods of `entry` as a list of names.
+fn method_names<'py>(py: Python<'py>, entry: &RouteEntry) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(
+        py,
+        methods_in(entry.methods).map(|method| PyString::new(py, method.as_ref())),
+    )
+}
+
+/// The Starlette `Route` of a route that `add_route` added, as FastAPI makes it.
+fn plain_route_object<'py>(
+    py: Python<'py>,
+    entry: &RouteEntry,
+    starlette: &StarletteRoute,
+) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("methods", method_names(py, entry)?)?;
+    kwargs.set_item("name", &entry.name)?;
+    kwargs.set_item("include_in_schema", starlette.include_in_schema)?;
+    STARLETTE_ROUTE.get(py)?.call(
+        (entry.path.as_str(), starlette.endpoint.bind(py)),
+        Some(&kwargs),
+    )
+}
+
+/// The `APIRoute` object of `entry`, with the options of the route as attributes.
+fn api_route_object<'py>(py: Python<'py>, entry: &RouteEntry) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("methods", method_names(py, entry)?)?;
+    kwargs.set_item("name", &entry.name)?;
+    kwargs.set_item("include_in_schema", entry.include_in_schema)?;
+    kwargs.set_item("tags", &entry.tags)?;
+    kwargs.set_item("summary", &entry.summary)?;
+    kwargs.set_item(
+        "description",
+        entry.description.as_deref().unwrap_or_default(),
+    )?;
+    kwargs.set_item(
+        "response_description",
+        entry
+            .response_description
+            .as_deref()
+            .unwrap_or("Successful Response"),
+    )?;
+    kwargs.set_item("operation_id", &entry.operation_id)?;
+    kwargs.set_item("deprecated", entry.deprecated)?;
+    match &entry.responses {
+        Some(responses) => kwargs.set_item("responses", responses)?,
+        None => kwargs.set_item("responses", PyDict::new(py))?,
+    }
+    let markers = match &entry.dependency_markers {
+        Some(markers) => py.get_type::<PyList>().call1((markers,))?,
+        None => PyList::empty(py).into_any(),
+    };
+    kwargs.set_item("dependencies", markers)?;
+    let callbacks = match &entry.callback_routes {
+        Some(routes) => py.get_type::<PyList>().call1((routes,))?,
+        None => PyList::empty(py).into_any(),
+    };
+    kwargs.set_item("callbacks", callbacks)?;
+    kwargs.set_item(
+        "response_model",
+        entry.handler.response.response_model.as_ref(),
+    )?;
+    kwargs.set_item(
+        "status_code",
+        entry
+            .handler
+            .response
+            .default_status
+            .map(|status| status.as_u16()),
+    )?;
+    kwargs.set_item(
+        "openapi_extra",
+        entry
+            .openapi_extra
+            .as_ref()
+            .map(|extra| json_to_py_object(py, extra)),
+    )?;
+    let response = &entry.handler.response;
+    if entry.explicit_response_class {
+        kwargs.set_item("response_class", response.response_class.as_ref())?;
+    }
+    if let Some(function) = &entry.generate_unique_id_function {
+        kwargs.set_item("generate_unique_id_function", function)?;
+    }
+    if let Some(strict) = entry.handler.payload.body.strict_content_type {
+        kwargs.set_item("strict_content_type", strict)?;
+    }
+    let options = response
+        .dump_options
+        .as_ref()
+        .map(|options| options.bind(py));
+    let option = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
+        options.map_or(Ok(None), |options| options.get_item(key))
+    };
+    kwargs.set_item("response_model_include", option("include")?)?;
+    kwargs.set_item("response_model_exclude", option("exclude")?)?;
+    for (key, name) in [
+        ("by_alias", "response_model_by_alias"),
+        ("exclude_unset", "response_model_exclude_unset"),
+        ("exclude_defaults", "response_model_exclude_defaults"),
+        ("exclude_none", "response_model_exclude_none"),
+    ] {
+        kwargs.set_item(
+            name,
+            option(key)?.is_some_and(|value| value.is_truthy().unwrap_or(false)),
+        )?;
+    }
+    // like FastAPI, the route object is an instance of the route class of the router.
+    let class = match &entry.route_instance {
+        Some(instance) => instance.bind(py).get_type(),
+        None => api_route_type(py)?.clone(),
+    };
+    let route = class.call(
+        (entry.path.as_str(), entry.handler.execution.func.bind(py)),
+        Some(&kwargs),
+    )?;
+    route.setattr(
+        intern!(py, "_fastrapi_entry"),
+        Py::new(
+            py,
+            PyRouteEntry {
+                entry: entry.clone(),
+            },
+        )?,
+    )?;
+    Ok(route)
+}
+
 /// The `APIWebSocketRoute` object of a WebSocket route.
 pub(crate) fn websocket_route_object<'py>(
     py: Python<'py>,
@@ -558,7 +609,11 @@ pub(crate) fn websocket_route_object<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(py);
     kwargs.set_item("name", &websocket.name)?;
-    py.get_type::<PyAPIWebSocketRoute>().call(
+    let class = match websocket.route_class {
+        WebSocketRouteClass::Api => api_websocket_route_type(py)?,
+        WebSocketRouteClass::Starlette => STARLETTE_WEBSOCKET_ROUTE.get(py)?.cast::<PyType>()?,
+    };
+    class.call(
         (websocket.path.as_str(), websocket.handler.bind(py)),
         Some(&kwargs),
     )
@@ -578,7 +633,7 @@ pub struct PyAPIWebSocketRoute {
 #[pymethods]
 impl PyAPIWebSocketRoute {
     #[new]
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (*args, **kwargs), text_signature = "(path, endpoint, *, name=None, dependencies=None, dependency_overrides_provider=None)")]
     const fn new(
         #[expect(unused_variables, reason = "`__init__` reads the arguments")] args: &Bound<
             '_,
@@ -786,9 +841,10 @@ fn cached_route_value<'py>(
 
 /// Adds the classes and functions of the `fastrapi.routing` module to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<PyAPIRoute>()?;
-    module.add_class::<PyAPIWebSocketRoute>()?;
+    let py = module.py();
+    module.add("APIRoute", api_route_type(py)?)?;
+    module.add("APIWebSocketRoute", api_websocket_route_type(py)?)?;
     module.add_class::<PyRouteContext>()?;
     module.add_function(wrap_pyfunction!(iter_route_contexts, module)?)?;
-    module.setattr("Match", match_enum(module.py())?)
+    module.setattr("Match", match_enum(py)?)
 }

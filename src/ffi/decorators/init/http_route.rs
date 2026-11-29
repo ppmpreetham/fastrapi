@@ -455,6 +455,7 @@ impl RouteDecorator {
                 && self.include_in_schema,
             security,
             host: None,
+            starlette_route: None,
         };
         let others: Vec<RouteEntry> = methods
             .map(|method| RouteEntry {

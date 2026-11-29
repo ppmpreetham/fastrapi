@@ -3,9 +3,10 @@
 //! Some methods send the call to the starlette `StaticFiles` class.
 
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyString, PyTuple};
 use std::path::{Path, PathBuf};
 
 fastrapi_pyutil::cached_py_import!(
@@ -14,10 +15,10 @@ fastrapi_pyutil::cached_py_import!(
     "StaticFiles"
 );
 
-#[pyclass(frozen, name = "StaticFiles", from_py_object, eq)]
+#[pyclass(frozen, subclass, name = "StaticFiles", from_py_object, eq)]
 pub struct PyStaticFiles {
     #[pyo3(get)]
-    pub directory: String,
+    pub directory: Option<String>,
     #[pyo3(get)]
     pub directories: Vec<String>,
     #[pyo3(get)]
@@ -60,22 +61,45 @@ impl PyStaticFiles {
         self.delegate
             .get_or_try_init(py, || {
                 let kwargs = PyDict::new(py);
-                kwargs.set_item(pyo3::intern!(py, "directory"), &self.directory)?;
-                kwargs.set_item(pyo3::intern!(py, "html"), self.html)?;
-                kwargs.set_item(pyo3::intern!(py, "check_dir"), self.check_dir)?;
-                kwargs.set_item(pyo3::intern!(py, "follow_symlink"), self.follow_symlink)?;
+                kwargs.set_item(intern!(py, "directory"), &self.directory)?;
+                kwargs.set_item(intern!(py, "html"), self.html)?;
+                kwargs.set_item(intern!(py, "check_dir"), self.check_dir)?;
+                kwargs.set_item(intern!(py, "follow_symlink"), self.follow_symlink)?;
                 let delegate = STARLETTE_STATIC_FILES.get(py)?.call((), Some(&kwargs))?;
-                delegate.setattr(pyo3::intern!(py, "all_directories"), &self.directories)?;
+                delegate.setattr(intern!(py, "all_directories"), &self.directories)?;
                 Ok(delegate.unbind())
             })
             .map(|delegate| delegate.bind(py))
     }
 }
 
+/// Runs Starlette's `StaticFiles` method `name`: on the delegate for a `StaticFiles`, and on
+/// the instance itself for a subclass, so that the methods it overrides are called.
+fn call_starlette<'py>(
+    slf: &Bound<'py, PyStaticFiles>,
+    name: &Bound<'py, PyString>,
+    args: &Bound<'py, PyTuple>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = slf.py();
+    if slf.is_exact_instance_of::<PyStaticFiles>() {
+        return slf.get().delegate(py)?.call_method1(name, args);
+    }
+    // like Starlette's `__init__`, the instance gets the attributes that its methods read.
+    if !slf.hasattr(intern!(py, "all_directories"))? {
+        slf.setattr(intern!(py, "all_directories"), &slf.get().directories)?;
+        slf.setattr(intern!(py, "config_checked"), false)?;
+    }
+    STARLETTE_STATIC_FILES
+        .get(py)?
+        .getattr(name)?
+        .call_method1(intern!(py, "__get__"), (slf,))?
+        .call1(args)
+}
+
 #[pymethods]
 impl PyStaticFiles {
     #[new]
-    #[pyo3(signature = (directory=None, *, packages=None, html=false, check_dir=true, follow_symlink=false))]
+    #[pyo3(signature = (*, directory=None, packages=None, html=false, check_dir=true, follow_symlink=false))]
     fn new(
         directory: Option<PathBuf>,
         packages: Option<Py<PyAny>>,
@@ -83,19 +107,17 @@ impl PyStaticFiles {
         check_dir: bool,
         follow_symlink: bool,
     ) -> PyResult<Self> {
-        // like Starlette, the directory is any `os.PathLike` or `str`.
+        // like Starlette, the directory is any `os.PathLike` or `str`, and it is optional.
         let directory = directory.map(|directory| directory.to_string_lossy().into_owned());
-        let directories = resolve_directories(directory, packages)?;
-        let directory = directories.first().cloned().ok_or_else(|| {
-            PyRuntimeError::new_err("StaticFiles requires a directory or packages")
-        })?;
-
-        if check_dir && !Path::new(&directory).is_dir() {
+        let directories = resolve_directories(directory.clone(), packages)?;
+        if check_dir
+            && let Some(directory) = &directory
+            && !Path::new(directory).is_dir()
+        {
             return Err(PyRuntimeError::new_err(format!(
                 "Directory '{directory}' does not exist"
             )));
         }
-
         Ok(Self {
             directory,
             directories,
@@ -107,13 +129,17 @@ impl PyStaticFiles {
     }
 
     fn __call__<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         scope: &Bound<'py, PyAny>,
         receive: &Bound<'py, PyAny>,
         send: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.delegate(py)?.call1((scope, receive, send))
+        let py = slf.py();
+        call_starlette(
+            slf,
+            intern!(py, "__call__"),
+            &PyTuple::new(py, [scope, receive, send])?,
+        )
     }
 
     /// Given `directory` and `packages` arguments, return a list of all the
@@ -129,74 +155,74 @@ impl PyStaticFiles {
 
     /// Given the ASGI scope, return the `path` string to serve up,
     /// with OS specific path separators, and any '..', '.' components removed.
-    fn get_path(&self, py: Python<'_>, scope: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        Ok(self
-            .delegate(py)?
-            .call_method1(pyo3::intern!(py, "get_path"), (scope,))?
-            .unbind())
+    fn get_path<'py>(
+        slf: &Bound<'py, Self>,
+        scope: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        call_starlette(slf, intern!(py, "get_path"), &PyTuple::new(py, [scope])?)
     }
 
-    fn lookup_path(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
-        Ok(self
-            .delegate(py)?
-            .call_method1(pyo3::intern!(py, "lookup_path"), (path,))?
-            .unbind())
+    fn lookup_path<'py>(
+        slf: &Bound<'py, Self>,
+        path: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        call_starlette(slf, intern!(py, "lookup_path"), &PyTuple::new(py, [path])?)
     }
 
     /// Returns an HTTP response, given the incoming path, method and request headers.
     fn get_response<'py>(
-        &self,
-        py: Python<'py>,
-        path: &str,
+        slf: &Bound<'py, Self>,
+        path: &Bound<'py, PyAny>,
         scope: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.delegate(py)?
-            .call_method1(pyo3::intern!(py, "get_response"), (path, scope))
+        let py = slf.py();
+        call_starlette(
+            slf,
+            intern!(py, "get_response"),
+            &PyTuple::new(py, [path, scope])?,
+        )
     }
 
+    #[pyo3(signature = (full_path, stat_result, scope, status_code=200))]
     fn file_response<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         full_path: &Bound<'py, PyAny>,
         stat_result: &Bound<'py, PyAny>,
         scope: &Bound<'py, PyAny>,
-        status_code: Option<u16>,
+        status_code: u16,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let delegate = self.delegate(py)?;
-        match status_code {
-            Some(code) => delegate.call_method1(
-                pyo3::intern!(py, "file_response"),
-                (full_path, stat_result, scope, code),
-            ),
-            None => delegate.call_method1(
-                pyo3::intern!(py, "file_response"),
-                (full_path, stat_result, scope),
-            ),
-        }
+        let py = slf.py();
+        let status_code = status_code.into_pyobject(py)?.into_any();
+        call_starlette(
+            slf,
+            intern!(py, "file_response"),
+            &PyTuple::new(py, [full_path, stat_result, scope, &status_code])?,
+        )
     }
 
     /// Perform a one-off configuration check that StaticFiles is actually
     /// pointed at a directory, so that we can raise loud errors rather than
     /// just returning 404 responses.
-    fn check_config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.delegate(py)?
-            .call_method0(pyo3::intern!(py, "check_config"))
+    fn check_config<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        call_starlette(slf, intern!(py, "check_config"), &PyTuple::empty(py))
     }
 
     /// Given the request and response headers, return `True` if an HTTP
     /// "Not Modified" response could be returned instead.
     fn is_not_modified<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         response_headers: &Bound<'py, PyAny>,
         request_headers: &Bound<'py, PyAny>,
-    ) -> PyResult<bool> {
-        self.delegate(py)?
-            .call_method1(
-                pyo3::intern!(py, "is_not_modified"),
-                (response_headers, request_headers),
-            )?
-            .extract()
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        call_starlette(
+            slf,
+            intern!(py, "is_not_modified"),
+            &PyTuple::new(py, [response_headers, request_headers])?,
+        )
     }
 }
 
@@ -220,18 +246,17 @@ fn resolve_directories(
             };
             let origin = py
                 .import("importlib.util")?
-                .call_method1(pyo3::intern!(py, "find_spec"), (&package,))?
-                .getattr(pyo3::intern!(py, "origin"))
+                .call_method1(intern!(py, "find_spec"), (&package,))?
+                .getattr(intern!(py, "origin"))
                 .ok()
                 .filter(|origin| !origin.is_none())
                 .ok_or_else(|| {
                     PyAssertionError::new_err(format!("Package '{package}' could not be found."))
                 })?;
             let os_path = py.import("os.path")?;
-            let joined =
-                os_path.call_method1(pyo3::intern!(py, "join"), (origin, "..", &statics_dir))?;
+            let joined = os_path.call_method1(intern!(py, "join"), (origin, "..", &statics_dir))?;
             let package_directory: String = os_path
-                .call_method1(pyo3::intern!(py, "normpath"), (joined,))?
+                .call_method1(intern!(py, "normpath"), (joined,))?
                 .extract()?;
             if !Path::new(&package_directory).is_dir() {
                 return Err(PyAssertionError::new_err(format!(

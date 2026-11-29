@@ -8,7 +8,8 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyType};
 
 /// Builds the public class once. The Rust constructor creates the instances,
-/// and the Python base's `__init__` never runs.
+/// and the Python base's `__init__` never runs: the class uses the `__init__` of the
+/// Rust class, which is `object.__init__` when the Rust class has none.
 pub struct NativeSubclass {
     base_module: &'static str,
     base_name: &'static str,
@@ -45,7 +46,7 @@ impl NativeSubclass {
                 )?;
                 namespace.set_item(
                     intern!(py, "__init__"),
-                    PyAny::type_object(py).getattr(intern!(py, "__init__"))?,
+                    native.getattr(intern!(py, "__init__"))?,
                 )?;
                 let class =
                     PyType::type_object(py).call1((native.name()?, (native, base), namespace))?;
