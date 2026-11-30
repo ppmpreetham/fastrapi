@@ -8,9 +8,8 @@ use crate::registry::{SchemaRegistry, TitleRule};
 use crate::schema::schema_title;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_routing::route::{
-    ModelPresence, ParamModel, ParsedParameter, RouteEntry, embeds_body_fields,
-};
+use fastrapi_routing::params::{ModelPresence, ParamModel, ParsedParameter, embeds_body_fields};
+use fastrapi_routing::route::RouteEntry;
 use indexmap::IndexMap;
 use pyo3::intern;
 use pyo3::prelude::*;

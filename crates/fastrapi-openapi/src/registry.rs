@@ -1,7 +1,7 @@
 use super::document::deep_merge_json;
 use fastrapi_pyutil::imports::python_source_module;
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_routing::route::SchemaAliases;
+use fastrapi_routing::params::SchemaAliases;
 use indexmap::IndexMap;
 use pyo3::intern;
 use pyo3::prelude::*;
