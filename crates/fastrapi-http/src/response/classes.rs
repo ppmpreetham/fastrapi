@@ -1,123 +1,16 @@
 //! This module contains the Python response classes, for example `JSONResponse`, `RedirectResponse`, and `FileResponse`.
-//! It also finds the kind of a response object and validates the response model.
 
+use super::file::{guess_media_type, set_stat_headers};
 use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
-use crate::response_api::HeadersArg;
-use crate::response_api::RenderOverrides;
-use crate::response_api::{headers as response_headers, init_headers};
-use crate::response_file::{guess_media_type, set_stat_headers};
-use axum::http::StatusCode;
-use fastrapi_pyutil::type_cache::TypeCache;
+use crate::macros::{define_response_class, response_api_methods};
+use crate::render::{
+    HeadersArg, RenderOverrides, headers as response_headers, init_headers, response_parts,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyType};
 use pyo3::{Bound, Py, PyAny, intern, pyclass, pymethods};
-use std::sync::LazyLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResponseKind {
-    Unknown,
-    Base,
-    Json,
-    Text,
-    Html,
-    Redirect,
-    Streaming,
-    Sse,
-    File,
-}
-
-static RESPONSE_KIND_CACHE: LazyLock<TypeCache<ResponseKind>> =
-    LazyLock::new(|| TypeCache::new(32, 1024));
-
-#[inline]
-pub(crate) fn response_kind(result: &Bound<'_, PyAny>) -> ResponseKind {
-    RESPONSE_KIND_CACHE.get_or_probe(result.get_type(), probe_response_kind)
-}
-
-fn probe_response_kind(ty: &Bound<'_, PyType>) -> ResponseKind {
-    let own = kind_from_name(ty);
-    if own != ResponseKind::Unknown {
-        return own;
-    }
-    ty.mro()
-        .iter()
-        .skip(1)
-        .filter_map(|base| base.cast_into::<PyType>().ok())
-        .filter(|base| {
-            base.module().is_ok_and(|module| {
-                module.to_str().is_ok_and(|module| {
-                    ["starlette", "fastapi", "fastrapi"].iter().any(|root| {
-                        module
-                            .strip_prefix(root)
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                    })
-                })
-            })
-        })
-        .map(|base| kind_from_name(&base))
-        .find(|kind| *kind != ResponseKind::Unknown)
-        .unwrap_or(ResponseKind::Unknown)
-}
-
-fn kind_from_name(ty: &Bound<'_, PyType>) -> ResponseKind {
-    let Ok(name) = ty.name() else {
-        return ResponseKind::Unknown;
-    };
-    let Ok(name) = name.to_str() else {
-        return ResponseKind::Unknown;
-    };
-    match name.rsplit('.').next().unwrap_or(name) {
-        "Response" => ResponseKind::Base,
-        "JSONResponse" | "ORJSONResponse" | "UJSONResponse" => ResponseKind::Json,
-        "PlainTextResponse" => ResponseKind::Text,
-        "HTMLResponse" => ResponseKind::Html,
-        "RedirectResponse" => ResponseKind::Redirect,
-        "StreamingResponse" => ResponseKind::Streaming,
-        "EventSourceResponse" => ResponseKind::Sse,
-        "FileResponse" => ResponseKind::File,
-        _ => ResponseKind::Unknown,
-    }
-}
-
-pub(crate) fn response_status(result: &Bound<'_, PyAny>, default: StatusCode) -> StatusCode {
-    result
-        .getattr(intern!(result.py(), "status_code"))
-        .ok()
-        .and_then(|status| status.extract::<u16>().ok())
-        .and_then(|status| StatusCode::from_u16(status).ok())
-        .unwrap_or(default)
-}
-
-pub struct BaseResponseData<'py> {
-    pub status_code: StatusCode,
-    pub content: Option<Bound<'py, PyAny>>,
-    pub headers: Option<Py<PyDict>>,
-    pub media_type: Option<String>,
-}
-
-pub fn extract_base_response_data<'py>(
-    result: &Bound<'py, PyAny>,
-    default_status: StatusCode,
-) -> BaseResponseData<'py> {
-    let status_code = response_status(result, default_status);
-    let content = result.getattr(intern!(result.py(), "content")).ok();
-    let headers = result
-        .getattr(intern!(result.py(), "headers"))
-        .ok()
-        .and_then(|h| h.extract::<Py<PyDict>>().ok());
-    let media_type = result
-        .getattr(intern!(result.py(), "media_type"))
-        .ok()
-        .and_then(|m| m.extract::<String>().ok());
-    BaseResponseData {
-        status_code,
-        content,
-        headers,
-        media_type,
-    }
-}
-
-crate::macros::define_response_class!(@base PyResponse, "Response", 200);
+define_response_class!(@base PyResponse, "Response", 200);
 
 impl PyResponse {
     pub fn empty(py: Python<'_>) -> PyResult<Self> {
@@ -133,8 +26,8 @@ impl PyResponse {
         })
     }
 }
-crate::macros::define_response_class!(PyHTMLResponse, "HTMLResponse", 200);
-crate::macros::define_response_class!(PyJSONResponse, "JSONResponse", 200);
+define_response_class!(PyHTMLResponse, "HTMLResponse", 200);
+define_response_class!(PyJSONResponse, "JSONResponse", 200);
 macro_rules! json_response_subclass {
     ($(#[$meta:meta])* $struct_name:ident, $py_name:literal) => {
         $(#[$meta])*
@@ -156,7 +49,7 @@ macro_rules! json_response_subclass {
             ) -> PyResult<PyClassInitializer<Self>> {
                 let py = cls.py();
                 let overrides = RenderOverrides::of::<Self>(cls);
-                let parts = crate::response_api::response_parts(py, $py_name, overrides, content, status_code, headers.map(|headers| headers.0), media_type, background)?;
+                let parts = response_parts(py, $py_name, overrides, content, status_code, headers.map(|headers| headers.0), media_type, background)?;
                 Ok(PyClassInitializer::from(PyResponse::empty(py)?)
                     .add_subclass(PyJSONResponse::from_response_parts(parts))
                     .add_subclass(Self))
@@ -195,8 +88,8 @@ json_response_subclass!(
     /// **Note**: `ujson` is not included with FastAPI and must be installed
     /// separately, e.g. `pip install ujson`.
     PyUJSONResponse, "UJSONResponse");
-crate::macros::define_response_class!(PyPlainTextResponse, "PlainTextResponse", 200);
-crate::macros::define_response_class!(PyStreamingResponse, "StreamingResponse", 200);
+define_response_class!(PyPlainTextResponse, "PlainTextResponse", 200);
+define_response_class!(PyStreamingResponse, "StreamingResponse", 200);
 
 #[pyclass(
     name = "RedirectResponse",
@@ -256,8 +149,8 @@ pub struct PyFileResponse {
     pub content_disposition_type: String,
 }
 
-crate::macros::response_api_methods!(PyRedirectResponse, "RedirectResponse");
-crate::macros::response_api_methods!(PyFileResponse, "FileResponse");
+response_api_methods!(PyRedirectResponse, "RedirectResponse");
+response_api_methods!(PyFileResponse, "FileResponse");
 
 #[pymethods]
 impl PyFileResponse {
@@ -381,9 +274,9 @@ impl PyRedirectResponse {
         )?;
         let location = py
             .import("urllib.parse")?
-            .getattr(pyo3::intern!(py, "quote"))?
+            .getattr(intern!(py, "quote"))?
             .call1((&url, ":/%#?=@[]!$&'()*+,;"))?;
-        response_headers(py, &raw_headers)?.set_item(pyo3::intern!(py, "location"), location)?;
+        response_headers(py, &raw_headers)?.set_item(intern!(py, "location"), location)?;
         Ok(
             PyClassInitializer::from(PyResponse::empty(py)?).add_subclass(Self {
                 url,

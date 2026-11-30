@@ -1,8 +1,8 @@
 //! This module parses the body of a form request.
 //! It reads `multipart/form-data` and `application/x-www-form-urlencoded` data and makes a `FormData` object for Python.
 
-use crate::form_data::PyFormData;
-use crate::upload_file::PyUploadFile;
+use super::data::PyFormData;
+use super::upload_file::PyUploadFile;
 use bytes::Bytes;
 use fastrapi_runtime::py_bridge;
 use futures_util::stream::once;

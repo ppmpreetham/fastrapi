@@ -2,7 +2,7 @@
 //! These dependency classes read the `username`, the `password`, and the scopes from form data.
 
 use fastrapi_http::exceptions::request_validation_error_type;
-use fastrapi_http::request::PyRequest;
+use fastrapi_http::request::py_request::PyRequest;
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 

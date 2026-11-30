@@ -2,10 +2,11 @@
 //! It gives the path parameters, query parameters, cookies, and headers.
 //! It parses the query parameters and cookies only when the code reads them.
 
+use super::session::{PySession, SessionSlot};
 use crate::background::{PyBackgroundTasks, background_tasks_type};
 use axum::extract::ConnectInfo;
 use axum::http::header::COOKIE;
-use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use cookie::Cookie;
 use fastrapi_core::body::BodyView;
 use fastrapi_core::connection::PeerAddrs;
@@ -30,7 +31,8 @@ pub struct AsgiMount {
     pub router: Option<Py<PyAny>>,
 }
 
-pub type PathParams<'a> = OnceLock<SmallVec<[(&'a str, &'a str); 8]>>;
+/// The path parameters of a route, as (name, raw value) pairs.
+pub type PathParams<'a> = SmallVec<[(&'a str, &'a str); 8]>;
 pub type QueryParams<'a> = OnceLock<SmallVec<[(Cow<'a, str>, Cow<'a, str>); 8]>>;
 
 /// The path parameters an `app.host()` pattern captured, converted like Starlette's.
@@ -58,22 +60,22 @@ pub struct RequestInput<'a> {
     pub path: &'a str,
     pub query_string: &'a str,
 
-    pub path_params: PathParams<'a>,
+    path_params: PathParams<'a>,
     pub query_params: QueryParams<'a>,
     pub headers: &'a HeaderMap,
-    pub extensions: &'a Extensions,
+    extensions: &'a Extensions,
     pub cookies: OnceLock<SmallVec<[(&'a str, &'a str); 8]>>,
     server: Option<EventLoop>,
     pub background: OnceLock<Py<PyBackgroundTasks>>,
     /// the request body, which only the routes that run dependencies set.
-    pub body: BodyView<'a>,
+    body: BodyView<'a>,
 }
 
 impl<'a> RequestInput<'a> {
     #[must_use]
     pub fn new(
-        method: &'a axum::http::Method,
-        uri: &'a axum::http::Uri,
+        method: &'a Method,
+        uri: &'a Uri,
         headers: &'a HeaderMap,
         extensions: &'a Extensions,
         server: Option<EventLoop>,
@@ -84,13 +86,63 @@ impl<'a> RequestInput<'a> {
             query_string: uri.query().unwrap_or(""),
             headers,
             extensions,
-            path_params: OnceLock::new(),
+            path_params: PathParams::new(),
             query_params: OnceLock::new(),
             cookies: OnceLock::new(),
             server,
             background: OnceLock::new(),
             body: BodyView::default(),
         }
+    }
+
+    /// The request with the path parameters that its route captured.
+    #[inline]
+    #[must_use]
+    pub fn with_path_params(mut self, path_params: PathParams<'a>) -> Self {
+        self.path_params = path_params;
+        self
+    }
+
+    /// The request with its body, which the dependencies of its route read their body fields from.
+    #[inline]
+    #[must_use]
+    pub const fn with_body(mut self, body: BodyView<'a>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// The body of a route that runs dependencies, or an empty view for any other request.
+    #[inline]
+    #[must_use]
+    pub const fn body(&self) -> BodyView<'a> {
+        self.body
+    }
+
+    /// The path parameters that the route captured, as (name, raw value) pairs.
+    pub fn path_params(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        self.path_params.iter().copied()
+    }
+
+    /// The parameters that an `app.host()` pattern captured from the host.
+    #[must_use]
+    pub fn host_path_params(&self) -> Option<&'a Py<PyDict>> {
+        self.extensions
+            .get::<HostPathParams>()
+            .map(|HostPathParams(params)| params)
+    }
+
+    /// The mount of an ASGI app that the request goes to.
+    #[must_use]
+    pub fn mount(&self) -> Option<&'a AsgiMount> {
+        self.extensions.get::<AsgiMount>()
+    }
+
+    /// The session of the request, when a `SessionMiddleware` runs.
+    pub fn session<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PySession>>> {
+        self.extensions
+            .get::<Arc<SessionSlot>>()
+            .map(|slot| slot.session(py))
+            .transpose()
     }
 
     /// The server that handles the request: the one it came in on, or else the current one.
@@ -135,7 +187,6 @@ impl<'a> RequestInput<'a> {
 
     pub fn get_path_param(&self, key: &str) -> Option<&'a str> {
         self.path_params
-            .get()?
             .iter()
             .find(|(k, _)| **k == *key)
             .map(|(_, v)| *v)

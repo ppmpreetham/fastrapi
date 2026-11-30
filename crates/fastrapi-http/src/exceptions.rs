@@ -2,7 +2,8 @@
 //! The classes are Rust pyclasses, and `HTTPException` subclasses the starlette class with a Rust `__init__`.
 
 use crate::config::EXCEPTIONS_MODULE;
-use crate::response_api::render;
+use crate::render::render;
+use crate::status::body_allowed;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -671,7 +672,7 @@ pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
         .filter(|headers| !headers.is_none())
         .map(|headers| response_headers(&headers))
         .unwrap_or_default();
-    if !crate::status::body_allowed(status.as_u16()) {
+    if !body_allowed(status.as_u16()) {
         return Some((status, headers).into_response());
     }
     let detail = value.getattr(intern!(py, "detail")).ok()?;

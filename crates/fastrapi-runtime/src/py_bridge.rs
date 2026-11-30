@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
+use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -214,4 +215,48 @@ pub fn schedule_task(
         None => None,
     };
     Ok(event_loop.schedule(context, awaitable.unbind()))
+}
+
+/// A value taken out of a shared slot for one Python `await`. Dropping the lease puts the value
+/// back, so an `await` that Python cancels (such as `asyncio.wait_for` timing out) does not lose it.
+struct Lease<'a, T> {
+    slot: &'a Mutex<Option<T>>,
+    value: Option<T>,
+}
+
+impl<'a, T> Lease<'a, T> {
+    fn take(slot: &'a Mutex<Option<T>>) -> Option<Self> {
+        let value = slot.lock().take()?;
+        Some(Self {
+            slot,
+            value: Some(value),
+        })
+    }
+
+    async fn run<R>(mut self, step: impl AsyncFnOnce(&mut T) -> (R, bool)) -> Option<R> {
+        let (result, spent) = step(self.value.as_mut()?).await;
+        if spent {
+            self.value = None;
+        }
+        Some(result)
+    }
+}
+
+impl<T> Drop for Lease<'_, T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            *self.slot.lock() = Some(value);
+        }
+    }
+}
+
+/// Runs `step` on the value in `slot`, so that two Python awaits never use the value at once.
+/// `step` returns its result and whether it used the value up; a value that is not used up goes
+/// back into the slot, also when the await is cancelled. It is `None` when the slot is empty,
+/// because another await holds the value or it is used up.
+pub async fn lease<T, R>(
+    slot: &Mutex<Option<T>>,
+    step: impl AsyncFnOnce(&mut T) -> (R, bool),
+) -> Option<R> {
+    Lease::take(slot)?.run(step).await
 }

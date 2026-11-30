@@ -2,17 +2,18 @@
 //! `EventSourceResponse` marks a route that streams events.
 //! `ServerSentEvent` is one event that the server encodes in the `text/event-stream` format.
 
-use crate::response_api::init_headers;
-use crate::responses::{PyResponse, PyStreamingResponse};
+use super::classes::{PyResponse, PyStreamingResponse};
+use crate::render::{HeadersArg, init_headers};
 use bytes::Bytes;
 use fastrapi_pyutil::cached_py_import;
-use pyo3::Bound;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     IntoPyDict, PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple, PyType,
 };
+use pyo3::{Bound, intern};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ impl PyEventSourceResponse {
         py: Python<'_>,
         content: Py<PyAny>,
         status_code: u16,
-        headers: Option<crate::response_api::HeadersArg>,
+        headers: Option<HeadersArg>,
         media_type: Option<String>,
         background: Option<Py<PyAny>>,
         ping: Option<f64>,
@@ -352,6 +353,29 @@ impl PyServerSentEvent {
         fields.set_item("_fields_set", self.model_fields_set(py)?)?;
         event_model(py)?.call_method("model_construct", (), Some(&fields))
     }
+
+    /// The event in the `text/event-stream` format. `raw_data` is sent as it is, and other data
+    /// as JSON, which a pydantic model writes with its own `model_dump_json`.
+    fn encode(&self, py: Python<'_>, sep: &str) -> PyResult<Bytes> {
+        let data = self.data.bind(py);
+        let data = match &self.raw_data {
+            Some(raw) => Some(Cow::Borrowed(raw.as_str())),
+            None if data.is_none() => None,
+            None if data.hasattr(intern!(py, "model_dump_json"))? => Some(Cow::Owned(
+                data.call_method0(intern!(py, "model_dump_json"))?
+                    .extract::<String>()?,
+            )),
+            None => Some(Cow::Owned(json_dumps(data)?)),
+        };
+        Ok(format_sse_event(
+            data.as_deref(),
+            self.event.as_deref(),
+            self.id.as_deref(),
+            self.retry,
+            self.comment.as_deref(),
+            sep,
+        ))
+    }
 }
 
 #[pyfunction]
@@ -563,7 +587,7 @@ pub fn format_sse_event(
     retry: Option<i64>,
     comment: Option<&str>,
     sep: &str,
-) -> bytes::Bytes {
+) -> Bytes {
     let mut output = String::new();
     if let Some(comment) = comment {
         for line in sse_lines(comment) {
@@ -599,28 +623,14 @@ pub fn format_sse_event(
     Bytes::from(output)
 }
 
-#[must_use]
-pub fn event_fields<'py>(
-    py: Python<'py>,
-    value: &Bound<'py, PyAny>,
-) -> Option<(
-    Option<Bound<'py, PyAny>>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-    Option<String>,
-)> {
+/// The SSE chunk of `value` when it is a `ServerSentEvent`.
+pub(crate) fn event_chunk(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    sep: &str,
+) -> Option<PyResult<Bytes>> {
     let event = value.cast::<PyServerSentEvent>().ok()?;
-    let event = event.borrow();
-    Some((
-        (!event.data.bind(py).is_none()).then(|| event.data.bind(py).clone()),
-        event.raw_data.clone(),
-        event.event.clone(),
-        event.id.clone(),
-        event.retry,
-        event.comment.clone(),
-    ))
+    Some(event.borrow().encode(py, sep))
 }
 
 pub fn add_sse_module(parent: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -648,14 +658,14 @@ pub fn register_sse_api(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[must_use]
 pub fn sse_options(result: &Bound<'_, PyAny>) -> (Option<Duration>, String) {
     let ping = result
-        .getattr(pyo3::intern!(result.py(), "ping"))
+        .getattr(intern!(result.py(), "ping"))
         .ok()
         .and_then(|value| value.extract::<Option<f64>>().ok())
         .flatten()
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         .filter(|period| !period.is_zero());
     let sep = result
-        .getattr(pyo3::intern!(result.py(), "sep"))
+        .getattr(intern!(result.py(), "sep"))
         .ok()
         .and_then(|value| value.extract::<String>().ok())
         .unwrap_or_else(|| "\n".to_owned());

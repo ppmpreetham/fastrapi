@@ -1,15 +1,17 @@
 //! This module contains the middleware registry.
 //! It finds the built-in middleware that fastrapi runs natively, by class identity,
 //! and records each layer the application adds with its own configuration.
+//! A Python middleware is recorded with its kind, which tells how it is called.
 
 use std::sync::Arc;
 
+use fastrapi_pyutil::call::is_coroutine_code;
+use fastrapi_pyutil::imports::INSPECT;
 use fastrapi_pyutil::lazy::LazyPyAttr;
-use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple, PyType};
+use pyo3::{PyTypeInfo, intern};
 
-use super::PyMiddleware;
 use super::cors::{CORSMiddleware, CorsPolicy};
 use super::gzip::GZipMiddleware;
 use super::httpsredirect::{HTTPSRedirectMiddleware, parse_https_redirect_params};
@@ -143,4 +145,137 @@ impl MiddlewareContainer {
         self.order.push(layer);
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyMiddlewareKind {
+    /// The old style with one argument: `handler(ctx_dict) -> response|None`.
+    Context,
+    /// The starlette style: `handler(request, call_next) -> response`.
+    CallNext,
+    /// A raw ASGI middleware class: `async def __call__(self, scope, receive, send)`.
+    Asgi,
+}
+
+#[derive(Clone)]
+pub struct PyMiddleware {
+    pub func: Py<PyAny>,
+    pub is_async: bool,
+    pub kind: PyMiddlewareKind,
+    pub init_kwargs: Option<Py<PyDict>>,
+    pub init_args: Py<PyTuple>,
+}
+
+impl PyMiddleware {
+    pub fn new(py: Python<'_>, func: Py<PyAny>) -> Self {
+        let bound = func.bind(py);
+        let is_async = is_async_code(
+            bound
+                .getattr(intern!(py, "__code__"))
+                .or_else(|_| call_code(bound)),
+        );
+
+        let kind = match Self::call_param_count(py, bound) {
+            Some(count) if count >= 2 => PyMiddlewareKind::CallNext,
+            _ => PyMiddlewareKind::Context,
+        };
+
+        Self {
+            func,
+            is_async,
+            kind,
+            init_kwargs: None,
+            init_args: PyTuple::empty(py).unbind(),
+        }
+    }
+
+    fn call_param_count(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<usize> {
+        let target = if obj.is_instance_of::<PyType>() {
+            obj.getattr(intern!(py, "__call__")).ok()?
+        } else {
+            obj.clone()
+        };
+        let sig = INSPECT
+            .get(py)
+            .ok()?
+            .call_method1(intern!(py, "signature"), (target,))
+            .ok()?;
+        let parameters = sig.getattr(intern!(py, "parameters")).ok()?;
+        let count = parameters.len().ok()?;
+        Some(if obj.is_instance_of::<PyType>() {
+            count.saturating_sub(1)
+        } else {
+            count
+        })
+    }
+
+    pub fn from_custom(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        if obj.is_instance_of::<PyType>() && Self::call_param_count(py, obj) == Some(3) {
+            return Ok(Self {
+                func: obj.clone().unbind(),
+                is_async: is_async_code(call_code(obj)),
+                kind: PyMiddlewareKind::Asgi,
+                init_kwargs: kwargs.map(|kw| kw.clone().unbind()),
+                init_args: args.clone().unbind(),
+            });
+        }
+
+        let instance: Bound<'_, PyAny> = if obj.is_instance_of::<PyType>() {
+            obj.call(args, kwargs)?
+        } else if let Some(kwargs) = kwargs
+            && !kwargs.is_empty()
+        {
+            obj.call((), Some(kwargs))?
+        } else {
+            obj.clone()
+        };
+
+        let param_count = INSPECT
+            .get(py)
+            .ok()
+            .and_then(|inspect| {
+                inspect
+                    .call_method1(intern!(py, "signature"), (instance.clone(),))
+                    .ok()
+            })
+            .and_then(|sig| sig.getattr(intern!(py, "parameters")).ok())
+            .and_then(|params| params.call_method0(intern!(py, "values")).ok())
+            .and_then(|values| values.len().ok())
+            .unwrap_or(1);
+
+        let kind = if param_count >= 2 {
+            PyMiddlewareKind::CallNext
+        } else {
+            PyMiddlewareKind::Context
+        };
+
+        let is_async = is_async_code(call_code(instance.get_type().as_any()));
+
+        Ok(Self {
+            func: instance.unbind(),
+            is_async,
+            kind,
+            init_kwargs: None,
+            init_args: PyTuple::empty(py).unbind(),
+        })
+    }
+}
+
+/// The code object of the `__call__` method of `owner`.
+fn call_code<'py>(owner: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = owner.py();
+    owner
+        .getattr(intern!(py, "__call__"))?
+        .getattr(intern!(py, "__code__"))
+}
+
+/// Whether `code` is the code object of an `async def`. A lookup that failed gives `false`.
+fn is_async_code(code: PyResult<Bound<'_, PyAny>>) -> bool {
+    code.and_then(|code| is_coroutine_code(&code))
+        .unwrap_or(false)
 }

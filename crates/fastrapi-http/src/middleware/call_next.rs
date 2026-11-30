@@ -5,11 +5,12 @@ use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
 use std::sync::Arc;
 
+use super::registry::PyMiddleware;
 use crate::exceptions::{UnhandledError, plain_server_error, server_error_response};
-use crate::request::create_middleware_request;
-use crate::request_input::RequestInput;
-use crate::response_convert::convert_auto_response;
-use crate::stream::SlotLease;
+use crate::render::{headers, set_cookie};
+use crate::request::input::RequestInput;
+use crate::request::py_request::create_middleware_request;
+use crate::response::convert::convert_auto_response;
 use axum::body::{Body, BodyDataStream, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
@@ -56,7 +57,7 @@ impl PyDownstreamResponse {
 
     #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::response_api::headers(py, &self.raw_headers)
+        headers(py, &self.raw_headers)
     }
 
     #[getter]
@@ -85,7 +86,7 @@ impl PyDownstreamResponse {
         samesite: Option<String>,
         partitioned: bool,
     ) -> PyResult<()> {
-        crate::response_api::set_cookie(
+        set_cookie(
             py,
             &self.raw_headers,
             key,
@@ -118,7 +119,7 @@ impl PyDownstreamResponse {
         partitioned: bool,
     ) -> PyResult<()> {
         let expires = pyo3::types::PyInt::new(py, 0);
-        crate::response_api::set_cookie(
+        set_cookie(
             py,
             &self.raw_headers,
             key,
@@ -153,26 +154,16 @@ impl PyBodyIterator {
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let slot = Arc::clone(&self.stream);
         py_bridge::future_into_py(py, async move {
-            let Some(mut lease) = SlotLease::take(&slot) else {
-                return Err(PyStopAsyncIteration::new_err(()));
-            };
-            let next = match lease.value() {
-                Some(stream) => stream.next().await,
-                None => None,
-            };
-            match next {
-                Some(Ok(chunk)) => {
-                    drop(lease);
-                    Ok(Python::attach(|py| PyBytes::new(py, &chunk).unbind()))
-                }
-                Some(Err(err)) => {
-                    lease.discard();
-                    Err(PyRuntimeError::new_err(err.to_string()))
-                }
-                None => {
-                    lease.discard();
-                    Err(PyStopAsyncIteration::new_err(()))
-                }
+            let next = py_bridge::lease(&slot, async |stream: &mut BodyDataStream| {
+                let next = stream.next().await;
+                let ended = !matches!(next, Some(Ok(_)));
+                (next, ended)
+            })
+            .await;
+            match next.flatten() {
+                Some(Ok(chunk)) => Ok(Python::attach(|py| PyBytes::new(py, &chunk).unbind())),
+                Some(Err(err)) => Err(PyRuntimeError::new_err(err.to_string())),
+                None => Err(PyStopAsyncIteration::new_err(())),
             }
         })
     }
@@ -244,7 +235,7 @@ impl PyDownstreamReceive {
 }
 
 struct Downstream {
-    middlewares: Arc<Vec<Arc<super::PyMiddleware>>>,
+    middlewares: Arc<Vec<Arc<PyMiddleware>>>,
     idx: usize,
     request: Request,
     next: Next,
@@ -352,7 +343,7 @@ enum Outcome {
 }
 
 pub(crate) async fn run_call_next_stack(
-    middlewares: &Arc<Vec<Arc<super::PyMiddleware>>>,
+    middlewares: &Arc<Vec<Arc<PyMiddleware>>>,
     request: Request,
     next: Next,
     event_loop: EventLoop,
@@ -361,7 +352,7 @@ pub(crate) async fn run_call_next_stack(
 }
 
 fn drive(
-    middlewares: Arc<Vec<Arc<super::PyMiddleware>>>,
+    middlewares: Arc<Vec<Arc<PyMiddleware>>>,
     idx: usize,
     request: Request,
     next: Next,
@@ -413,7 +404,7 @@ fn drive(
 
 fn invoke(
     py: Python<'_>,
-    mw: &super::PyMiddleware,
+    mw: &PyMiddleware,
     downstream: Downstream,
     event_loop: EventLoop,
 ) -> Result<Outcome, Response> {

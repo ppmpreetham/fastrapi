@@ -17,6 +17,7 @@ pub mod call_next;
 pub mod cors;
 pub mod gzip;
 pub mod httpsredirect;
+mod python;
 pub mod registry;
 mod session;
 mod trustedhost;
@@ -25,14 +26,10 @@ pub use call_next::PyDownstreamResponse;
 pub use cors::{CORSMiddleware, CorsPolicy, cors};
 pub use gzip::{GZipMiddleware, compress};
 pub use httpsredirect::{HTTPSRedirectMiddleware, parse_https_redirect_params};
-pub use registry::{DeclaredLayer, MiddlewareContainer};
-pub use session::{PySession, SessionHandle, SessionMiddleware, SessionPolicy, session};
+pub use python::{PreparedMiddlewares, PyLazyHeaders, execute_py_middlewares};
+pub use registry::{DeclaredLayer, MiddlewareContainer, PyMiddleware, PyMiddlewareKind};
+pub use session::{SessionMiddleware, SessionPolicy, session};
 pub use trustedhost::TrustedHostMiddleware;
-mod python;
-
-pub use python::{
-    PreparedMiddlewares, PyLazyHeaders, PyMiddleware, PyMiddlewareKind, execute_py_middlewares,
-};
 
 #[derive(Clone)]
 pub struct AsgiApp {

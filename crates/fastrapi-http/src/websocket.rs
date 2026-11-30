@@ -1,10 +1,9 @@
 //! This module contains the `WebSocket` Python class, which is compatible with starlette.
 //! The class accepts the connection, sends and receives text, bytes, and JSON messages, and closes the connection.
 
-use crate::request::PyHTTPConnection;
-use crate::response_api::JSON_DUMPS;
-use crate::response_convert::convert_auto_response;
-use crate::stream::SlotLease;
+use crate::render::JSON_DUMPS;
+use crate::request::connection::PyHTTPConnection;
+use crate::response::convert::convert_auto_response;
 use axum::body::Body;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -120,16 +119,15 @@ fn parse_json_bytes(bytes: Bytes) -> PyResult<Py<PyAny>> {
 }
 
 async fn next_message(rx_arc: SharedRx) -> PyResult<WSMessage> {
-    let Some(mut lease) = SlotLease::take(&rx_arc) else {
+    let Some(received) = py_bridge::lease(&rx_arc, async |rx: &mut mpsc::Receiver<WSMessage>| {
+        (rx.recv().await, false)
+    })
+    .await
+    else {
         return Err(PyRuntimeError::new_err(
             "Concurrent receive operations are not supported",
         ));
     };
-    let received = match lease.value() {
-        Some(rx) => rx.recv().await,
-        None => None,
-    };
-    drop(lease);
     received.ok_or_else(disconnected)
 }
 

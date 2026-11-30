@@ -5,7 +5,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 
-use crate::upload_file::PyUploadFile;
+use super::upload_file::PyUploadFile;
 use fastrapi_runtime::py_bridge;
 use pyo3::Bound;
 use pyo3::class::basic::CompareOp;

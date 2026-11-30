@@ -1,11 +1,10 @@
 //! This module converts a `FileResponse` into an axum response.
 //! It finds the MIME type, sets the stat headers, and streams the file or the requested byte ranges.
 
-use super::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
+use super::file_range::{RangeError, parse_range_header};
 use super::md5::md5_hex;
-use super::response_convert::{RawHeaders, apply_raw_headers};
-use super::response_file_range::{RangeError, parse_range_header};
-use super::responses::response_status;
+use super::object::{RawHeaders, apply_raw_headers, response_status};
+use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
