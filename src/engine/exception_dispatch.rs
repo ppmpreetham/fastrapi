@@ -18,8 +18,8 @@ use fastrapi_http::exceptions::{
 use fastrapi_http::request::{create_py_request, create_stub_request};
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_http::response_convert::convert_auto_response;
-use fastrapi_runtime::py_bridge::{EventLoop, PyTaskFuture, schedule_task};
-use fastrapi_runtime::server_state::current_server;
+use fastrapi_runtime::py_bridge::{PyTaskFuture, current_server, schedule_task};
+use fastrapi_runtime::server_state::EventLoop;
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
 
@@ -93,7 +93,7 @@ pub(crate) fn dispatch_exception_handler(
     server: Option<EventLoop>,
 ) -> Option<Response> {
     let server = server.or_else(|| server_of(request_input))?;
-    let registry = server.server().exception_handlers()?.bind(py);
+    let registry = server.exception_handlers()?.bind(py);
     let exc_value = err.value(py);
     let http_error = is_http_exception(exc_value);
     let handler = http_error
@@ -119,16 +119,13 @@ pub(crate) fn dispatch_exception_handler(
 }
 
 pub(crate) fn has_custom_handlers(py: Python<'_>, server: EventLoop) -> bool {
-    server
-        .server()
-        .exception_handlers()
-        .is_some_and(|registry| {
-            registry
-                .bind(py)
-                .values()
-                .iter()
-                .any(|handler| !is_default_handler(&handler))
-        })
+    server.exception_handlers().is_some_and(|registry| {
+        registry
+            .bind(py)
+            .values()
+            .iter()
+            .any(|handler| !is_default_handler(&handler))
+    })
 }
 
 pub(crate) fn dispatch_http_error(
@@ -152,9 +149,7 @@ pub(crate) fn dispatch_http_error(
 }
 
 fn server_of(request_input: Option<&RequestInput<'_>>) -> Option<EventLoop> {
-    request_input
-        .and_then(|input| input.server)
-        .or_else(current_server)
+    request_input.map_or_else(current_server, RequestInput::server)
 }
 
 fn handler_response(

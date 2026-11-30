@@ -7,10 +7,12 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use fastrapi_core::params::PathParamRange;
 use fastrapi_routing::dependencies::{self, execute_teardowns_async};
+use fastrapi_routing::params::ParsedParameter;
 use fastrapi_routing::request_data::{Errors, request_param_value};
-use fastrapi_routing::route::{ParsedParameter, WebSocketInjections};
+use fastrapi_routing::route::WebSocketInjections;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::{EventLoop, RequestContext};
+use fastrapi_runtime::py_bridge::RequestContext;
+use fastrapi_runtime::server_state::EventLoop;
 use fastwebsockets::{
     FragmentCollectorRead, Frame, OpCode, Payload, WebSocketError, WebSocketWrite, upgrade,
 };
@@ -48,7 +50,7 @@ use fastrapi_http::request_input::{AsgiMount, RequestInput};
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_http::websocket::{WSDecision, WSMessage};
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_runtime::tokio_runtime::spawn;
+use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -348,7 +350,7 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
                     response.headers_mut().extend(headers);
                     // the connection task keeps the context of the handshake.
                     let context = context.map(RequestContext::from_context);
-                    spawn(py_bridge::scoped_request_context(context, async move {
+                    PYTHON_RUNTIME.spawn(py_bridge::scoped_request_context(context, async move {
                         if let Err(error) = handle_connection(fut, session).await {
                             error!("WebSocket error: {error}");
                         }
@@ -450,7 +452,6 @@ async fn handle_error(
         }
         let handler = route
             .event_loop
-            .server()
             .exception_handlers()
             .and_then(|registry| find_handler(py, registry.bind(py), &error));
         let Some(handler) = handler else {
@@ -765,7 +766,7 @@ fn build_scope(
     scope.set_item(intern!(py, "path_params"), path_params)?;
     scope.set_item(intern!(py, "app"), &route.app)?;
     scope.set_item(intern!(py, "route"), &route.route)?;
-    if let Some(state) = route.event_loop.server().lifespan_state(py) {
+    if let Some(state) = route.event_loop.lifespan_state(py) {
         scope.set_item(intern!(py, "state"), request_state(state.bind(py))?)?;
     }
     scope.set_item(intern!(py, "client"), input.client())?;

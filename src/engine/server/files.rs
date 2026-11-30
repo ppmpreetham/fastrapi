@@ -13,7 +13,7 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_http::response_api::content_type;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};

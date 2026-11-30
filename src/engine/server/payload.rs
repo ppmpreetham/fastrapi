@@ -12,7 +12,7 @@ use fastrapi_core::body::{BodyField, BodyPayload, FormText, UploadedFile};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::form::MISSING_BOUNDARY;
 use fastrapi_routing::dependencies::DependencyNode;
-use fastrapi_routing::route::ParsedParameter;
+use fastrapi_routing::params::ParsedParameter;
 use fastrapi_routing::route::RouteHandler;
 use futures_util::StreamExt;
 use http_body_util::LengthLimitError;

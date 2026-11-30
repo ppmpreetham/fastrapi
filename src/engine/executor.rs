@@ -20,7 +20,7 @@ use fastrapi_routing::dependencies::{
 };
 use fastrapi_routing::request_data::Rejection;
 use fastrapi_routing::route::{ExecutionMode, RouteHandler};
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
@@ -93,16 +93,15 @@ pub(crate) fn build_request_input_from_parts<'a>(
         _ = path_params.set(path_params_vec);
     }
 
-    RequestInput {
-        path_params,
-        ..RequestInput::new(
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            &parts.extensions,
-            Some(server),
-        )
-    }
+    let mut input = RequestInput::new(
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        &parts.extensions,
+        Some(server),
+    );
+    input.path_params = path_params;
+    input
 }
 
 /// The request input of a route that runs dependencies: its dependencies read their body fields from it.
@@ -114,18 +113,17 @@ pub(crate) fn dependency_request_input<'a>(
     payload: Option<&'a BodyPayload>,
     server: EventLoop,
 ) -> RequestInput<'a> {
-    RequestInput {
-        body: BodyView {
-            payload,
-            rules: handler.payload.body,
-        },
-        ..build_request_input_from_parts(
-            parts,
-            param_ranges,
-            &handler.payload.path_param_names,
-            server,
-        )
-    }
+    let mut input = build_request_input_from_parts(
+        parts,
+        param_ranges,
+        &handler.payload.path_param_names,
+        server,
+    );
+    input.body = BodyView {
+        payload,
+        rules: handler.payload.body,
+    };
+    input
 }
 
 #[inline(always)]
@@ -136,13 +134,7 @@ fn request_kwargs(
     payload: Option<&BodyPayload>,
 ) -> Result<CallArgs, Rejection> {
     let mut kwargs = CallArgs::new();
-    fastrapi_routing::request_data::apply_request_data(
-        py,
-        handler,
-        request_input,
-        payload,
-        &mut kwargs,
-    )?;
+    handler.apply_request_data(py, request_input, payload, &mut kwargs)?;
     Ok(kwargs)
 }
 

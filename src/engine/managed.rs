@@ -19,7 +19,7 @@ use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_routing::dependencies::{self, ExitStacks, RequestPlan};
 use fastrapi_routing::route::RouteHandler;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::intern;
 use pyo3::prelude::*;

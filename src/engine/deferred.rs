@@ -8,7 +8,8 @@ use fastrapi_routing::dependencies::{
     TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
 };
 use fastrapi_runtime::blocking;
-use fastrapi_runtime::py_bridge::{self, EventLoop};
+use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::server_state::EventLoop;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::intern;
 use pyo3::prelude::*;

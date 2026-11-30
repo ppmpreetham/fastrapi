@@ -8,7 +8,7 @@ use fastrapi_http::exceptions::{
 };
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_pyutil::errors::exc_info;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use pyo3::intern;
 use pyo3::prelude::*;
 use tracing::error;

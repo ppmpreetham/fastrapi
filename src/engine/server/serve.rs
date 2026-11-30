@@ -25,8 +25,7 @@ use pyo3::types::PyList;
 use std::path::PathBuf;
 use tracing::{error, info};
 
-use fastrapi_runtime::py_bridge::{self, EventLoop};
-use fastrapi_runtime::server_state::set_server_loop;
+use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use std::env::var;
 use std::io;
@@ -163,16 +162,11 @@ pub(crate) struct PreparedApp {
 }
 
 pub(crate) fn prepare_app(py: Python<'_>, app: &Py<FastrAPI>) -> PyResult<PreparedApp> {
-    py_bridge::init_with_fastrapi_runtime();
-    let event_loop = start_background_asyncio_loop(py)?;
+    let event_loop = start_background_asyncio_loop(py, app)?;
     build_app(py, app, event_loop).inspect_err(|_| stop_background_asyncio_loop(py, event_loop))
 }
 
 fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyResult<PreparedApp> {
-    set_server_loop(event_loop);
-    event_loop
-        .server()
-        .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
     let app_bound = app.bind(py);
     app_bound.borrow_mut().apply_router_mounts(py)?;
     let openapi = served_openapi(py, app_bound);

@@ -55,7 +55,8 @@ use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
 use fastrapi_http::request_input::{AsgiMount, HostPathParams, RequestInput};
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_routing::route::{ExecutionMode, RouteEntry, RouteHandler, WebSocketEntry};
-use fastrapi_runtime::py_bridge::{self, EventLoop};
+use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::server_state::EventLoop;
 use metrics::SharedString;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -75,7 +76,6 @@ pub(crate) fn build_router(
     {
         app_state
             .event_loop
-            .server()
             .set_exception_handlers(dict.clone().unbind());
         invalidate_handler_cache();
         _ = app_state
@@ -411,10 +411,10 @@ fn sub_app_router(
 ) -> PyResult<Router> {
     let bound = app.bind(py);
     bound.borrow_mut().apply_router_mounts(py)?;
-    let event_loop = parent.event_loop.sibling(py);
-    event_loop
-        .server()
-        .set_app(app.clone_ref(py).into_any(), app.borrow(py).debug);
+    let debug = app.borrow(py).debug;
+    let event_loop = parent
+        .event_loop
+        .sibling(py, app.clone_ref(py).into_any(), debug);
     let openapi = served_openapi(py, bound);
     let config = bound.borrow();
     let mut state = AppState::of(py, event_loop, app, &config);
