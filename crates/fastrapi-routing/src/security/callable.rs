@@ -7,8 +7,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
 
+use super::credentials::{HTTPAuthorizationCredentials, HTTPBasicCredentials};
 use super::utils::split_authorization;
-use crate::security::{HTTPAuthorizationCredentials, HTTPBasicCredentials};
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::GeneralPurpose;

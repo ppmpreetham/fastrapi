@@ -6,17 +6,18 @@ pub mod forms;
 pub mod utils;
 
 mod apikey;
+mod credentials;
 mod http;
+mod models;
 mod oauth2;
 mod scheme;
 mod scopes;
 mod settings;
 
 pub use apikey::{APIKeyCookie, APIKeyHeader, APIKeyQuery};
+pub use credentials::{HTTPAuthorizationCredentials, HTTPBasicCredentials};
 pub use forms::{OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict};
-pub use http::{
-    HTTPAuthorizationCredentials, HTTPBasic, HTTPBasicCredentials, HTTPBearer, HTTPDigest,
-};
+pub use http::{HTTPBasic, HTTPBearer, HTTPDigest};
 pub use oauth2::{OAuth2, OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OpenIdConnect};
 pub use scheme::{SchemeSpec, describe_scheme};
 pub use scopes::PySecurityScopes;

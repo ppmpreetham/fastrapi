@@ -6,7 +6,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple};
 
-use super::{Settings, callable, scheme};
+use super::{Settings, callable, models};
 use crate::macros::security_settings;
 
 /// This is the base class for OAuth2 authentication, an instance of it would be used
@@ -66,7 +66,7 @@ impl OAuth2 {
     #[getter]
     fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let settings = Self::settings(slf, "model")?;
-        scheme::oauth2_model(
+        models::oauth2_model(
             settings.flows.bind(slf.py()),
             settings.description.as_deref(),
         )
@@ -154,7 +154,7 @@ impl OAuth2PasswordBearer {
     #[getter]
     fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let settings = Self::settings(slf, "model")?;
-        let flows = scheme::oauth2_flow(
+        let flows = models::oauth2_flow(
             slf.py(),
             "password",
             &[
@@ -163,7 +163,7 @@ impl OAuth2PasswordBearer {
             ],
             settings.scopes.as_ref(),
         )?;
-        scheme::oauth2_model(&flows, settings.description.as_deref())
+        models::oauth2_model(&flows, settings.description.as_deref())
     }
 }
 
@@ -261,7 +261,7 @@ impl OAuth2AuthorizationCodeBearer {
     #[getter]
     fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let settings = Self::settings(slf, "model")?;
-        let flows = scheme::oauth2_flow(
+        let flows = models::oauth2_flow(
             slf.py(),
             "authorizationCode",
             &[
@@ -271,7 +271,7 @@ impl OAuth2AuthorizationCodeBearer {
             ],
             settings.scopes.as_ref(),
         )?;
-        scheme::oauth2_model(&flows, settings.description.as_deref())
+        models::oauth2_model(&flows, settings.description.as_deref())
     }
 }
 
@@ -379,7 +379,7 @@ impl OpenIdConnect {
     #[getter]
     fn model<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let settings = Self::settings(slf, "model")?;
-        scheme::openid_model(
+        models::openid_model(
             slf.py(),
             &settings.openid_connect_url,
             settings.description.as_deref(),
