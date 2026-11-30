@@ -1,150 +1,27 @@
 //! Data types that describe a route after the analysis.
-//! These types hold the parsed parameters, the validators, the execution plan, and the route entries for HTTP and WebSocket routes.
+//! These types hold the execution plan, the payload, and the validators of a route, and the route entries for HTTP and WebSocket routes.
+//! A route handler also reads the request data of its endpoint.
 
 use crate::annotations::{ConnectionKind, connection_kind};
 use crate::dependencies::{
     DependencyNode, InjectionType, OverrideCache, dependency_body_fields, is_response_annotation,
 };
-use crate::kernel_params::ParamKernel;
-use crate::kernel_validation::KernelFastPath;
-use crate::params;
-use fastrapi_core::body::BodyRules;
+use crate::params::{self, ParsedParameter, PydanticValidator, embeds_body_fields};
+use crate::request_data::{Errors, Rejection, apply_body, received_body, request_param_value};
+use fastrapi_core::body::{BodyPayload, BodyRules};
 use fastrapi_core::method::HttpMethod;
-use fastrapi_core::params::{ParameterConstraints, ParameterSource};
 use fastrapi_core::security::RouteSecurityRequirement;
+use fastrapi_http::request::create_py_request;
+use fastrapi_http::request_input::RequestInput;
 use fastrapi_http::response_type::ResponseFormatter;
 use fastrapi_http::responses::PyResponse;
-use fastrapi_pyutil::call::{ArgName, CallLayout};
+use fastrapi_pyutil::call::{ArgName, CallArgs, CallLayout};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastKind {
-    Str,
-    Int,
-    Float,
-    Bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EmptyDefault {
-    List,
-    Dict,
-    Set,
-}
-
-#[derive(Clone, Debug)]
-pub struct ModelKey {
-    pub lookup: String,
-    pub alias: Py<PyString>,
-    pub sequence: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelPresence {
-    OwnKeys,
-    AnyKey,
-}
-
-/// Schema property names a form model renames to its request names in `OpenAPI`.
-pub type SchemaAliases = Box<[(String, Box<[String]>)]>;
-
-#[derive(Debug)]
-pub struct ParamModel {
-    pub annotation: Py<PyAny>,
-    pub keys: Box<[ModelKey]>,
-    pub presence: Option<ModelPresence>,
-    pub union: bool,
-    pub schema_aliases: Option<SchemaAliases>,
-}
-
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Parsed parameter tracks multiple boolean validation and extraction flags"
-)]
-#[derive(Clone, Debug)]
-pub struct ParsedParameter {
-    pub name: String,
-    pub name_py: ArgName,
-    pub external_name: String,
-    pub alias_choices: Option<Box<[(String, Py<PyString>)]>>,
-    pub alias_py: Py<PyString>,
-    pub header_name: Option<axum::http::HeaderName>,
-    pub source: ParameterSource,
-    pub annotation: Option<Py<PyAny>>,
-    pub default_value: Option<Py<PyAny>>,
-    pub make_default: Option<Py<PyAny>>,
-    pub has_default: bool,
-    pub required: bool,
-    pub is_list: bool,
-    pub description: Option<String>,
-    pub constraints: ParameterConstraints,
-    pub param_object: Option<Py<PyAny>>,
-    pub is_pydantic_model: bool,
-    pub model: Option<Arc<ParamModel>>,
-    pub loc_renames: Option<Py<PyAny>>,
-    pub is_file: bool,
-    pub is_form: bool,
-    pub read_bytes: bool,
-    pub embed: bool,
-    pub fast: Option<FastKind>,
-    pub fast_list: Option<FastKind>,
-    pub fast_pattern: Option<regex::Regex>,
-    pub empty_default: Option<EmptyDefault>,
-    pub kernel: Option<Arc<ParamKernel>>,
-    pub validate: Py<PyAny>,
-    pub validate_json: Option<Py<PyAny>>,
-    pub validator_index: Option<usize>,
-}
-
-impl ParsedParameter {
-    /// The model of a form parameter that is not embedded, as FastAPI's `_get_form_models`.
-    #[must_use]
-    pub fn form_model(&self) -> Option<&ParamModel> {
-        self.model
-            .as_deref()
-            .filter(|_| self.is_form && !self.embed)
-    }
-}
-
-/// Whether body fields go in an object with one key for each field, as FastAPI's `_should_embed_body_fields`.
-/// Two dependencies can declare the same field, so the fields count by name.
-#[must_use]
-pub fn embeds_body_fields(fields: &[&ParsedParameter]) -> bool {
-    let Some((first, rest)) = fields.split_first() else {
-        return false;
-    };
-    if rest.iter().any(|field| field.name != first.name) {
-        return true;
-    }
-    let first_model = first.form_model();
-    // dependencies can use the same parameter name for different form models.
-    if let Some(model) = first_model
-        && rest.iter().any(|field| {
-            field
-                .form_model()
-                .is_none_or(|other| !other.annotation.is(&model.annotation))
-        })
-    {
-        return true;
-    }
-    first.embed || (first.is_form && !first.is_pydantic_model && first_model.is_none())
-}
-
-#[derive(Clone)]
-pub struct PydanticValidator {
-    pub name: String,
-    pub model_class: Py<PyAny>,
-    pub kernel: OnceLock<Option<Arc<KernelFastPath>>>,
-    pub validate_json: Option<Py<PyAny>>,
-    pub validate_python: Py<PyAny>,
-    pub core_validator: Option<Py<PyAny>>,
-    pub validate_json_method: Option<Py<PyAny>>,
-}
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -381,6 +258,65 @@ pub enum ExecutionMode {
 }
 
 impl RouteHandler {
+    /// Sets the keyword arguments of the endpoint from the request: the `Request` parameter, the
+    /// path, query, header, and cookie parameters, and the body fields. When a value is not valid,
+    /// it rejects the request with all the validation errors.
+    pub fn apply_request_data(
+        &self,
+        py: Python<'_>,
+        request_input: &RequestInput<'_>,
+        payload: Option<&BodyPayload>,
+        kwargs: &mut CallArgs,
+    ) -> Result<(), Rejection> {
+        let spec = &self.payload;
+        if spec.has_multiple_query_params {
+            request_input.get_all_query_params();
+        }
+
+        if let Some(name) = &spec.request_param {
+            let request = create_py_request(py, request_input, payload.map(|p| p.raw().clone()))?;
+            if let Some(connection) = &spec.connection_param {
+                kwargs.set(py, connection, request.bind(py))?;
+            }
+            kwargs.set(py, name, request)?;
+        }
+
+        let mut errors = Errors::new(py);
+        for &index in &spec.request_param_indices {
+            let param = &spec.parsed_params[index];
+            if let Some(value) = request_param_value(py, param, request_input, &mut errors)? {
+                kwargs.set(py, &param.name_py, value)?;
+            }
+        }
+
+        let body_params: SmallVec<[&ParsedParameter; 4]> = spec
+            .body_param_indices
+            .iter()
+            .map(|&index| &spec.parsed_params[index])
+            .collect();
+        if !body_params.is_empty() {
+            apply_body(
+                py,
+                &body_params,
+                spec.body,
+                &self.validation.param_validators,
+                payload,
+                request_input.headers,
+                kwargs,
+                &mut errors,
+            )?;
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let body = || received_body(py, spec.body, payload, request_input.headers);
+        if spec.dependencies.is_empty() && !self.execution.operation_spans {
+            Err(errors.reject(request_input, body))
+        } else {
+            Err(Rejection::Python(errors.into_error(body)))
+        }
+    }
+
     pub fn assign_execution_mode(&mut self) {
         self.payload.needs_body = !self.payload.body_param_indices.is_empty()
             || self.payload.dependency_reads_body

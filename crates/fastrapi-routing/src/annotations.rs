@@ -1,14 +1,13 @@
 //! Helpers that examine Python type annotations.
-//! The functions get the members of a union and remove `Optional`.
+//! The functions get the members of a union, remove `Optional` and `Annotated`, and find the connection type.
 
-use crate::params;
 use fastrapi_http::request::{PyHTTPConnection, PyRequest};
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::lazy::LazyPyAttr;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyModule, PyTuple, PyType};
-use pyo3::{Bound, Py, intern};
+use pyo3::types::{PyAny, PyTuple, PyType};
+use pyo3::{Bound, intern};
 
 pub fn union_args<'py>(
     py: Python<'py>,
@@ -65,7 +64,7 @@ pub(crate) fn connection_kind(
     py: Python<'_>,
     annotation: &Bound<'_, PyAny>,
 ) -> Option<ConnectionKind> {
-    let annotation = params::base_annotation(annotation);
+    let annotation = base_annotation(annotation);
     let class = annotation.cast::<PyType>().ok()?;
     let subclass_of = |base: &LazyPyAttr| {
         base.get(py)
@@ -82,6 +81,18 @@ pub(crate) fn connection_kind(
     .then_some(ConnectionKind::HttpConnection)
 }
 
+/// The type in `Annotated[T, ...]`, or the annotation itself.
+#[must_use]
+pub fn base_annotation<'py>(annotation: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+    if annotation.hasattr("__metadata__").unwrap_or(false)
+        && let Ok(args) = annotation.getattr("__args__")
+        && let Ok(first) = args.get_item(0)
+    {
+        return first;
+    }
+    annotation.clone()
+}
+
 #[must_use]
 pub fn strip_optional<'py>(
     py: Python<'py>,
@@ -93,10 +104,4 @@ pub fn strip_optional<'py>(
         return members.into_iter().next();
     }
     None
-}
-
-pub fn load_module(py: Python<'_>, module: &str, class_name: &str) -> PyResult<Py<PyAny>> {
-    let module = PyModule::import(py, module)?;
-    let cls = module.getattr(class_name)?;
-    Ok(cls.into())
 }

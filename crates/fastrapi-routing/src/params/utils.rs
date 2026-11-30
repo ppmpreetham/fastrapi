@@ -1,7 +1,7 @@
 //! Helpers that examine parameter annotations and markers.
 //! The functions find `Annotated` markers, the base type of an annotation, and the element type of a list.
 
-use crate::annotations::strip_optional;
+use crate::annotations::{base_annotation, strip_optional};
 use crate::params::PyDepends;
 use crate::params::module::params_module;
 use crate::security::PySecurityScopes;
@@ -34,17 +34,6 @@ pub fn injected_source(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> Option<
         .get(py)
         .is_ok_and(|base| class.is_subclass(base).unwrap_or(false))
         .then_some(ParameterSource::BackgroundTasks)
-}
-
-#[must_use]
-pub fn base_annotation<'py>(annotation: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
-    if annotation.hasattr("__metadata__").unwrap_or(false)
-        && let Ok(args) = annotation.getattr("__args__")
-        && let Ok(first) = args.get_item(0)
-    {
-        return first;
-    }
-    annotation.clone()
 }
 
 #[must_use]

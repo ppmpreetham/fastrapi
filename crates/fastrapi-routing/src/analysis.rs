@@ -5,8 +5,10 @@
 use super::pydantic::is_pydantic_model;
 use crate::annotations::{ConnectionKind, connection_kind};
 use crate::dependencies::{self, DependencyNode};
+use crate::kernel_validation::ModelKernel;
 use crate::params;
-use crate::route::{ParsedParameter, PydanticValidator, WebSocketInjections};
+use crate::params::{ParsedParameter, PydanticValidator};
+use crate::route::WebSocketInjections;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::response_type::ResponseType;
 use fastrapi_http::responses::{
@@ -18,7 +20,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyString, PyTuple};
 use pyo3::{Bound, Py, intern};
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 pub struct ParsedRouteMetadata {
     pub param_validators: Vec<PydanticValidator>,
@@ -270,7 +271,7 @@ pub fn parse_route_metadata(
                     param_validators.push(PydanticValidator {
                         name: parsed_param.name.clone(),
                         model_class: ann.clone_ref(py),
-                        kernel: OnceLock::new(),
+                        kernel: ModelKernel::default(),
                         validate_json,
                         validate_python,
                         core_validator,

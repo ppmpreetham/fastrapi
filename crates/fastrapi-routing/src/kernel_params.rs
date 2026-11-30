@@ -1,11 +1,11 @@
-use crate::kernel_validation::value_to_py;
+use crate::kernel_values::{plain_json, value_to_py};
 use pydantic_core_kernel::json::serde_to_value;
 use pydantic_core_kernel::{CompiledSchema, CoreSchema, Int, Value};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
-use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
-use serde_json::{Map, Number, Value as Json};
+use pyo3::types::{PyAny, PyDict, PyList, PySet, PyString};
+use serde_json::{Map, Value as Json};
 use simd_json::{OwnedValue, StaticNode};
 
 const IGNORED: [&str; 3] = ["metadata", "ref", "serialization"];
@@ -46,38 +46,6 @@ impl std::fmt::Debug for ParamKernel {
             .field("shape", &self.shape)
             .finish_non_exhaustive()
     }
-}
-
-pub(crate) fn plain_json(obj: &Bound<'_, PyAny>) -> Option<Json> {
-    if obj.is_none() {
-        return Some(Json::Null);
-    }
-    if let Ok(flag) = obj.cast::<PyBool>() {
-        return Some(flag.is_true().into());
-    }
-    if let Ok(number) = obj.cast::<PyInt>() {
-        return number
-            .extract::<i64>()
-            .map(Into::into)
-            .or_else(|_| number.extract::<u64>().map(Into::into))
-            .ok();
-    }
-    if let Ok(number) = obj.cast::<PyFloat>() {
-        return Number::from_f64(number.value()).map(Json::Number);
-    }
-    if let Ok(text) = obj.cast::<PyString>() {
-        return Some(text.to_str().ok()?.into());
-    }
-    let items = obj
-        .cast::<PyList>()
-        .map(|list| list.iter().collect::<Vec<_>>())
-        .or_else(|_| obj.cast::<PyTuple>().map(|tuple| tuple.iter().collect()))
-        .ok()?;
-    items
-        .iter()
-        .map(plain_json)
-        .collect::<Option<_>>()
-        .map(Json::Array)
 }
 
 fn allowed(kind: &str) -> Option<&'static [&'static str]> {

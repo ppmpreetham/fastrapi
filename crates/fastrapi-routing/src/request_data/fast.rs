@@ -1,6 +1,6 @@
 //! The fast conversion of raw text values into Python scalars, without a validator call.
 
-use crate::route::{FastKind, ParsedParameter};
+use crate::params::{FastKind, ParsedParameter};
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyFloat, PyList, PyString};

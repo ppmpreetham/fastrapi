@@ -7,7 +7,7 @@ use super::node::DependencyNode;
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;

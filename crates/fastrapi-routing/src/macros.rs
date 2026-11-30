@@ -134,7 +134,7 @@ macro_rules! define_api_key_security {
                 slf: &pyo3::Bound<'py, Self>,
             ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyAny>> {
                 let settings = Self::settings(slf, "model")?;
-                $crate::security::scheme::api_key_model(
+                $crate::security::models::api_key_model(
                     slf.py(),
                     stringify!($source),
                     &settings.name,
@@ -168,4 +168,58 @@ macro_rules! http_challenge {
     )+};
 }
 
-pub(crate) use {define_api_key_security, http_challenge, security_settings, try_scheme};
+/// Adds the pydantic-like methods of FastAPI's credential models to a credential class with two string fields:
+/// `model_dump`, `model_dump_json`, `model_validate`, and `model_copy`.
+macro_rules! credentials_model {
+    ($ty:ident, $first:ident, $second:ident) => {
+        impl $ty {
+            const fn fields(&self) -> [(&'static str, &str); 2] {
+                [
+                    (stringify!($first), self.$first.as_str()),
+                    (stringify!($second), self.$second.as_str()),
+                ]
+            }
+        }
+
+        #[pyo3::pymethods]
+        impl $ty {
+            #[pyo3(signature = (*, include=None, exclude=None, **_options))]
+            fn model_dump<'py>(
+                &self,
+                py: pyo3::Python<'py>,
+                include: Option<&pyo3::Bound<'py, pyo3::PyAny>>,
+                exclude: Option<&pyo3::Bound<'py, pyo3::PyAny>>,
+                _options: Option<&pyo3::Bound<'py, pyo3::types::PyDict>>,
+            ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
+                $crate::security::credentials::credentials_dump(py, self.fields(), include, exclude)
+            }
+
+            #[pyo3(signature = (**_options))]
+            fn model_dump_json(
+                &self,
+                _options: Option<&pyo3::Bound<'_, pyo3::types::PyDict>>,
+            ) -> String {
+                $crate::security::credentials::credentials_json(self.fields())
+            }
+
+            #[classmethod]
+            fn model_validate<'py>(
+                cls: &pyo3::Bound<'py, pyo3::types::PyType>,
+                value: &pyo3::Bound<'py, pyo3::PyAny>,
+            ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
+                if value.is_instance(cls)? {
+                    return Ok(value.clone());
+                }
+                cls.call((), Some(value.cast::<pyo3::types::PyDict>()?))
+            }
+
+            fn model_copy(&self) -> Self {
+                self.clone()
+            }
+        }
+    };
+}
+
+pub(crate) use {
+    credentials_model, define_api_key_security, http_challenge, security_settings, try_scheme,
+};

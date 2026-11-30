@@ -23,9 +23,7 @@ mod teardown;
 pub use async_exec::{execute_dependencies, offload_sync};
 pub use exit_stack::{ExitStacks, execute_request_dependencies};
 pub use invoke::{ResolvedDependencies, ResolvedDependency, ResultRegistry};
-pub use node::{
-    BodyFields, CacheKey, DependencyNode, DependencyScope, InjectionType, dependency_body_fields,
-};
+pub use node::{CacheKey, DependencyNode, DependencyScope, InjectionType, dependency_body_fields};
 pub use overrides::{OverrideCache, OverridePlan, RequestPlan, request_plan};
 pub(crate) use plan::is_response_annotation;
 pub use plan::{

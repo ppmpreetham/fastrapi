@@ -20,6 +20,7 @@ pub mod annotations;
 pub mod dependencies;
 pub mod kernel_params;
 pub mod kernel_validation;
+mod kernel_values;
 mod macros;
 pub mod model_plan;
 pub mod params;

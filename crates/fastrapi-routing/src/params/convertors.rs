@@ -2,7 +2,7 @@
 //! FastAPI validates it: `{x:int}` gives an `int`, `{x:float}` a `float` and `{x:uuid}` a `UUID`.
 
 use super::module::params_module;
-use crate::route::ParsedParameter;
+use super::parsed::ParsedParameter;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};
 use pyo3::intern;

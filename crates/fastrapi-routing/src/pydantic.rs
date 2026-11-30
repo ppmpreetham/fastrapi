@@ -1,7 +1,6 @@
 //! Integration with pydantic models.
 //! This module finds pydantic models and validates Python data and JSON data with them.
 
-use super::annotations::load_module;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule, PyType};
 use pyo3::{Bound, Py, intern};
@@ -29,6 +28,12 @@ pub fn is_pydantic_model(py: Python<'_>, type_hint: &Bound<'_, PyAny>) -> bool {
         .iter()
         .any(|&attr| type_obj.hasattr(attr).unwrap_or(false))
         || get_base_model(py).is_ok_and(|base| type_obj.is_subclass(base).unwrap_or(false))
+}
+
+fn load_module(py: Python<'_>, module: &str, class_name: &str) -> PyResult<Py<PyAny>> {
+    let module = PyModule::import(py, module)?;
+    let cls = module.getattr(class_name)?;
+    Ok(cls.into())
 }
 
 #[pyfunction]

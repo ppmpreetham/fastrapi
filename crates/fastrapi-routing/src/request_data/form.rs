@@ -3,7 +3,7 @@
 use super::errors::{Errors, Loc};
 use super::fast::{fast_value, fast_values};
 use super::params::{choose, is_model_key, model_dict, resolve};
-use crate::route::{ModelPresence, ParamModel, ParsedParameter};
+use crate::params::{ModelPresence, ParamModel, ParsedParameter};
 use ahash::AHashMap;
 use fastrapi_core::body::{BodyField, BodyPayload, FormText};
 use fastrapi_http::upload_file::PyUploadFile;

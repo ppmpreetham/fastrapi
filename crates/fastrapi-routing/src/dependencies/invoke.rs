@@ -2,7 +2,7 @@
 //! This module builds the arguments of a dependency call, calls it and keeps its value.
 
 use super::node::{DependencyNode, InjectionType};
-use crate::request_data::{Errors, apply_dependency_body, request_param_value};
+use crate::request_data::{Errors, request_param_value};
 use crate::security::PySecurityScopes;
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_pyutil::call::{ArgName, CallArgs};
@@ -79,7 +79,7 @@ pub(super) fn dependency_args(
                 }
             }
             InjectionType::Body(fields) => {
-                apply_dependency_body(py, fields, request_input, &mut final_kwargs, &mut errors)?;
+                fields.apply(py, request_input, &mut final_kwargs, &mut errors)?;
             }
             InjectionType::Request => {
                 if let Some(req) = request {

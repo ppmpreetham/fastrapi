@@ -1,7 +1,8 @@
 //! The model of a dependency plan.
 //! A plan has one node for each dependency call, and the cache key says when two calls are the same node.
 
-use crate::route::ParsedParameter;
+use crate::params::ParsedParameter;
+use crate::request_data::BodyFields;
 use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -59,14 +60,6 @@ impl CacheKey {
     }
 }
 
-/// The body fields that one dependency declares. The route reads them from its one request body.
-#[derive(Clone, Debug)]
-pub struct BodyFields {
-    pub params: Box<[ParsedParameter]>,
-    /// whether these fields alone go in an object, as FastAPI's `_should_embed_body_fields` of one dependency.
-    pub embed: bool,
-}
-
 #[derive(Clone, Debug)]
 pub enum InjectionType {
     Dependency(usize),
@@ -113,9 +106,9 @@ impl DependencyNode {
         self.injection_plan
             .iter()
             .flat_map(|(_, injection)| match injection {
-                InjectionType::Parameter(param) => slice::from_ref(param.as_ref()),
-                InjectionType::Body(fields) => &fields.params[..],
-                _ => &[],
+                InjectionType::Parameter(param) => slice::from_ref(param.as_ref()).iter(),
+                InjectionType::Body(fields) => fields.iter(),
+                _ => [].iter(),
             })
     }
 
@@ -175,11 +168,7 @@ fn collect_body_fields<'a>(
         return;
     }
     let node = &plan[index];
-    fields.extend(
-        node.body_fields()
-            .into_iter()
-            .flat_map(|body| body.params.iter()),
-    );
+    fields.extend(node.body_fields().into_iter().flat_map(BodyFields::iter));
     for (_, injection) in &node.injection_plan {
         if let InjectionType::Dependency(child) = injection {
             collect_body_fields(plan, *child, seen, fields);

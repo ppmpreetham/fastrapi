@@ -1,14 +1,12 @@
 //! The values of the JSON body parameters, and the selection of the body kind.
 
-use super::errors::{ErrorItem, Errors, Loc};
+use super::errors::{Errors, Loc};
 use super::fast::fast_json;
 use super::form::{apply_form_body, form_dict, form_fields};
 use super::params::{choose, resolve};
-use crate::dependencies::BodyFields;
-use crate::kernel_validation::{KernelOutcome, maybe_validate_with_kernel};
-use crate::params::json_error;
+use crate::kernel_validation::KernelOutcome;
+use crate::params::{ParsedParameter, PydanticValidator, embeds_body_fields, json_error};
 use crate::pydantic::parse_json;
-use crate::route::{ParsedParameter, PydanticValidator, RouteHandler};
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
 use fastrapi_core::body::{BodyPayload, BodyRules};
@@ -19,6 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict};
 use simd_json::prelude::ValueAsObject;
 use smallvec::SmallVec;
+use std::slice;
 
 fn is_json_content_type(headers: &HeaderMap, strict: bool) -> bool {
     let Some(value) = headers
@@ -90,15 +89,13 @@ fn single_json_body<'py>(
     let kernel = param
         .validator_index
         .and_then(|index| validators.get(index))
-        .and_then(|validator| maybe_validate_with_kernel(py, validator, raw));
+        .and_then(|validator| validator.validate_with_kernel(py, raw));
     match kernel {
         Some(KernelOutcome::Valid(value)) => return Ok(Some(value.into_bound(py))),
         Some(KernelOutcome::Invalid(details))
             if details.iter().all(|detail| detail.loc.len() > 1) =>
         {
-            errors
-                .items
-                .extend(details.into_iter().map(ErrorItem::Kernel));
+            errors.extend_kernel(details);
             return Ok(None);
         }
         _ => {}
@@ -212,7 +209,8 @@ fn apply_json_body<'py>(
     Ok(())
 }
 
-pub(super) fn received_body<'py>(
+/// The request body as FastAPI gives it in a validation error: the form, the JSON document, or the bytes.
+pub fn received_body<'py>(
     py: Python<'py>,
     rules: BodyRules,
     payload: Option<&BodyPayload>,
@@ -230,72 +228,83 @@ pub(super) fn received_body<'py>(
     })
 }
 
-pub(super) fn apply_body<'py>(
-    py: Python<'py>,
-    handler: &RouteHandler,
-    payload: Option<&BodyPayload>,
-    headers: &HeaderMap,
-    kwargs: &mut CallArgs,
-    errors: &mut Errors<'py>,
-) -> PyResult<()> {
-    let params: SmallVec<[&ParsedParameter; 4]> = handler
-        .payload
-        .body_param_indices
-        .iter()
-        .map(|&index| &handler.payload.parsed_params[index])
-        .collect();
-    if params.is_empty() {
-        return Ok(());
+/// The body fields that one dependency declares. The route reads them from its one request body.
+#[derive(Clone, Debug)]
+pub struct BodyFields {
+    params: Box<[ParsedParameter]>,
+    /// whether these fields alone go in an object, as FastAPI's `_should_embed_body_fields` of one dependency.
+    embed: bool,
+}
+
+impl BodyFields {
+    /// The body fields of one dependency, embedded as FastAPI embeds them.
+    #[must_use]
+    pub fn new(params: Vec<ParsedParameter>) -> Self {
+        let embed = embeds_body_fields(&params.iter().collect::<SmallVec<[_; 4]>>());
+        Self {
+            params: params.into_boxed_slice(),
+            embed,
+        }
     }
-    let reader = BodyReader {
-        rules: handler.payload.body,
-        validators: &handler.validation.param_validators,
-    };
-    read_body(py, &params, reader, payload, headers, kwargs, errors)
-}
 
-/// Sets the values of the body fields of a dependency, read from the one request body with the rules of its route.
-/// Like FastAPI's `request_body_to_args` for one dependency, the fields are also embedded when they alone need it.
-pub fn apply_dependency_body<'py>(
-    py: Python<'py>,
-    fields: &BodyFields,
-    input: &RequestInput<'_>,
-    kwargs: &mut CallArgs,
-    errors: &mut Errors<'py>,
-) -> PyResult<()> {
-    let view = input.body;
-    let reader = BodyReader {
-        rules: BodyRules {
-            embed: view.rules.embed || fields.embed,
+    /// The parameters of the body fields.
+    pub fn iter(&self) -> slice::Iter<'_, ParsedParameter> {
+        self.params.iter()
+    }
+
+    /// Sets the values of these fields, read from the one request body with the rules of its route.
+    /// Like FastAPI's `request_body_to_args` for one dependency, the fields are also embedded when they alone need it.
+    pub fn apply<'py>(
+        &self,
+        py: Python<'py>,
+        input: &RequestInput<'_>,
+        kwargs: &mut CallArgs,
+        errors: &mut Errors<'py>,
+    ) -> PyResult<()> {
+        let view = input.body;
+        let rules = BodyRules {
+            embed: view.rules.embed || self.embed,
             ..view.rules
-        },
-        validators: &[],
-    };
-    let params: SmallVec<[&ParsedParameter; 4]> = fields.params.iter().collect();
-    read_body(
-        py,
-        &params,
-        reader,
-        view.payload,
-        input.headers,
-        kwargs,
-        errors,
-    )
+        };
+        let params: SmallVec<[&ParsedParameter; 4]> = self.params.iter().collect();
+        apply_body(
+            py,
+            &params,
+            rules,
+            &[],
+            view.payload,
+            input.headers,
+            kwargs,
+            errors,
+        )
+    }
 }
 
-fn read_body<'py>(
+impl<'a> IntoIterator for &'a BodyFields {
+    type Item = &'a ParsedParameter;
+    type IntoIter = slice::Iter<'a, ParsedParameter>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Sets the values of the body fields `params`, read from the request body with `rules`.
+pub fn apply_body<'py>(
     py: Python<'py>,
     params: &[&ParsedParameter],
-    reader: BodyReader<'_>,
+    rules: BodyRules,
+    validators: &[PydanticValidator],
     payload: Option<&BodyPayload>,
     headers: &HeaderMap,
     kwargs: &mut CallArgs,
     errors: &mut Errors<'py>,
 ) -> PyResult<()> {
-    if reader.rules.form {
+    if rules.form {
         let fields = form_fields(payload);
-        return apply_form_body(py, reader.rules.embed, params, fields, kwargs, errors);
+        return apply_form_body(py, rules.embed, params, fields, kwargs, errors);
     }
-    let body = json_body(reader.rules, payload, headers);
+    let body = json_body(rules, payload, headers);
+    let reader = BodyReader { rules, validators };
     apply_json_body(py, reader, params, body, kwargs, errors)
 }

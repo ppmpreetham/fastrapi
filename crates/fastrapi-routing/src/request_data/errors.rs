@@ -1,8 +1,8 @@
 //! The validation errors of the request data, and the 422 response that they make.
 
 use crate::kernel_validation::kernel_error_object;
+use crate::params::ParsedParameter;
 use crate::params::errors_with_loc;
-use crate::route::ParsedParameter;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,6 @@ use fastrapi_http::exceptions::{
 use fastrapi_http::request_input::RequestInput;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::{write_json_string, write_py_json};
-use fastrapi_runtime::server_state::current_server;
 use pydantic_core_kernel::{ErrorDetail, LocItem};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
@@ -23,7 +22,7 @@ use smallvec::SmallVec;
 
 cached_py_import!(VALIDATION_ERROR, "pydantic_core", "ValidationError");
 
-pub(super) enum ErrorItem<'py> {
+enum ErrorItem<'py> {
     Missing {
         source: &'static str,
         alias: Option<Bound<'py, PyString>>,
@@ -67,7 +66,7 @@ impl ErrorItem<'_> {
 
 pub struct Errors<'py> {
     py: Python<'py>,
-    pub(super) items: SmallVec<[ErrorItem<'py>; 2]>,
+    items: SmallVec<[ErrorItem<'py>; 2]>,
 }
 
 impl<'py> Errors<'py> {
@@ -84,6 +83,12 @@ impl<'py> Errors<'py> {
             self.items.push(ErrorItem::Python(error?));
         }
         Ok(())
+    }
+
+    /// Adds the errors that the kernel validation of a body found.
+    pub(super) fn extend_kernel(&mut self, details: Vec<ErrorDetail>) {
+        self.items
+            .extend(details.into_iter().map(ErrorItem::Kernel));
     }
 
     pub(super) fn missing(&mut self, loc: Loc<'_>) {
@@ -230,9 +235,8 @@ impl<'py> Errors<'py> {
 
 fn has_validation_handler(py: Python<'_>, input: &RequestInput<'_>) -> bool {
     let Some(registry) = input
-        .server
-        .or_else(current_server)
-        .and_then(|server| server.server().exception_handlers())
+        .server()
+        .and_then(|server| server.exception_handlers())
     else {
         return false;
     };

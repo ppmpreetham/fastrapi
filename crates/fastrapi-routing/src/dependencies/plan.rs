@@ -2,11 +2,11 @@
 //! This module flattens the `Depends` and `Security` markers of a callable into nodes.
 //! It is the one owner of the cache key, the scope of a dependency and the security scopes of a node.
 
-use super::node::{BodyFields, CacheKey, DependencyNode, DependencyScope, InjectionType};
+use super::node::{CacheKey, DependencyNode, DependencyScope, InjectionType};
 use super::schemes::adapt_security_schemes;
-use crate::annotations::connection_kind;
-use crate::params;
-use crate::route::{ParsedParameter, embeds_body_fields};
+use crate::annotations::{base_annotation, connection_kind};
+use crate::params::{self, ParsedParameter};
+use crate::request_data::BodyFields;
 use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::PyDependencyScopeError;
@@ -488,7 +488,7 @@ fn marker_target<'py>(
     if params::is_inspect_empty(py, &annotation) {
         return TYPING_ANY.get(py).ok().cloned();
     }
-    Some(params::base_annotation(&annotation))
+    Some(base_annotation(&annotation))
 }
 
 /// The `scopes` of a `Security` marker. A marker without scopes gives an empty list.
@@ -581,14 +581,7 @@ fn build_injection_plan(
 /// The one injection of all the body fields of a node, named after its first field.
 fn body_injection(params: Vec<ParsedParameter>) -> Option<(String, InjectionType)> {
     let name = params.first()?.name.clone();
-    let embed = embeds_body_fields(&params.iter().collect::<SmallVec<[_; 4]>>());
-    Some((
-        name,
-        InjectionType::Body(Box::new(BodyFields {
-            params: params.into_boxed_slice(),
-            embed,
-        })),
-    ))
+    Some((name, InjectionType::Body(Box::new(BodyFields::new(params)))))
 }
 
 fn is_connection_annotation(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> bool {
@@ -596,7 +589,7 @@ fn is_connection_annotation(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> bo
 }
 
 pub(crate) fn is_response_annotation(py: Python<'_>, annotation: &Bound<'_, PyAny>) -> bool {
-    let annotation = params::base_annotation(annotation);
+    let annotation = base_annotation(annotation);
     let Ok(class) = annotation.cast::<PyType>() else {
         return false;
     };

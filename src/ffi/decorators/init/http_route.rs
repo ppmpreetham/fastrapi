@@ -20,9 +20,9 @@ use fastrapi_routing::analysis::{ParsedRouteMetadata, parse_route_metadata};
 use fastrapi_routing::dependencies::{
     OverrideCache, merge_dependencies, parse_external_dependencies,
 };
+use fastrapi_routing::params::PydanticValidator;
 use fastrapi_routing::route::{
-    ExecutionMode, ExecutionPlan, PayloadSpec, PydanticValidator, RouteEntry, RouteHandler,
-    ValidationRules,
+    ExecutionMode, ExecutionPlan, PayloadSpec, RouteEntry, RouteHandler, ValidationRules,
 };
 use parking_lot::Mutex;
 use pyo3::Bound;

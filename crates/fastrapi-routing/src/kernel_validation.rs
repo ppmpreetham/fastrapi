@@ -3,7 +3,6 @@
 //! The kernel applies the same validation rules as pydantic.
 //! Thus, the 422 responses are the same as the 422 responses from pydantic.
 
-use fastrapi_pyutil::json::cached_key;
 use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap;
@@ -16,15 +15,12 @@ use pydantic_core_kernel::{
     CoreSchema, DefinitionsBuilder, ErrorType, InputKind, SchemaResult, ValError, ValLineError,
     ValidationError, ValidationState, Value, build_validator,
 };
-use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString, PyTime,
-    PyTuple, PyTzInfo,
-};
+use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
 
+use crate::kernel_values::value_to_py;
 use crate::model_plan::ModelPlan;
-use crate::route::PydanticValidator;
 use pydantic_core_kernel::json::{parse_json, serde_to_value};
-use pydantic_core_kernel::{ErrorDetail, Int, LocItem};
+use pydantic_core_kernel::{ErrorDetail, LocItem};
 use serde_json::{Map, Number, Value as SerdeJsonValue};
 use std::env::var;
 use std::str::from_utf8;
@@ -37,7 +33,7 @@ fn enabled() -> bool {
     *ENABLED.get_or_init(|| !matches!(var(ENV_FLAG).as_deref(), Ok("0" | "false" | "False")))
 }
 
-pub struct KernelFastPath {
+struct KernelFastPath {
     validator: ParsedJsonValidator,
     core: CoreSchema,
     aliased: bool,
@@ -109,22 +105,38 @@ pub enum KernelOutcome {
     Invalid(Vec<ErrorDetail>),
 }
 
-pub fn maybe_validate_with_kernel(
-    py: Python<'_>,
-    validator: &PydanticValidator,
-    raw_payload: &[u8],
-) -> Option<KernelOutcome> {
-    let fast = fast_path(py, validator)?;
-    from_utf8(raw_payload).ok()?;
-    validate_body(py, fast, raw_payload)
-}
+/// The kernel fast path of one body model, compiled when the first request needs it.
+#[derive(Clone, Default)]
+pub struct ModelKernel(OnceLock<Option<Arc<KernelFastPath>>>);
 
-fn fast_path<'v>(py: Python<'_>, validator: &'v PydanticValidator) -> Option<&'v KernelFastPath> {
-    if let Some(resolved) = validator.kernel.get() {
-        return resolved.as_deref();
+impl ModelKernel {
+    /// Validates a JSON body against `model_class` with the kernel. It returns `None` when the
+    /// kernel cannot validate the model or the body, and pydantic must validate it.
+    #[inline]
+    pub fn validate(
+        &self,
+        py: Python<'_>,
+        model_class: &Py<PyAny>,
+        name: &str,
+        raw_payload: &[u8],
+    ) -> Option<KernelOutcome> {
+        let fast = self.fast_path(py, model_class, name)?;
+        from_utf8(raw_payload).ok()?;
+        validate_body(py, fast, raw_payload)
     }
-    let resolved = resolve_fast_path(validator.model_class.bind(py), &validator.name);
-    validator.kernel.get_or_init(|| resolved).as_deref()
+
+    fn fast_path(
+        &self,
+        py: Python<'_>,
+        model_class: &Py<PyAny>,
+        name: &str,
+    ) -> Option<&KernelFastPath> {
+        if let Some(resolved) = self.0.get() {
+            return resolved.as_deref();
+        }
+        let resolved = resolve_fast_path(model_class.bind(py), name);
+        self.0.get_or_init(|| resolved).as_deref()
+    }
 }
 
 fn resolve_fast_path(model_class: &Bound<'_, PyAny>, name: &str) -> Option<Arc<KernelFastPath>> {
@@ -462,97 +474,4 @@ pub fn kernel_error_object<'py>(
         error.set_item(pyo3::intern!(py, "ctx"), context)?;
     }
     Ok(error.into_any())
-}
-
-pub(crate) fn value_to_py(py: Python<'_>, value: &Value) -> Option<Py<PyAny>> {
-    Some(match value {
-        Value::Null => py.None(),
-        Value::Bool(b) => PyBool::new(py, *b).to_owned().unbind().into_any(),
-        Value::Int(i) => match i {
-            Int::I64(v) => PyInt::new(py, *v).unbind().into_any(),
-            Int::Big(big) => py
-                .import("builtins")
-                .ok()?
-                .call_method1(pyo3::intern!(py, "int"), (big.to_string(),))
-                .ok()?
-                .unbind(),
-        },
-        Value::Float(f) => PyFloat::new(py, *f).unbind().into_any(),
-        Value::Str(s) => PyString::new(py, s).unbind().into_any(),
-        Value::Bytes(b) => PyBytes::new(py, b).unbind().into_any(),
-        Value::Array(items) => {
-            let mut converted = Vec::with_capacity(items.len());
-            for item in items {
-                converted.push(value_to_py(py, item)?);
-            }
-            PyList::new(py, converted).ok()?.unbind().into_any()
-        }
-        Value::Object(entries) => {
-            let dict = PyDict::new(py);
-            for (key, item) in entries {
-                dict.set_item(cached_key(py, key), value_to_py(py, item)?)
-                    .ok()?;
-            }
-            dict.unbind().into_any()
-        }
-        Value::Date(d) => PyDate::new(py, i32::from(d.year), d.month, d.day)
-            .ok()?
-            .unbind()
-            .into_any(),
-        Value::DateTime(dt) => {
-            let tz = match dt.time.tz_offset {
-                None => None,
-                Some(offset) => Some(py_tz(py, offset)?),
-            };
-            PyDateTime::new(
-                py,
-                i32::from(dt.date.year),
-                dt.date.month,
-                dt.date.day,
-                dt.time.hour,
-                dt.time.minute,
-                dt.time.second,
-                dt.time.microsecond,
-                tz.as_ref(),
-            )
-            .ok()?
-            .unbind()
-            .into_any()
-        }
-        Value::Time(t) => {
-            let tz = match t.tz_offset {
-                None => None,
-                Some(offset) => Some(py_tz(py, offset)?),
-            };
-            PyTime::new(py, t.hour, t.minute, t.second, t.microsecond, tz.as_ref())
-                .ok()?
-                .unbind()
-                .into_any()
-        }
-        Value::Duration(d) => {
-            let sign = if d.positive { 1 } else { -1 };
-            PyDelta::new(
-                py,
-                sign * i32::try_from(d.day).ok()?,
-                sign * i32::try_from(d.second).ok()?,
-                sign * i32::try_from(d.microsecond).ok()?,
-                true,
-            )
-            .ok()?
-            .unbind()
-            .into_any()
-        }
-    })
-}
-
-fastrapi_pyutil::cached_py_import!(TZ_INFO, "pydantic_core", "TzInfo");
-
-fn py_tz(py: Python<'_>, offset_seconds: i32) -> Option<Bound<'_, PyTzInfo>> {
-    TZ_INFO
-        .get(py)
-        .ok()?
-        .call1((offset_seconds,))
-        .ok()?
-        .cast_into::<PyTzInfo>()
-        .ok()
 }

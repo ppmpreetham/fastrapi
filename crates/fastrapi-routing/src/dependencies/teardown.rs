@@ -2,8 +2,9 @@
 //! The teardowns run in reverse order, and each generator gets the exception in flight at its `yield`.
 
 use super::node::DependencyNode;
-use fastrapi_runtime::py_bridge::EventLoop;
-use fastrapi_runtime::{blocking, py_bridge, server_state};
+use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::PyTypeInfo;
 use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::intern;
@@ -167,14 +168,12 @@ async fn flush_sync_teardowns(batch: &mut Vec<Py<PyAny>>, unwind: &mut Unwind<'_
             let outcome = finish_sync_generator(py, generator.bind(py), unwind.in_flight());
             unwind.record(outcome);
         }
-        unwind.raised
+        unwind.finish()
     })
     .await;
-    match outcome {
-        Ok(Some(new)) => unwind.raised = Some(new),
-        Ok(None) => {}
-        Err(panicked) => unwind.raised = Some(PyRuntimeError::new_err(panicked.to_string())),
-    }
+    unwind.record(
+        outcome.unwrap_or_else(|panicked| Err(PyRuntimeError::new_err(panicked.to_string()))),
+    );
 }
 
 /// Resumes one sync generator at its `yield`, as `contextmanager.__exit__` does.
@@ -246,7 +245,7 @@ fn close_async_from_sync(
         Some(error) => generator.call_method1(intern!(py, "athrow"), (thrown(py, error),))?,
         None => generator.call_method0(intern!(py, "aclose"))?,
     };
-    let Some(event_loop) = server_state::current_server() else {
+    let Some(event_loop) = current_server() else {
         drop(coroutine.call_method0(intern!(py, "close")));
         return Err(PyRuntimeError::new_err(
             "async generator dependency could not be finished: no running event loop",
