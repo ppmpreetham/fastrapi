@@ -7,7 +7,7 @@ use super::parsed::{EmptyDefault, FastKind, ModelKey, ModelPresence, ParamModel,
 use super::utils::{assert_no_field_info, injected_source, is_inspect_empty};
 use crate::kernel_params::ParamKernel;
 use fastrapi_core::params::{ParameterConstraints, ParameterSource};
-use fastrapi_http::upload_file::PyUploadFile;
+use fastrapi_http::form::upload_file::PyUploadFile;
 use fastrapi_pyutil::call::ArgName;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyString, PyTuple};

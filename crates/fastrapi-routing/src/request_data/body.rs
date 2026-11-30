@@ -10,7 +10,7 @@ use crate::pydantic::parse_json;
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
 use fastrapi_core::body::{BodyPayload, BodyRules};
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::json::json_value_to_py;
 use pyo3::prelude::*;
@@ -261,7 +261,7 @@ impl BodyFields {
         kwargs: &mut CallArgs,
         errors: &mut Errors<'py>,
     ) -> PyResult<()> {
-        let view = input.body;
+        let view = input.body();
         let rules = BodyRules {
             embed: view.rules.embed || self.embed,
             ..view.rules

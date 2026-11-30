@@ -4,7 +4,7 @@
 
 use super::invoke::{Resolution, ResolvedDependencies, dependency_args};
 use super::node::DependencyNode;
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;

@@ -6,7 +6,7 @@ use super::invoke::{
 };
 use super::node::DependencyNode;
 use super::teardown::{TeardownTask, TeardownTasks};
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_runtime::py_bridge;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::intern;

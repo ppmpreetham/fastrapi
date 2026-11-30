@@ -10,7 +10,7 @@ use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::{
     is_default_handler, request_validation_error, request_validation_error_type,
 };
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::{write_json_string, write_py_json};
 use pydantic_core_kernel::{ErrorDetail, LocItem};

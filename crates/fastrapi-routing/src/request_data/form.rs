@@ -6,7 +6,7 @@ use super::params::{choose, is_model_key, model_dict, resolve};
 use crate::params::{ModelPresence, ParamModel, ParsedParameter};
 use ahash::AHashMap;
 use fastrapi_core::body::{BodyField, BodyPayload, FormText};
-use fastrapi_http::upload_file::PyUploadFile;
+use fastrapi_http::form::upload_file::PyUploadFile;
 use fastrapi_pyutil::call::CallArgs;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};

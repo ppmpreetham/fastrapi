@@ -1,7 +1,8 @@
 //! Helpers that examine Python type annotations.
 //! The functions get the members of a union, remove `Optional` and `Annotated`, and find the connection type.
 
-use fastrapi_http::request::{PyHTTPConnection, PyRequest};
+use fastrapi_http::request::connection::PyHTTPConnection;
+use fastrapi_http::request::py_request::PyRequest;
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::lazy::LazyPyAttr;

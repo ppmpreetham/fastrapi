@@ -4,7 +4,7 @@
 use super::node::{DependencyNode, InjectionType};
 use crate::request_data::{Errors, request_param_value};
 use crate::security::PySecurityScopes;
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::call::{ArgName, CallArgs};
 use pyo3::PyTypeInfo;
 use pyo3::exceptions::PyRuntimeError;

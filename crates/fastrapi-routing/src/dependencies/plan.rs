@@ -10,7 +10,7 @@ use crate::request_data::BodyFields;
 use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::exceptions::PyDependencyScopeError;
-use fastrapi_http::responses::PyResponse;
+use fastrapi_http::response::classes::PyResponse;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::ArgName;
 use pyo3::exceptions::PyAssertionError;

@@ -5,7 +5,7 @@ use super::fast::{fast_value, fast_values};
 use crate::params::{EmptyDefault, ModelKey, ModelPresence, ParamModel, ParsedParameter};
 use crate::security::PySecurityScopes;
 use fastrapi_core::params::ParameterSource;
-use fastrapi_http::request_input::{RequestInput, header_text};
+use fastrapi_http::request::input::{RequestInput, header_text};
 use percent_encoding::percent_decode_str;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PySet, PyString};

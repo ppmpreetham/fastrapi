@@ -5,7 +5,7 @@ use super::invoke::{Resolution, ResolvedDependencies, before_first_yield, call_d
 use super::node::DependencyNode;
 use super::sync_exec::run_sync_nodes;
 use super::teardown::{TeardownTask, TeardownTasks, execute_teardowns_async};
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::exceptions::PyStopAsyncIteration;

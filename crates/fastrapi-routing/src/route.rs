@@ -11,10 +11,10 @@ use crate::request_data::{Errors, Rejection, apply_body, received_body, request_
 use fastrapi_core::body::{BodyPayload, BodyRules};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::security::RouteSecurityRequirement;
-use fastrapi_http::request::create_py_request;
-use fastrapi_http::request_input::RequestInput;
-use fastrapi_http::response_type::ResponseFormatter;
-use fastrapi_http::responses::PyResponse;
+use fastrapi_http::request::input::RequestInput;
+use fastrapi_http::request::py_request::create_py_request;
+use fastrapi_http::response::classes::PyResponse;
+use fastrapi_http::response::model::ResponseFormatter;
 use fastrapi_pyutil::call::{ArgName, CallArgs, CallLayout};
 use pyo3::intern;
 use pyo3::prelude::*;

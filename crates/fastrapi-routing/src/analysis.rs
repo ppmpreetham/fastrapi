@@ -10,10 +10,10 @@ use crate::params;
 use crate::params::{ParsedParameter, PydanticValidator};
 use crate::route::WebSocketInjections;
 use fastrapi_core::params::ParameterSource;
-use fastrapi_http::response_type::ResponseType;
-use fastrapi_http::responses::{
+use fastrapi_http::response::classes::{
     PyFileResponse, PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyRedirectResponse,
 };
+use fastrapi_http::response::model::ResponseType;
 use fastrapi_pyutil::call::{ArgName, is_coroutine_code};
 use fastrapi_pyutil::json::SerializationHint;
 use pyo3::prelude::*;
