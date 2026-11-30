@@ -2,7 +2,7 @@
 //! It runs the next layers of the middleware stack and gives the result to Python as a `DownstreamResponse` object.
 
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use std::sync::Arc;
 
 use crate::exceptions::{UnhandledError, plain_server_error, server_error_response};

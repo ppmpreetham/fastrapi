@@ -12,7 +12,6 @@ use bytes::Bytes;
 use cookie::Cookie;
 use fastrapi_pyutil::imports::{SIMPLE_COOKIE, STARLETTE_HEADERS, STARLETTE_STATE, TYPES};
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::server_state::current_server;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
@@ -674,11 +673,8 @@ pub fn http_scope<'py>(
     }
     scope.set_item(intern!(py, "query_string"), input.query_string)?;
     scope.set_item(intern!(py, "headers"), headers)?;
-    if let Some(server) = input.server.or_else(current_server) {
-        let server = server.server();
-        if let Some(app) = server.app() {
-            scope.set_item(intern!(py, "app"), app.bind(py))?;
-        }
+    if let Some(server) = input.server() {
+        server.set_scope_app(&scope)?;
         if let Some(state) = server.lifespan_state(py) {
             scope.set_item(intern!(py, "state"), request_state(state.bind(py))?)?;
         }

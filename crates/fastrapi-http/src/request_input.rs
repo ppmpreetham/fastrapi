@@ -9,7 +9,8 @@ use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue};
 use cookie::Cookie;
 use fastrapi_core::body::BodyView;
 use fastrapi_core::connection::PeerAddrs;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::server_state::EventLoop;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -62,7 +63,7 @@ pub struct RequestInput<'a> {
     pub headers: &'a HeaderMap,
     pub extensions: &'a Extensions,
     pub cookies: OnceLock<SmallVec<[(&'a str, &'a str); 8]>>,
-    pub server: Option<EventLoop>,
+    server: Option<EventLoop>,
     pub background: OnceLock<Py<PyBackgroundTasks>>,
     /// the request body, which only the routes that run dependencies set.
     pub body: BodyView<'a>,
@@ -90,6 +91,13 @@ impl<'a> RequestInput<'a> {
             background: OnceLock::new(),
             body: BodyView::default(),
         }
+    }
+
+    /// The server that handles the request: the one it came in on, or else the current one.
+    #[inline]
+    #[must_use]
+    pub fn server(&self) -> Option<EventLoop> {
+        self.server.or_else(current_server)
     }
 
     #[must_use]

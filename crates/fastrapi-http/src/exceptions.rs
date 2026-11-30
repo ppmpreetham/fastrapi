@@ -7,8 +7,8 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fastrapi_pyutil::json::{plain_json_response_with_status, py_json_response_with_status};
-use fastrapi_runtime::py_bridge::EventLoop;
-use fastrapi_runtime::server_state::current_server;
+use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::server_state::{EventLoop, ServerContext};
 use pyo3::PyClassInitializer;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyUserWarning};
 use pyo3::intern;
@@ -783,7 +783,7 @@ pub fn server_error_response(py: Python<'_>, err: &PyErr, server: Option<EventLo
 fn is_debug(server: Option<EventLoop>) -> bool {
     server
         .or_else(current_server)
-        .is_some_and(|server| server.server().debug())
+        .is_some_and(ServerContext::debug)
 }
 
 fn format_traceback(py: Python<'_>, err: &PyErr) -> Option<String> {

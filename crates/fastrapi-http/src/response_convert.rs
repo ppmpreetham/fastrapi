@@ -26,9 +26,9 @@ use fastrapi_pyutil::body::{bytes_body, str_body};
 use fastrapi_pyutil::json::{py_json_response_with_dump_options, py_json_response_with_status};
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
-use fastrapi_runtime::server_state::{current_server, server_loop};
-use fastrapi_runtime::tokio_runtime::spawn;
+use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use pyo3::exceptions::PyValueError;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
@@ -859,7 +859,7 @@ impl Drop for StreamGuard {
             if let Ok(closing) = closing {
                 // An `__anext__` still running makes `aclose()` raise; asyncio's
                 // async-generator finalizer closes it once that call finishes.
-                spawn(async move {
+                PYTHON_RUNTIME.spawn(async move {
                     _ = closing.await;
                 });
             }
@@ -915,8 +915,7 @@ pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
 
-    let request_loop = py_bridge::request_loop().or_else(server_loop);
-    let Some(request_loop) = request_loop else {
+    let Some(request_loop) = current_server() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let ping_chunk = sse.then(|| format_sse_event(None, None, None, None, Some("ping"), &sep));

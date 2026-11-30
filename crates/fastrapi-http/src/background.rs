@@ -7,9 +7,9 @@ use bytes::Bytes;
 use fastrapi_pyutil::subclass::NativeSubclass;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
-use fastrapi_runtime::server_state::current_server;
-use fastrapi_runtime::tokio_runtime::spawn;
+use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
@@ -272,7 +272,7 @@ pub fn spawn_response_background(py: Python<'_>, result: &Bound<'_, PyAny>) {
 
 pub fn spawn_response_background_value(background: Py<PyAny>) {
     if let Some(event_loop) = current_server() {
-        spawn(BackgroundJob::Value(background).run(event_loop));
+        PYTHON_RUNTIME.spawn(BackgroundJob::Value(background).run(event_loop));
     }
 }
 
@@ -347,7 +347,7 @@ struct RunAfterBody<J: AfterResponse> {
 impl<J: AfterResponse> RunAfterBody<J> {
     fn finish(&self) {
         if let Some(job) = self.job.lock().take() {
-            spawn(async move {
+            PYTHON_RUNTIME.spawn(async move {
                 if let Err(err) = job.run().await {
                     Python::attach(|py| err.print(py));
                 }

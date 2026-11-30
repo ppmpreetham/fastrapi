@@ -14,7 +14,7 @@ use fastrapi_pyutil::call::is_coroutine_code;
 use fastrapi_pyutil::imports::INSPECT;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
+use fastrapi_runtime::server_state::EventLoop;
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};

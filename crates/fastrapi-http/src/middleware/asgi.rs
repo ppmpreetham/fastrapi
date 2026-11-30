@@ -13,8 +13,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::EventLoop;
-use fastrapi_runtime::tokio_runtime::spawn;
+use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use futures_util::StreamExt;
 use futures_util::stream::unfold;
 use parking_lot::Mutex;
@@ -511,7 +511,7 @@ async fn drive_asgi(
 
     let (head_tx, head_rx) = oneshot::channel();
     let (body_tx, body_rx) = channel(16);
-    spawn(pump(outcome?, send_rx, head_tx, body_tx));
+    PYTHON_RUNTIME.spawn(pump(outcome?, send_rx, head_tx, body_tx));
     let (status, headers) = head_rx.await.map_err(|_| {
         PyRuntimeError::new_err("the ASGI app completed without sending a response")
     })??;
