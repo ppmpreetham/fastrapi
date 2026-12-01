@@ -1,15 +1,11 @@
-use super::asgi_websocket::AsgiSocket;
-use super::lifecycle::{run_shutdown_phase, run_startup_phase, stop_background_asyncio_loop};
-use super::serve::{PreparedApp, prepare_app};
-use super::telemetry::Telemetry;
-use super::websocket::WebSocketOutcome;
-use crate::engine::config::FastrAPI;
+use super::serve::prepare_app;
+use crate::engine::config::{AsgiApp, FastrAPI};
 use crate::engine::deferred::take_request_work;
-use axum::Router;
+use crate::engine::server::websocket::{AsgiSocket, WebSocketOutcome};
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Request, Version};
 use fastrapi_http::asgi::{
-    ResponseMessages, asgi_call, drain_receive, payload_too_large, send_response, send_response_as,
+    ResponseMessages, asgi_call, payload_too_large, send_response, send_response_as,
 };
 use fastrapi_http::background::AfterResponse;
 use fastrapi_http::exceptions::UnhandledError;
@@ -19,73 +15,16 @@ use fastrapi_runtime::py_bridge::{self, TaskLocals};
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use tower::ServiceExt;
 
-/// The ASGI app of a `FastrAPI` instance, built on its first ASGI call.
-///
-/// The cell sits behind an `Arc` so it can be initialized without holding a
-/// borrow of the app (`prepare_app` borrows it mutably), and a reset swaps in a
-/// fresh cell. `PyOnceLock` runs `prepare_app` once even when two threads make
-/// the first call at the same time, and detaches while it waits.
-pub(crate) type AsgiCell = Arc<PyOnceLock<Arc<AsgiApp>>>;
-
-pub(crate) fn new_asgi_cell() -> AsgiCell {
-    Arc::new(PyOnceLock::new())
-}
-
-pub(crate) struct AsgiApp {
-    app: Py<FastrAPI>,
-    prepared: PreparedApp,
-    router: OnceLock<Router>,
-    max_body_size: usize,
-}
-
-impl AsgiApp {
-    /// The router, with telemetry added on the first request when a provider is configured.
-    fn router(&self) -> Router {
-        self.router
-            .get_or_init(|| match self.prepared.telemetry {
-                Some(telemetry) => {
-                    Python::attach(|py| telemetry.instrument(py, self.prepared.router.clone()))
-                }
-                None => self.prepared.router.clone(),
-            })
-            .clone()
-    }
-}
-
-/// Stops the background asyncio loop of an app that a reset of the
-/// middleware stack (or the drop of the `FastrAPI` instance) discarded, once
-/// its last in-flight request has finished.
-impl Drop for AsgiApp {
-    fn drop(&mut self) {
-        let event_loop = self.prepared.event_loop;
-        _ = Python::try_attach(|py| stop_background_asyncio_loop(py, event_loop));
-    }
-}
-
 fn asgi_app(slf: &Bound<'_, FastrAPI>) -> PyResult<Arc<AsgiApp>> {
-    let py = slf.py();
-    let cell = Arc::clone(&slf.borrow().asgi);
-    if let Some(app) = cell.get(py) {
-        return Ok(Arc::clone(app));
-    }
-    cell.get_or_try_init(py, || {
+    FastrAPI::asgi_app(slf, || {
         let app = slf.clone().unbind();
-        let prepared = prepare_app(py, &app)?;
-        let max_body_size = slf.borrow().max_body_size.unwrap_or(usize::MAX);
-        Ok(Arc::new(AsgiApp {
-            app,
-            prepared,
-            router: OnceLock::new(),
-            max_body_size,
-        }))
+        let prepared = prepare_app(slf.py(), &app)?;
+        Ok(Arc::new(AsgiApp::new(app, prepared)))
     })
-    .map(Arc::clone)
 }
 
 pub(crate) fn call<'py>(
@@ -220,7 +159,7 @@ async fn http(
     receive: Py<PyAny>,
     send: Py<PyAny>,
 ) -> PyResult<()> {
-    let Some(body) = drain_receive(&locals, &receive, asgi.max_body_size).await? else {
+    let Some(body) = asgi.receive_body(&locals, &receive).await? else {
         return send_response(&locals, &send, payload_too_large()).await;
     };
     *request.body_mut() = Body::from(body);
@@ -290,27 +229,9 @@ async fn lifespan(
         match message_type(&locals, &receive).await?.as_str() {
             "lifespan.startup" => {
                 let app = asgi.clone();
-                let started = run_python(move |py| {
-                    if let Some(telemetry) = app.prepared.telemetry {
-                        telemetry.configure(py);
-                    }
-                    let hooks = &app.prepared.hooks;
-                    run_startup_phase(
-                        py,
-                        &app.app,
-                        hooks
-                            .lifespan
-                            .as_ref()
-                            .map(|lifespan| lifespan.clone_ref(py)),
-                        hooks
-                            .on_startup
-                            .as_ref()
-                            .map(|handlers| handlers.clone_ref(py)),
-                        app.prepared.event_loop,
-                    )
-                })
-                .await
-                .map_err(|panic| PyRuntimeError::new_err(panic.to_string()))?;
+                let started = run_python(move |py| app.startup(py))
+                    .await
+                    .map_err(|panic| PyRuntimeError::new_err(panic.to_string()))?;
                 match started {
                     Ok(lifespan) => {
                         entered = lifespan;
@@ -325,23 +246,10 @@ async fn lifespan(
             "lifespan.shutdown" => {
                 let app = asgi.clone();
                 let entered = entered.take();
-                let stopped = run_python(move |py| {
-                    run_shutdown_phase(
-                        py,
-                        entered,
-                        app.prepared
-                            .hooks
-                            .on_shutdown
-                            .as_ref()
-                            .map(|handlers| handlers.clone_ref(py)),
-                        app.prepared.event_loop,
-                    )
-                })
-                .await
-                .map_err(|panic| PyRuntimeError::new_err(panic.to_string()))?;
-                if asgi.prepared.telemetry.is_some() {
-                    Python::attach(Telemetry::flush);
-                }
+                let stopped = run_python(move |py| app.shutdown(py, entered))
+                    .await
+                    .map_err(|panic| PyRuntimeError::new_err(panic.to_string()))?;
+                asgi.flush_telemetry();
                 return match stopped {
                     Ok(()) => reply(&locals, &send, "lifespan.shutdown.complete", None).await,
                     Err(err) => {

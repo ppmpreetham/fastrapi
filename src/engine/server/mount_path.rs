@@ -2,11 +2,15 @@
 //! axum's `nest_service` also serves the mount path itself and joins the slashes after it,
 //! so these functions give the requests their Starlette form.
 
-use super::routes::request_scheme;
+use super::responses::request_scheme;
+use axum::Router;
 use axum::extract::{OriginalUri, Request};
 use axum::http::header::{HOST, LOCATION};
 use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::middleware::map_request;
 use axum::response::{IntoResponse, Response};
+use std::convert::Infallible;
+use tower::{Layer, Service};
 
 /// The 307 redirect of `request` to `path`, with the query of the request. With a `Host`
 /// header the location is an absolute URL, as Starlette's `RedirectResponse` gives it.
@@ -62,4 +66,35 @@ pub(crate) fn keep_mounted_slashes(request: &mut Request) {
     if let Ok(uri) = Uri::try_from(path_and_query) {
         *request.uri_mut() = uri;
     }
+}
+
+#[inline]
+pub(crate) fn is_root_mount(path: &str) -> bool {
+    path == "/"
+}
+
+/// Mounts `service` at `path`. axum cannot nest at the root, so a mount at `/` becomes the
+/// fallback of `app`; the server keeps such a router for the requests that no route matches.
+/// Like Starlette's `Mount`, a request for `path` itself redirects to `{path}/` when the
+/// app redirects slashes.
+pub(crate) fn mount_service<S>(
+    app: Router,
+    path: &str,
+    service: S,
+    redirect_slashes: bool,
+) -> Router
+where
+    S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+{
+    if is_root_mount(path) {
+        return app.fallback_service(service);
+    }
+    let guarded = map_request(move |request: Request| {
+        let redirect = mount_path_redirect(&request, redirect_slashes);
+        async move { redirect.map_or(Ok(request), Err) }
+    })
+    .layer(service);
+    app.nest_service(path, guarded)
 }

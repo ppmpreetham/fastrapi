@@ -1,13 +1,13 @@
 //! The executor for route handlers that need a managed Python context.
 //! It injects the dependencies, applies the response metadata and closes the dependency exit stacks.
 
-use super::deferred::{Cleanup, finish_request, with_cleanup};
-use super::executor::{
+use super::inputs::{
     dependency_request_input, inject_dependencies, kwargs_or_pending, request_object,
 };
-use super::handler_errors::python_error_to_response_in;
-use super::pending_validation::dependency_failure;
-use super::server::telemetry::Operation;
+use super::operation::Operation;
+use crate::engine::deferred::{Cleanup, finish_request, with_cleanup};
+use crate::engine::handler_errors::python_error_to_response_in;
+use crate::engine::pending_validation::dependency_failure;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;

@@ -1,30 +1,20 @@
-use super::dispatch::dispatch_or_not_found;
-use super::payload::body_read_error_response;
-use super::serve::AppState;
-use crate::engine::executor::build_request_input_from_parts;
-use crate::engine::handler_errors::python_error_to_response_in;
+use super::dispatch::{BypassCustomHandler, dispatch_or_not_found};
+use super::state::AppState;
 use crate::ffi::routing::PyAPIRoute;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use fastrapi_core::params::PathParamRange;
 use fastrapi_core::router::FrozenRouter;
 use fastrapi_http::request::input::RaisedError;
-use fastrapi_http::request::py_request::create_py_request;
 use fastrapi_http::response::classes::PyResponse;
-use fastrapi_http::response::convert::convert_auto_response;
 use fastrapi_routing::route::{RouteEntry, RouteHandler};
 use fastrapi_runtime::py_bridge;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
-use smallvec::SmallVec;
-
-#[derive(Clone, Copy)]
-pub(crate) struct BypassCustomHandler;
 
 #[pyclass(frozen, name = "RouteHandler", module = "fastrapi.routing")]
 pub(crate) struct PyOriginalHandler {
@@ -145,38 +135,4 @@ pub(crate) fn install_custom_handlers(
         _ = route.handler.execution.custom_handler.set(custom.unbind());
     }
     Ok(())
-}
-
-pub(crate) async fn run_custom_handler(
-    custom: &Py<PyAny>,
-    handler: &'static RouteHandler,
-    state: &'static AppState,
-    request: Request,
-    param_ranges: SmallVec<[PathParamRange; 4]>,
-) -> Response {
-    let (parts, body) = request.into_parts();
-    let body = match to_bytes(body, state.max_body_size.unwrap_or(usize::MAX)).await {
-        Ok(body) => body,
-        Err(err) => return body_read_error_response(&err),
-    };
-    let event_loop = state.event_loop;
-    let input = build_request_input_from_parts(
-        &parts,
-        &param_ranges,
-        &handler.payload.path_param_names,
-        event_loop,
-    );
-    let scheduled = Python::attach(|py| {
-        let request = create_py_request(py, &input, Some(body))?;
-        let coroutine = custom.bind(py).call1((request,))?;
-        py_bridge::schedule_task(py, event_loop, coroutine)
-    });
-    let result = match scheduled {
-        Ok(pending) => pending.await,
-        Err(err) => Err(err),
-    };
-    Python::attach(|py| match result {
-        Ok(value) => convert_auto_response(py, value.bind(py)),
-        Err(err) => python_error_to_response_in(py, &err, Some(&input)),
-    })
 }

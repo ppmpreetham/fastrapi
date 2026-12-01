@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::uri::{Authority, PathAndQuery, Scheme, Uri};
-use axum::http::{HeaderName, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self as axum_middleware, Next};
 use axum::response::{IntoResponse, Response};
 use pyo3::prelude::PyResult;
@@ -21,17 +21,17 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::engine::config::FastrAPI;
-use crate::engine::server::routes::{
-    parse_header_name, parse_header_value, record_prometheus_metrics,
-};
 use crate::engine::server::websocket::{WebSocketOutcome, with_outcome};
+use fastrapi_core::router::RoutePattern;
 use fastrapi_http::middleware::PyMiddlewareKind;
 use fastrapi_http::middleware::{
     CorsPolicy, DeclaredLayer, GZipMiddleware, MiddlewareContainer, PreparedMiddlewares,
     PyMiddleware, SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
     execute_py_middlewares, session,
 };
+use metrics::SharedString;
 use std::time;
+use std::time::Instant;
 use tower_http::catch_panic::CatchPanicLayer;
 
 pub(crate) fn build_stack(
@@ -292,4 +292,77 @@ fn custom_layer(
         let loop_ = event_loop;
         async move { execute_py_middlewares(prepared, req, next, loop_).await }
     }))
+}
+
+pub(crate) fn parse_header_name(value: &str) -> Option<HeaderName> {
+    HeaderName::from_bytes(value.as_bytes()).ok()
+}
+
+pub(crate) fn parse_header_value(value: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(value).ok()
+}
+
+pub(crate) async fn record_prometheus_metrics(req: Request, next: Next) -> Response {
+    let method = match *req.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::OPTIONS => "OPTIONS",
+        Method::HEAD => "HEAD",
+        _ => "OTHER",
+    };
+    let start = Instant::now();
+    let response = next.run(req).await;
+    let status: metrics::SharedString = match response.status().as_u16() {
+        200 => "200".into(),
+        201 => "201".into(),
+        204 => "204".into(),
+        301 => "301".into(),
+        302 => "302".into(),
+        304 => "304".into(),
+        307 => "307".into(),
+        308 => "308".into(),
+        400 => "400".into(),
+        401 => "401".into(),
+        403 => "403".into(),
+        404 => "404".into(),
+        405 => "405".into(),
+        409 => "409".into(),
+        413 => "413".into(),
+        422 => "422".into(),
+        429 => "429".into(),
+        500 => "500".into(),
+        502 => "502".into(),
+        503 => "503".into(),
+        504 => "504".into(),
+        other => SharedString::from(other.to_string()),
+    };
+
+    let path = SharedString::from(
+        response
+            .extensions()
+            .get::<RoutePattern>()
+            .map_or("unmatched", |pattern| pattern.0),
+    );
+
+    let elapsed = start.elapsed().as_secs_f64();
+
+    metrics::counter!(
+        "fastrapi_requests_total",
+        "method" => method,
+        "path" => path.clone(),
+        "status" => status.clone(),
+    )
+    .increment(1);
+    metrics::histogram!(
+        "fastrapi_request_duration_seconds",
+        "method" => method,
+        "path" => path,
+        "status" => status,
+    )
+    .record(elapsed);
+
+    response
 }

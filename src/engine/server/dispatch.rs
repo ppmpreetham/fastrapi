@@ -1,26 +1,32 @@
 //! The dispatch of HTTP requests to the route handlers.
 //! The dispatch finds the route, applies the rate limit and returns a 404 response if no route matches.
 
-use super::custom_route::{BypassCustomHandler, run_custom_handler};
-use super::payload::extract_payload;
-use super::serve::AppState;
+use super::payload::{body_read_error_response, extract_payload};
+use super::state::AppState;
 use fastrapi_core::rate_limit::is_rate_limited;
 
+use axum::body::to_bytes;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::http::header::{ALLOW, HOST};
 use axum::response::{IntoResponse, Response};
 use smallvec::SmallVec;
 
-use super::routes::method_not_allowed_response;
+use super::responses::method_not_allowed_response;
 use crate::engine::exception_dispatch::resolve_pending_handler;
-use crate::engine::executor::{run_py_handler, run_py_handler_no_request};
+use crate::engine::executor::{
+    build_request_input_from_parts, run_py_handler, run_py_handler_no_request,
+};
+use crate::engine::handler_errors::python_error_to_response_in;
 use fastrapi_core::method::{HttpMethod, allow_header};
 use fastrapi_core::params::PathParamRange;
 use fastrapi_core::path::{host_without_port, strip_root_path};
 use fastrapi_core::router::{FrozenRouter, RouteMatch, RoutePattern};
+use fastrapi_http::request::py_request::create_py_request;
+use fastrapi_http::response::convert::convert_auto_response;
 use fastrapi_routing::route::{ExecutionMode, RouteHandler};
 use fastrapi_runtime::py_bridge;
+use pyo3::prelude::*;
 use std::ptr;
 
 /// Completes the 405 `response` for a path that allows the methods in `allowed`.
@@ -188,4 +194,41 @@ pub(crate) async fn dispatch_or_not_found(
 
 pub(crate) fn dispatch_path<'a>(state: &AppState, original_path: &'a str) -> &'a str {
     strip_root_path(&state.root_path, original_path).unwrap_or(original_path)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BypassCustomHandler;
+
+pub(crate) async fn run_custom_handler(
+    custom: &Py<PyAny>,
+    handler: &'static RouteHandler,
+    state: &'static AppState,
+    request: Request,
+    param_ranges: SmallVec<[PathParamRange; 4]>,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, state.max_body_size.unwrap_or(usize::MAX)).await {
+        Ok(body) => body,
+        Err(err) => return body_read_error_response(&err),
+    };
+    let event_loop = state.event_loop;
+    let input = build_request_input_from_parts(
+        &parts,
+        &param_ranges,
+        &handler.payload.path_param_names,
+        event_loop,
+    );
+    let scheduled = Python::attach(|py| {
+        let request = create_py_request(py, &input, Some(body))?;
+        let coroutine = custom.bind(py).call1((request,))?;
+        py_bridge::schedule_task(py, event_loop, coroutine)
+    });
+    let result = match scheduled {
+        Ok(pending) => pending.await,
+        Err(err) => Err(err),
+    };
+    Python::attach(|py| match result {
+        Ok(value) => convert_auto_response(py, value.bind(py)),
+        Err(err) => python_error_to_response_in(py, &err, Some(&input)),
+    })
 }

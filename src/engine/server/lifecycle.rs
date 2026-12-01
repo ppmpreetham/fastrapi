@@ -1,8 +1,9 @@
 //! The lifespan and the startup and shutdown events of the app.
 //! This module also starts and stops the background asyncio event loop.
 
-use crate::engine::config::FastrAPI;
+use super::telemetry::Telemetry;
 use crate::engine::handler_errors::log_python_error;
+use axum::Router;
 use fastrapi_runtime::py_bridge::schedule_task;
 use fastrapi_runtime::server_state::{EnteredLifespanState, EventLoop, ServerContext};
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
@@ -24,12 +25,12 @@ pub(crate) struct EnteredLifespan {
 /// Starts the event loop of the server of `app` on its own thread.
 pub(crate) fn start_background_asyncio_loop(
     py: Python<'_>,
-    app: &Py<FastrAPI>,
+    app: &Py<PyAny>,
+    debug: bool,
 ) -> PyResult<EventLoop> {
     let event_loop = create_event_loop(py)?;
     spawn_loop_thread(py, &event_loop)?;
-    let debug = app.borrow(py).debug;
-    ServerContext::leak(py, event_loop, app.clone_ref(py).into_any(), debug)
+    ServerContext::leak(py, event_loop, app.clone_ref(py), debug)
 }
 
 pub(crate) fn create_event_loop(py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -65,7 +66,7 @@ pub(crate) fn stop_background_asyncio_loop(py: Python<'_>, event_loop: EventLoop
 
 pub(crate) fn run_startup_phase(
     py: Python<'_>,
-    app: &Py<FastrAPI>,
+    app: &Py<PyAny>,
     lifespan: Option<Py<PyAny>>,
     on_startup: Option<Py<PyAny>>,
     event_loop: EventLoop,
@@ -154,7 +155,7 @@ pub(crate) fn run_lifecycle_handler(
 
 pub(crate) fn enter_lifespan(
     py: Python<'_>,
-    app: &Py<FastrAPI>,
+    app: &Py<PyAny>,
     lifespan: &Py<PyAny>,
     event_loop: EventLoop,
 ) -> PyResult<EnteredLifespan> {
@@ -226,4 +227,19 @@ pub(crate) fn run_awaitable_in_loop(
 ) -> PyResult<Py<PyAny>> {
     let future = schedule_task(py, event_loop, awaitable)?;
     py.detach(|| PYTHON_RUNTIME.block_on(future))
+}
+
+pub(crate) struct LifecycleHooks {
+    pub(crate) lifespan: Option<Py<PyAny>>,
+    pub(crate) on_startup: Option<Py<PyAny>>,
+    pub(crate) on_shutdown: Option<Py<PyAny>>,
+}
+
+pub(crate) struct PreparedApp {
+    pub(crate) router: Router,
+    pub(crate) event_loop: EventLoop,
+    pub(crate) hooks: LifecycleHooks,
+    pub(crate) telemetry: Option<&'static Telemetry>,
+    /// The largest request body that the ASGI entry point reads.
+    pub(crate) max_body_size: usize,
 }

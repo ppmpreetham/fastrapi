@@ -2,26 +2,22 @@
 //! This module runs the server, waits for the shutdown signal and supports the reload mode.
 
 use super::docs_routes::served_openapi;
-use super::lifecycle::{
+use super::routes::{app_state, build_router};
+use crate::engine::handler_errors::log_python_error;
+use crate::engine::server::lifecycle::{LifecycleHooks, PreparedApp};
+use crate::engine::server::lifecycle::{
     run_shutdown_phase, run_startup_phase, start_background_asyncio_loop,
     stop_background_asyncio_loop,
 };
-use super::routes::build_router;
-use super::telemetry::Telemetry;
-use crate::engine::exception_dispatch::RoutingErrorHandlers;
-use crate::engine::handler_errors::log_python_error;
+use crate::engine::server::telemetry::Telemetry;
+use crate::ffi::compat::py_helpers;
 use fastrapi_core::reload::{ReloadConfig, resolve_reload_dirs, run_reload_supervisor};
-use fastrapi_core::router::FrozenRouter;
-use fastrapi_routing::route::RouteHandler;
-use std::sync::OnceLock;
 
 use crate::engine::config::FastrAPI;
-use axum::Router;
 use fastrapi_core::connection::PeerAddrs;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
 use std::path::PathBuf;
 use tracing::{error, info};
 
@@ -77,92 +73,8 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
     })
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "The application state carries several independent server switches"
-)]
-pub(crate) struct AppState {
-    pub(crate) event_loop: EventLoop,
-    pub(crate) sync_to_threadpool: bool,
-    pub(crate) max_body_size: Option<usize>,
-    pub(crate) max_field_size: Option<usize>,
-    pub(crate) max_file_size: Option<usize>,
-    pub(crate) reject_unknown_multipart_fields: bool,
-    pub(crate) root_path: Box<str>,
-    /// Where the app is mounted in its parent, which its docs pages add to the schema URL.
-    pub(crate) mount_prefix: Box<str>,
-    pub(crate) metrics_enabled: bool,
-    pub(crate) redirect_slashes: bool,
-    pub(crate) app: Py<PyAny>,
-    pub(crate) router: OnceLock<&'static FrozenRouter<RouteHandler>>,
-    pub(crate) routing_handlers: OnceLock<RoutingErrorHandlers>,
-}
-
-impl AppState {
-    pub(crate) fn of(
-        py: Python<'_>,
-        event_loop: EventLoop,
-        app: &Py<FastrAPI>,
-        app_config: &FastrAPI,
-    ) -> Self {
-        Self {
-            event_loop,
-            sync_to_threadpool: app_config.sync_to_threadpool,
-            max_body_size: app_config.max_body_size,
-            max_field_size: app_config.max_field_size,
-            max_file_size: app_config.max_file_size,
-            reject_unknown_multipart_fields: app_config.reject_unknown_multipart_fields,
-            root_path: app_config.root_path.trim_end_matches('/').into(),
-            mount_prefix: Box::default(),
-            metrics_enabled: app_config.prometheus_config.is_some(),
-            redirect_slashes: app_config.redirect_slashes,
-            app: app.clone_ref(py).into_any(),
-            router: OnceLock::new(),
-            routing_handlers: OnceLock::new(),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn leak(self) -> &'static Self {
-        Box::leak(Box::new(self))
-    }
-}
-
-fn combined_handlers(
-    py: Python<'_>,
-    app_handlers: Option<&Py<PyAny>>,
-    router_handlers: &[Py<PyAny>],
-) -> PyResult<Option<Py<PyAny>>> {
-    if router_handlers.is_empty() {
-        return Ok(app_handlers.map(|handlers| handlers.clone_ref(py)));
-    }
-    let combined = PyList::empty(py);
-    if let Some(handlers) = app_handlers {
-        for handler in handlers.bind(py).try_iter()? {
-            combined.append(handler?)?;
-        }
-    }
-    for handler in router_handlers {
-        combined.append(handler.bind(py))?;
-    }
-    Ok(Some(combined.into_any().unbind()))
-}
-
-pub(crate) struct LifecycleHooks {
-    pub(crate) lifespan: Option<Py<PyAny>>,
-    pub(crate) on_startup: Option<Py<PyAny>>,
-    pub(crate) on_shutdown: Option<Py<PyAny>>,
-}
-
-pub(crate) struct PreparedApp {
-    pub(crate) router: Router,
-    pub(crate) event_loop: EventLoop,
-    pub(crate) hooks: LifecycleHooks,
-    pub(crate) telemetry: Option<&'static Telemetry>,
-}
-
 pub(crate) fn prepare_app(py: Python<'_>, app: &Py<FastrAPI>) -> PyResult<PreparedApp> {
-    let event_loop = start_background_asyncio_loop(py, app)?;
+    let event_loop = start_background_asyncio_loop(py, app.as_any(), app.borrow(py).debug)?;
     build_app(py, app, event_loop).inspect_err(|_| stop_background_asyncio_loop(py, event_loop))
 }
 
@@ -171,7 +83,7 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
     app_bound.borrow_mut().apply_router_mounts(py)?;
     let openapi = served_openapi(py, app_bound);
     let app_config = app_bound.borrow();
-    let app_state = AppState::of(py, event_loop, app, &app_config).leak();
+    let app_state = app_state(py, event_loop, app, &app_config).leak();
     let hooks = lifecycle_hooks(py, &app_config)?;
     let telemetry = Telemetry::new(py, app_config.telemetry.bind(py).as_any(), app_state);
     let router = build_router(
@@ -186,28 +98,17 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
         event_loop,
         hooks,
         telemetry,
+        max_body_size: app_state.max_body_size.unwrap_or(usize::MAX),
     })
 }
 
 fn lifecycle_hooks(py: Python<'_>, app_config: &FastrAPI) -> PyResult<LifecycleHooks> {
     let router_events = app_config.router.bind(py).borrow();
-    let on_startup = combined_handlers(
-        py,
-        app_config.on_startup.as_ref(),
-        &router_events.startup_handlers.lock(),
-    )?;
-    let on_shutdown = combined_handlers(
-        py,
-        app_config.on_shutdown.as_ref(),
-        &router_events.shutdown_handlers.lock(),
-    )?;
-    let router_lifespan = router_events
-        .lifespan
-        .lock()
-        .as_ref()
-        .map(|lifespan| lifespan.clone_ref(py));
+    let on_startup = router_events.startup_handlers_after(py, app_config.on_startup.as_ref())?;
+    let on_shutdown = router_events.shutdown_handlers_after(py, app_config.on_shutdown.as_ref())?;
+    let router_lifespan = router_events.nested_lifespan(py);
     drop(router_events);
-    let helpers = crate::ffi::compat::py_helpers(py)?;
+    let helpers = py_helpers(py)?;
     let merge = |original: Bound<'_, PyAny>, nested: Py<PyAny>| -> PyResult<Py<PyAny>> {
         helpers
             .getattr(pyo3::intern!(py, "merge_lifespan_context"))?
@@ -269,6 +170,7 @@ pub(crate) fn serve(
                 on_shutdown,
             },
         telemetry,
+        ..
     } = prepare_app(py, app)?;
     let app_config = app.bind(py).borrow();
     let docs_url_for_log = app_config.docs_paths.docs.clone();
@@ -283,7 +185,7 @@ pub(crate) fn serve(
             if let Some(telemetry) = telemetry {
                 telemetry.configure(py);
             }
-            run_startup_phase(py, &app, lifespan, on_startup, event_loop)
+            run_startup_phase(py, app.as_any(), lifespan, on_startup, event_loop)
         });
 
         let entered_lifespan = match entered_lifespan {

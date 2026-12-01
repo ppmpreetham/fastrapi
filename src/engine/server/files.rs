@@ -1,9 +1,10 @@
 //! The static file mounts and the frontend mounts of the server.
 //! This module serves files from a directory and gives the fallback file for frontend navigation requests.
 
-use crate::engine::config::{FrontendMount, StaticMount};
+use super::mount_path::mount_service;
+use super::responses::request_scheme;
 use crate::engine::exception_dispatch::{dispatch_http_error, resolve_pending_handler};
-use crate::engine::server::routes::{mount_service, request_scheme};
+use crate::ffi::frontend::FrontendMount;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::OriginalUri;
@@ -14,7 +15,9 @@ use axum::response::{IntoResponse, Response};
 use fastrapi_http::render::content_type;
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_runtime::server_state::EventLoop;
+use pyo3::prelude::*;
 use smallvec::SmallVec;
+use smart_default::SmartDefault;
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +25,20 @@ use tokio::fs;
 use tokio::task::spawn_blocking;
 use tower::{ServiceExt, service_fn};
 use tower_http::services::{ServeDir, ServeFile};
+
+#[pyclass(frozen, new = "from_fields", get_all, from_py_object, eq)]
+#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
+pub struct StaticMount {
+    pub path: String,
+    pub directory: String,
+    pub directories: Vec<String>,
+    #[default(false)]
+    pub html: bool,
+    #[default(false)]
+    pub follow_symlink: bool,
+    #[default(None)]
+    pub name: Option<String>,
+}
 
 pub(crate) async fn serve_frontend_mounts(
     mounts: Arc<Vec<FrontendMount>>,

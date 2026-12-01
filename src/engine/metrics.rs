@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::engine::config::{FastrAPI, PrometheusConfig};
+use crate::engine::config::FastrAPI;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::exceptions::PyValueError;
 
@@ -53,10 +53,7 @@ impl PyInstrumentator {
             ));
         }
 
-        let mut app_mut = app.borrow_mut();
-        app_mut.prometheus_config = Some(PrometheusConfig {
-            metrics_path: endpoint.to_string(),
-        });
+        app.borrow_mut().expose_metrics(endpoint.to_owned());
         Ok(slf)
     }
 }

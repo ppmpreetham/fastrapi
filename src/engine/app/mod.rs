@@ -4,16 +4,14 @@
 
 mod constructor;
 mod copy;
+mod docs;
 mod http_methods;
 mod middleware;
-mod mounts;
-mod openapi;
+mod url_path;
 
-pub(crate) use mounts::{CheckDir, frontend_mount};
-
+use super::build::serve::{serve, serve_with_reload};
 use super::config::FastrAPI;
 use super::exception_dispatch::invalidate_handler_cache;
-use super::server::serve::{serve, serve_with_reload};
 use crate::ffi::decorators::{
     LifespanEvent, PyAPIRouter, RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments,
     ensure_positional_count, ensure_websocket_arguments, keyword_count, warn_on_event_deprecated,

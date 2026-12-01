@@ -1,44 +1,14 @@
-//! The OpenAPI methods of the `FastrAPI` application class.
+//! The OpenAPI schema of the `FastrAPI` application class, made from its routes and cached
+//! until the routes change.
 
-use crate::engine::config::FastrAPI;
-use crate::ffi::compat::py_helpers;
+use super::FastrAPI;
 use crate::ffi::decorators::collect_router_routes;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
+use pyo3::Bound;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList};
-use pyo3::{Bound, intern};
+use pyo3::types::PyAny;
 
 impl FastrAPI {
-    /// The built-in documentation routes, made once.
-    pub(super) fn docs_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
-        let py = slf.py();
-        let docs = slf
-            .borrow()
-            .docs_routes
-            .get_or_try_init(py, || Self::new_docs_routes(slf).map(Bound::unbind))?
-            .bind(py)
-            .clone();
-        Ok(docs)
-    }
-
-    /// New route objects for the documentation paths of the app.
-    pub(super) fn new_docs_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
-        let py = slf.py();
-        let app = slf.borrow();
-        let paths = &app.docs_paths;
-        py_helpers(py)?
-            .getattr(intern!(py, "docs_routes"))?
-            .call1((
-                slf,
-                paths.openapi.as_deref(),
-                paths.docs.as_deref(),
-                paths.oauth2_redirect.as_deref(),
-                paths.redoc.as_deref(),
-            ))?
-            .cast_into::<PyList>()
-            .map_err(PyErr::from)
-    }
-
     /// The OpenAPI document of the app. Unlike FastAPI's `/openapi.json` route, it has no
     /// `root_path` server: the route adds it.
     fn openapi_document<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

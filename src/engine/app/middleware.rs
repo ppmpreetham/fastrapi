@@ -1,7 +1,8 @@
 //! The middleware methods of the `FastrAPI` application class.
 
+use crate::engine::build::asgi::call;
 use crate::engine::config::FastrAPI;
-use crate::engine::server::asgi_app::{call, new_asgi_cell};
+use crate::engine::config::new_asgi_cell;
 use fastrapi_http::middleware::{DeclaredLayer, PyMiddleware};
 use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::{PyException, PyRuntimeError};

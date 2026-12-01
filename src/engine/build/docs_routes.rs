@@ -3,12 +3,16 @@
 //! The document and the pages are made once at startup. Only a request under another root
 //! path than the startup one makes its own copy, like FastAPI's routes that read the scope.
 
-use super::dispatch::{dispatch_or_not_found, finish_method_not_allowed, has_method_route};
-use super::routes::{json_body, method_not_allowed_response, not_found_response};
-use super::serve::AppState;
 use crate::engine::config::{DOCS_SPEC_URL, FastrAPI, ROOT_PATH_SLOT};
 use crate::engine::handler_errors::log_python_error;
 use crate::engine::metrics::prometheus_handle;
+use crate::engine::server::dispatch::{
+    dispatch_or_not_found, finish_method_not_allowed, has_method_route,
+};
+use crate::engine::server::responses::{
+    json_body, method_not_allowed_response, not_found_response,
+};
+use crate::engine::server::state::AppState;
 use crate::ffi::docs;
 use ahash::AHashSet;
 use axum::Router;

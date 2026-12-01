@@ -1,15 +1,24 @@
 //! The `FastrAPI` application class and its configuration data.
 //! This module also contains the mount types for sub-apps, hosts, static files and frontends.
 
+mod asgi;
+mod mounts;
+mod openapi;
+
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use smart_default::SmartDefault;
-use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::engine::server::files::StaticMount;
+use crate::engine::server::lifecycle::{PreparedApp, stop_background_asyncio_loop};
 use crate::ffi::decorators::PyAPIRouter;
+use crate::ffi::frontend::FrontendMount;
+use axum::Router;
 use fastrapi_http::middleware::MiddlewareContainer;
+use pyo3::sync::PyOnceLock;
+use std::sync::OnceLock;
 
 /// The schema URL in the bundled Scalar and Elements pages, which the app's URL replaces.
 pub(crate) const DOCS_SPEC_URL: &str = "/api-docs/openapi.json";
@@ -70,31 +79,6 @@ pub struct HostMount {
     pub host: String,
     pub app: Py<FastrAPI>,
     pub name: Option<String>,
-}
-
-#[pyclass(frozen, new = "from_fields", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
-pub struct StaticMount {
-    pub path: String,
-    pub directory: String,
-    pub directories: Vec<String>,
-    #[default(false)]
-    pub html: bool,
-    #[default(false)]
-    pub follow_symlink: bool,
-    #[default(None)]
-    pub name: Option<String>,
-}
-
-#[pyclass(frozen, new = "from_fields", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
-pub struct FrontendMount {
-    pub path: String,
-    pub directory: PathBuf,
-    #[default(Some("auto".to_string()))]
-    pub fallback: Option<String>,
-    #[default(true)]
-    pub check_dir: bool,
 }
 
 #[pyclass(frozen, new = "from_fields", get_all, from_py_object, eq)]
@@ -239,7 +223,7 @@ pub struct FastrAPI {
     pub(crate) openapi_schema: parking_lot::Mutex<Option<Py<PyAny>>>,
     /// The routes version that `openapi_schema` was made for, like FastAPI's `_openapi_routes_version`.
     pub(crate) openapi_routes_version: parking_lot::Mutex<Option<usize>>,
-    pub(crate) asgi: crate::engine::server::asgi_app::AsgiCell,
+    pub(crate) asgi: AsgiCell,
     pub(crate) stack_override: Option<Py<PyAny>>,
     pub(crate) docs_routes: pyo3::sync::PyOnceLock<Py<PyList>>,
     /// The number of route objects from the `routes` argument. Like FastAPI, they come
@@ -249,4 +233,75 @@ pub struct FastrAPI {
     /// at that time. Like the router of a FastAPI app, copies of the app share them.
     pub(crate) setup_docs_routes: SetupDocsRoutes,
     pub(crate) docs_paths: DocsPaths,
+}
+
+/// The ASGI app of a `FastrAPI` instance, built on its first ASGI call.
+///
+/// The cell sits behind an `Arc` so it can be initialized without holding a
+/// borrow of the app (`prepare_app` borrows it mutably), and a reset swaps in a
+/// fresh cell. `PyOnceLock` runs `prepare_app` once even when two threads make
+/// the first call at the same time, and detaches while it waits.
+pub(crate) type AsgiCell = Arc<PyOnceLock<Arc<AsgiApp>>>;
+
+pub(crate) fn new_asgi_cell() -> AsgiCell {
+    Arc::new(PyOnceLock::new())
+}
+
+pub(crate) struct AsgiApp {
+    app: Py<FastrAPI>,
+    prepared: PreparedApp,
+    router: OnceLock<Router>,
+}
+
+impl AsgiApp {
+    pub(crate) const fn new(app: Py<FastrAPI>, prepared: PreparedApp) -> Self {
+        Self {
+            app,
+            prepared,
+            router: OnceLock::new(),
+        }
+    }
+
+    /// The router, with telemetry added on the first request when a provider is configured.
+    pub(crate) fn router(&self) -> Router {
+        self.router
+            .get_or_init(|| match self.prepared.telemetry {
+                Some(telemetry) => {
+                    Python::attach(|py| telemetry.instrument(py, self.prepared.router.clone()))
+                }
+                None => self.prepared.router.clone(),
+            })
+            .clone()
+    }
+}
+
+/// Stops the background asyncio loop of an app that a reset of the
+/// middleware stack (or the drop of the `FastrAPI` instance) discarded, once
+/// its last in-flight request has finished.
+impl Drop for AsgiApp {
+    fn drop(&mut self) {
+        let event_loop = self.prepared.event_loop;
+        _ = Python::try_attach(|py| stop_background_asyncio_loop(py, event_loop));
+    }
+}
+
+impl FastrAPI {
+    /// The ASGI app of this app, which `build` makes on the first ASGI call.
+    #[inline]
+    pub(crate) fn asgi_app(
+        slf: &Bound<'_, Self>,
+        build: impl FnOnce() -> PyResult<Arc<AsgiApp>>,
+    ) -> PyResult<Arc<AsgiApp>> {
+        let py = slf.py();
+        let cell = Arc::clone(&slf.borrow().asgi);
+        if let Some(app) = cell.get(py) {
+            return Ok(Arc::clone(app));
+        }
+        cell.get_or_try_init(py, build).map(Arc::clone)
+    }
+
+    /// Serves the Prometheus metrics of the app at `metrics_path`.
+    pub(crate) fn expose_metrics(&mut self, metrics_path: String) {
+        self.prometheus_config = Some(PrometheusConfig { metrics_path });
+    }
 }

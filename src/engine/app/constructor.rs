@@ -1,9 +1,8 @@
 //! The constructor of the `FastrAPI` application class.
 
+use crate::engine::config::new_asgi_cell;
 use crate::engine::config::{DocsPaths, FastrAPI, SetupDocsRoutes};
-use crate::engine::server::asgi_app::new_asgi_cell;
 use crate::ffi::decorators::{PyAPIRouter, ensure_routed_path, new_api_router};
-use crate::ffi::openapi::add_route_objects;
 use crate::ffi::routing::route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
 use fastrapi_http::middleware::MiddlewareContainer;
@@ -116,7 +115,7 @@ fn constructor_routes(
     router: &PyAPIRouter,
     routes: &Bound<'_, PyAny>,
 ) -> PyResult<usize> {
-    add_route_objects(py, router, routes)?;
+    router.add_route_objects(py, routes)?;
     let (routes, websockets) = router.snapshot(py)?;
     Ok(route_objects(py, &routes, &websockets)?.len())
 }
@@ -376,7 +375,7 @@ impl FastrAPI {
             .router
             .bind(slf.py())
             .borrow_mut()
-            .dependency_overrides_provider = Some(slf.clone().into_any().unbind());
+            .provide_dependency_overrides(slf.clone().into_any().unbind());
     }
 
     #[expect(

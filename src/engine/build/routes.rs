@@ -2,28 +2,30 @@
 //! It registers the route handlers, the documentation endpoints and the cached responses.
 //! It also contains the 404 and 405 responses.
 
-use super::custom_route::install_custom_handlers;
-use super::dispatch::dispatch_or_not_found;
 use super::docs_routes::{ServedOpenapi, register_docs_endpoints, root_paths, served_openapi};
-use super::files::{add_static_mount, serve_frontend_mounts};
 use super::middleware_stack;
-use super::mount_path::{keep_mounted_slashes, mount_path_redirect, temporary_redirect};
-use super::serve::AppState;
+use crate::engine::server::custom_route::install_custom_handlers;
+use crate::engine::server::dispatch::dispatch_or_not_found;
+use crate::engine::server::files::{add_static_mount, serve_frontend_mounts};
+use crate::engine::server::mount_path::{
+    is_root_mount, keep_mounted_slashes, mount_service, temporary_redirect,
+};
+use crate::engine::server::responses::{not_found_response, status_handler};
+use crate::engine::server::state::AppState;
 
 use crate::engine::config::{AsgiMount as AsgiAppMount, FastrAPI, SubAppMount};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, OriginalUri, Request, State};
+use axum::extract::{OriginalUri, Request, State};
 use axum::handler::Handler;
 use axum::http::header::{CONTENT_TYPE, HOST};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use axum::middleware::{Next, map_request};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::map_request;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, get, on};
-use bytes::Bytes;
-use fastrapi_core::connection::PeerAddrs;
 use percent_encoding::{CONTROLS, utf8_percent_encode};
+use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use regex::{Captures, Regex, RegexBuilder};
@@ -32,13 +34,11 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Instant;
-use tower::{Layer, Service, ServiceExt};
+use tower::{Layer, ServiceExt};
 use tracing::error;
 
 use crate::engine::exception_dispatch::{
-    RoutingErrorHandlers, dispatch_status_handler, has_custom_handlers, invalidate_handler_cache,
-    resolve_pending_handler,
+    RoutingErrorHandlers, has_custom_handlers, invalidate_handler_cache, resolve_pending_handler,
 };
 use crate::engine::executor::{
     render_no_request_json_response, render_no_request_response, run_py_handler_no_request,
@@ -47,9 +47,9 @@ use crate::engine::server::websocket::{
     WsPathLayout, WsRouteState, is_websocket_request, ws_handler, ws_host_handler, ws_param_names,
 };
 use crate::ffi::routing::websocket_route_object;
-use fastrapi_core::method::{HttpMethod, allow_header};
+use fastrapi_core::method::HttpMethod;
 use fastrapi_core::path::{host_without_port, strip_root_path};
-use fastrapi_core::router::{FrozenRouter, FrozenRouterBuilder, RoutePattern, matchit_pattern};
+use fastrapi_core::router::{FrozenRouter, FrozenRouterBuilder, matchit_pattern};
 use fastrapi_http::middleware::asgi::mounted_asgi;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
 use fastrapi_http::request::input::{AsgiMount, HostPathParams, RequestInput};
@@ -57,7 +57,6 @@ use fastrapi_http::response::model::ResponseType;
 use fastrapi_routing::route::{ExecutionMode, RouteEntry, RouteHandler, WebSocketEntry};
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
-use metrics::SharedString;
 use pyo3::types::{PyDict, PyTuple};
 
 pub(crate) fn build_router(
@@ -239,40 +238,9 @@ fn sub_app_service(
     )
 }
 
-#[inline]
-fn is_root_mount(path: &str) -> bool {
-    path == "/"
-}
-
 /// The `root_path` that a mount at `path` gives its app: Starlette strips the `/` of a root mount.
 fn mount_prefix(path: &str) -> &str {
     if is_root_mount(path) { "" } else { path }
-}
-
-/// Mounts `service` at `path`. axum cannot nest at the root, so a mount at `/` becomes the
-/// fallback of `app`; the server keeps such a router for the requests that no route matches.
-/// Like Starlette's `Mount`, a request for `path` itself redirects to `{path}/` when the
-/// app redirects slashes.
-pub(crate) fn mount_service<S>(
-    app: Router,
-    path: &str,
-    service: S,
-    redirect_slashes: bool,
-) -> Router
-where
-    S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
-    S::Response: IntoResponse,
-    S::Future: Send + 'static,
-{
-    if is_root_mount(path) {
-        return app.fallback_service(service);
-    }
-    let guarded = map_request(move |request: Request| {
-        let redirect = mount_path_redirect(&request, redirect_slashes);
-        async move { redirect.map_or(Ok(request), Err) }
-    })
-    .layer(service);
-    app.nest_service(path, guarded)
 }
 
 /// The first app mounted at `/`. Like Starlette's `Mount("/")`, it answers each request that
@@ -325,13 +293,26 @@ impl HostApp {
         let regex = compiled.get_item(0)?.getattr(intern!(py, "pattern"))?;
         let pattern = RegexBuilder::new(regex.extract::<&str>()?)
             .build()
-            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let convertors = compiled.get_item(2)?.cast_into::<PyDict>()?;
         Ok(Self {
             pattern,
             convertors: (!convertors.is_empty()).then(|| convertors.unbind()),
             router,
         })
+    }
+
+    /// The path parameters of `host` when the host pattern matches it, as Starlette's `Host.matches`.
+    fn match_host(&self, host: &str) -> Option<PyResult<Option<HostPathParams>>> {
+        let captures = self.pattern.captures(host)?;
+        Some(self.path_params(&captures))
+    }
+
+    async fn serve(&self, request: Request) -> Response {
+        match self.router.clone().oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
     }
 
     fn path_params(&self, captures: &Captures<'_>) -> PyResult<Option<HostPathParams>> {
@@ -384,22 +365,43 @@ async fn serve_host_app(
     else {
         return Err(request);
     };
-    let Some((app, captures)) = host_apps
+    let Some((app, params)) = host_apps
         .iter()
-        .find_map(|app| app.pattern.captures(host).map(|captures| (app, captures)))
+        .find_map(|app| app.match_host(host).map(|params| (app, params)))
     else {
         return Err(request);
     };
-    match app.path_params(&captures) {
+    match params {
         Ok(Some(params)) => {
             request.extensions_mut().insert(params);
         }
         Ok(None) => {}
         Err(err) => Python::attach(|py| err.print(py)),
     }
-    match app.router.clone().oneshot(request).await {
-        Ok(response) => Ok(response),
-        Err(never) => match never {},
+    Ok(app.serve(request).await)
+}
+
+/// The server state of `app` with the settings of `app_config`.
+pub(super) fn app_state(
+    py: Python<'_>,
+    event_loop: EventLoop,
+    app: &Py<FastrAPI>,
+    app_config: &FastrAPI,
+) -> AppState {
+    AppState {
+        event_loop,
+        sync_to_threadpool: app_config.sync_to_threadpool,
+        max_body_size: app_config.max_body_size,
+        max_field_size: app_config.max_field_size,
+        max_file_size: app_config.max_file_size,
+        reject_unknown_multipart_fields: app_config.reject_unknown_multipart_fields,
+        root_path: app_config.root_path.trim_end_matches('/').into(),
+        mount_prefix: Box::default(),
+        metrics_enabled: app_config.prometheus_config.is_some(),
+        redirect_slashes: app_config.redirect_slashes,
+        app: app.clone_ref(py).into_any(),
+        router: OnceLock::new(),
+        routing_handlers: OnceLock::new(),
     }
 }
 
@@ -417,7 +419,7 @@ fn sub_app_router(
         .sibling(py, app.clone_ref(py).into_any(), debug);
     let openapi = served_openapi(py, bound);
     let config = bound.borrow();
-    let mut state = AppState::of(py, event_loop, app, &config);
+    let mut state = app_state(py, event_loop, app, &config);
     state.mount_prefix = mount_prefix.into();
     let state = state.leak();
     build_router(py, state, &config, openapi, false)
@@ -754,78 +756,6 @@ fn slash_redirect(
     temporary_redirect(request, &format!("{mount_prefix}{toggled}"))
 }
 
-pub(crate) fn request_scheme(request: &Request) -> &str {
-    if let Some(scheme) = request.uri().scheme_str() {
-        return scheme;
-    }
-    let trusted_proxy = request
-        .extensions()
-        .get::<ConnectInfo<PeerAddrs>>()
-        .is_some_and(|ConnectInfo(peer)| peer.remote.ip().is_loopback());
-    request
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .filter(|scheme| trusted_proxy && matches!(*scheme, "http" | "https"))
-        .unwrap_or("http")
-}
-
-/// Returns the 404 Not Found response.
-pub(super) fn json_body(status: StatusCode, body: Bytes) -> Response {
-    (
-        status,
-        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-        body,
-    )
-        .into_response()
-}
-
-pub(super) fn not_found_response() -> Response {
-    json_body(
-        StatusCode::NOT_FOUND,
-        Bytes::from_static(br#"{"detail":"Not Found"}"#),
-    )
-}
-
-/// Runs the exception handler that the app resolved for its router's 404 or 405, if any.
-fn status_handler(
-    state: &AppState,
-    status: StatusCode,
-    allow: Option<&HeaderValue>,
-    request: &Request,
-) -> Option<Response> {
-    let handler = state.routing_handlers.get()?.for_status(status)?;
-    let input = RequestInput::new(
-        request.method(),
-        request.uri(),
-        request.headers(),
-        request.extensions(),
-        Some(state.event_loop),
-    );
-    dispatch_status_handler(state.event_loop, handler, status, allow, &input)
-}
-
-/// Returns the 405 response for a path whose first matching route has the methods in `allow`.
-/// Like Starlette, a custom handler gets the `Allow` header on its `HTTPException`
-/// and answers in place of the default response. The caller adds `Allow` to the final response.
-pub(crate) fn method_not_allowed_response(
-    state: &AppState,
-    request: &Request,
-    allow: u8,
-) -> Response {
-    let allow = allow_header(allow);
-    status_handler(state, StatusCode::METHOD_NOT_ALLOWED, Some(&allow), request).unwrap_or_else(
-        || {
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-                Bytes::from_static(br#"{"detail":"Method Not Allowed"}"#),
-            )
-                .into_response()
-        },
-    )
-}
-
 /// Registers the `middleware=[...]` list of the app. Like Starlette's
 /// `build_middleware_stack`, a malformed entry raises instead of being skipped.
 fn merge_declared_middlewares(
@@ -1036,14 +966,6 @@ pub(crate) fn cached_headers(headers: &HeaderMap) -> CachedHeaders {
     CachedHeaders::Full(headers.clone())
 }
 
-pub(crate) fn parse_header_name(value: &str) -> Option<HeaderName> {
-    HeaderName::from_bytes(value.as_bytes()).ok()
-}
-
-pub(crate) fn parse_header_value(value: &str) -> Option<HeaderValue> {
-    HeaderValue::from_str(value).ok()
-}
-
 pub(crate) fn group_and_register_routes<'a, F>(
     mut app: Router,
     routes: &'a [RouteEntry],
@@ -1081,69 +1003,4 @@ where
 
 fn encoded_path(path: &str) -> Option<String> {
     (!path.is_ascii()).then(|| utf8_percent_encode(path, CONTROLS).to_string())
-}
-
-pub(crate) async fn record_prometheus_metrics(req: Request, next: Next) -> Response {
-    let method = match *req.method() {
-        Method::GET => "GET",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::DELETE => "DELETE",
-        Method::PATCH => "PATCH",
-        Method::OPTIONS => "OPTIONS",
-        Method::HEAD => "HEAD",
-        _ => "OTHER",
-    };
-    let start = Instant::now();
-    let response = next.run(req).await;
-    let status: metrics::SharedString = match response.status().as_u16() {
-        200 => "200".into(),
-        201 => "201".into(),
-        204 => "204".into(),
-        301 => "301".into(),
-        302 => "302".into(),
-        304 => "304".into(),
-        307 => "307".into(),
-        308 => "308".into(),
-        400 => "400".into(),
-        401 => "401".into(),
-        403 => "403".into(),
-        404 => "404".into(),
-        405 => "405".into(),
-        409 => "409".into(),
-        413 => "413".into(),
-        422 => "422".into(),
-        429 => "429".into(),
-        500 => "500".into(),
-        502 => "502".into(),
-        503 => "503".into(),
-        504 => "504".into(),
-        other => SharedString::from(other.to_string()),
-    };
-
-    let path = SharedString::from(
-        response
-            .extensions()
-            .get::<RoutePattern>()
-            .map_or("unmatched", |pattern| pattern.0),
-    );
-
-    let elapsed = start.elapsed().as_secs_f64();
-
-    metrics::counter!(
-        "fastrapi_requests_total",
-        "method" => method,
-        "path" => path.clone(),
-        "status" => status.clone(),
-    )
-    .increment(1);
-    metrics::histogram!(
-        "fastrapi_request_duration_seconds",
-        "method" => method,
-        "path" => path,
-        "status" => status,
-    )
-    .record(elapsed);
-
-    response
 }

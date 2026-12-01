@@ -7,6 +7,7 @@ use crate::status::body_allowed;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use fastrapi_pyutil::imports::{python_source_module, register_module};
 use fastrapi_pyutil::json::{plain_json_response_with_status, py_json_response_with_status};
 use fastrapi_runtime::py_bridge::current_server;
 use fastrapi_runtime::server_state::{EventLoop, ServerContext};
@@ -506,7 +507,7 @@ pub fn exceptions_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
             module.add("EndpointContext", endpoint_context_type(py)?)?;
             module.add("RequestErrorModel", error_model(py, "Request")?)?;
             module.add("WebSocketErrorModel", error_model(py, "WebSocket")?)?;
-            fastrapi_pyutil::imports::register_module(py, EXCEPTIONS_MODULE, &module)?;
+            register_module(py, EXCEPTIONS_MODULE, &module)?;
             Ok::<_, PyErr>(module.unbind())
         })
         .map(|module| module.bind(py))
@@ -515,13 +516,13 @@ pub fn exceptions_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
 pub fn exception_handlers_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     HANDLERS
         .get_or_try_init(py, || {
-            let module = fastrapi_pyutil::imports::python_source_module(
+            let module = python_source_module(
                 py,
                 HANDLERS_SOURCE,
                 c"fastrapi/exception_handlers.py",
                 c"fastrapi.exception_handlers",
             )?;
-            fastrapi_pyutil::imports::register_module(py, "fastrapi.exception_handlers", &module)?;
+            register_module(py, "fastrapi.exception_handlers", &module)?;
             Ok::<_, PyErr>(module.unbind())
         })
         .map(|module| module.bind(py))

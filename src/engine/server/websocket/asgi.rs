@@ -2,7 +2,7 @@
 //! the app is mounted in another ASGI app. Messages travel through the ASGI `receive`
 //! and `send` callables instead of a socket.
 
-use super::websocket::{SessionIo, SocketPumpError};
+use super::transport::{SessionIo, SocketPumpError};
 use axum::http::HeaderMap;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use bytes::Bytes;
