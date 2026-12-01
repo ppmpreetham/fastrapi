@@ -488,7 +488,7 @@ impl PyAPIRouter {
             None => Py::new(
                 py,
                 DefaultPlaceholder::new(
-                    py.get_type::<fastrapi_http::responses::PyJSONResponse>()
+                    py.get_type::<fastrapi_http::response::classes::PyJSONResponse>()
                         .into_any()
                         .unbind(),
                 ),

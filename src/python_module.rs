@@ -11,11 +11,12 @@ use fastrapi_http::background::background_tasks_type;
 use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, exceptions_module, websocket_exception_type,
 };
-use fastrapi_http::form_data::PyFormData;
-use fastrapi_http::request::{PyHTTPConnection, PyRequest};
-use fastrapi_http::responses::PyResponse;
+use fastrapi_http::form::data::PyFormData;
+use fastrapi_http::form::upload_file::upload_file_type;
+use fastrapi_http::request::connection::PyHTTPConnection;
+use fastrapi_http::request::py_request::PyRequest;
+use fastrapi_http::response::classes::PyResponse;
 use fastrapi_http::templating::PyJinja2Templates;
-use fastrapi_http::upload_file::upload_file_type;
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_pyutil::imports::register_module;
 use fastrapi_routing::params::{PyDepends, PySecurity, params_module};
@@ -243,10 +244,10 @@ mod fastrapi {
     use crate::engine::config::FastrAPI;
 
     #[pymodule_export]
-    use fastrapi_http::request::PyHTTPConnection as HTTPConnection;
+    use fastrapi_http::request::connection::PyHTTPConnection as HTTPConnection;
 
     #[pymodule_export]
-    use fastrapi_http::request::PyRequest as Request;
+    use fastrapi_http::request::py_request::PyRequest as Request;
 
     #[pymodule_export]
     use fastrapi_http::websocket::PyWebSocket as WebSocket;
@@ -299,23 +300,23 @@ mod fastrapi {
     #[pymodule]
     mod responses {
         #[pymodule_export]
-        use fastrapi_http::responses::{
+        use fastrapi_http::response::classes::{
             PyFileResponse as FileResponse, PyHTMLResponse as HTMLResponse,
             PyJSONResponse as JSONResponse, PyORJSONResponse as ORJSONResponse,
             PyPlainTextResponse as PlainTextResponse, PyRedirectResponse as RedirectResponse,
             PyResponse, PyStreamingResponse as StreamingResponse, PyUJSONResponse as UJSONResponse,
         };
         #[pymodule_export]
-        use fastrapi_http::sse::PyEventSourceResponse as EventSourceResponse;
+        use fastrapi_http::response::sse::PyEventSourceResponse as EventSourceResponse;
     }
 
     #[pymodule]
     mod sse {
         #[pymodule_export]
-        use fastrapi_http::sse::PyEventSourceResponse as EventSourceResponse;
+        use fastrapi_http::response::sse::PyEventSourceResponse as EventSourceResponse;
         #[pymodule_export]
-        use fastrapi_http::sse::PyServerSentEvent as ServerSentEvent;
-        use fastrapi_http::sse::register_sse_api;
+        use fastrapi_http::response::sse::PyServerSentEvent as ServerSentEvent;
+        use fastrapi_http::response::sse::register_sse_api;
         use pyo3::prelude::*;
 
         #[pymodule_init]
@@ -327,16 +328,19 @@ mod fastrapi {
     #[pymodule]
     mod request {
         #[pymodule_export]
-        use fastrapi_http::request::{
+        use fastrapi_http::request::connection::{
             PyAppInfo as AppInfo, PyClientInfo as ClientInfo, PyHTTPConnection as HTTPConnection,
-            PyRequest as Request,
         };
+        #[pymodule_export]
+        use fastrapi_http::request::py_request::PyRequest as Request;
     }
 
     #[pymodule]
     mod requests {
         #[pymodule_export]
-        use fastrapi_http::request::{PyHTTPConnection as HTTPConnection, PyRequest as Request};
+        use fastrapi_http::request::connection::PyHTTPConnection as HTTPConnection;
+        #[pymodule_export]
+        use fastrapi_http::request::py_request::PyRequest as Request;
     }
 
     #[pymodule]
@@ -391,9 +395,9 @@ mod fastrapi {
         use pyo3::prelude::*;
 
         #[pymodule_export]
-        use fastrapi_http::form_data::PyFormData as FormData;
+        use fastrapi_http::form::data::PyFormData as FormData;
         #[pymodule_export]
-        use fastrapi_http::url::PyURL as URL;
+        use fastrapi_http::request::url::PyURL as URL;
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -403,7 +407,7 @@ mod fastrapi {
             fastrapi_pyutil::imports::register_module(py, "fastrapi.datastructures", m)?;
             m.add(
                 "UploadFile",
-                fastrapi_http::upload_file::upload_file_type(py)?,
+                fastrapi_http::form::upload_file::upload_file_type(py)?,
             )?;
             let module = py.import("starlette.datastructures")?;
             for name in [
@@ -560,7 +564,9 @@ mod fastrapi {
         #[pymodule]
         mod sessions {
             #[pymodule_export]
-            use fastrapi_http::middleware::{PySession as Session, SessionMiddleware};
+            use fastrapi_http::middleware::SessionMiddleware;
+            #[pymodule_export]
+            use fastrapi_http::request::session::PySession as Session;
         }
 
         #[pymodule]

@@ -8,10 +8,10 @@ use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::methods_in;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
-use fastrapi_http::response_convert::{
-    prepare_response_model, response_type_adapter, stream_factory,
+use fastrapi_http::response::model::{
+    ResponseFormatter, prepare_response_model, response_type_adapter,
 };
-use fastrapi_http::response_type::ResponseFormatter;
+use fastrapi_http::response::stream::stream_factory;
 use fastrapi_http::status::body_allowed;
 use fastrapi_openapi::paths::endpoint_description;
 use fastrapi_pyutil::call::CallLayout;
@@ -61,7 +61,7 @@ fn generator_stream_factory(
                 .cast::<pyo3::types::PyType>()
                 .is_ok_and(|class| {
                     class
-                        .is_subclass_of::<fastrapi_http::sse::PyEventSourceResponse>()
+                        .is_subclass_of::<fastrapi_http::response::sse::PyEventSourceResponse>()
                         .unwrap_or(false)
                 }) =>
         {
@@ -153,7 +153,7 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
     let is_response_class = |candidate: &Bound<'_, PyAny>| {
         candidate.cast::<pyo3::types::PyType>().is_ok_and(|class| {
             class
-                .is_subclass_of::<fastrapi_http::responses::PyResponse>()
+                .is_subclass_of::<fastrapi_http::response::classes::PyResponse>()
                 .unwrap_or(false)
                 || py
                     .import("starlette.responses")

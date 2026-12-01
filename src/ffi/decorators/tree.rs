@@ -8,7 +8,7 @@ use crate::ffi::decorators::PyAPIRouter;
 use crate::ffi::openapi::add_route_objects;
 use fastrapi_core::path::{extract_path_param_names, join_path};
 use fastrapi_core::security::RouteSecurityRequirement;
-use fastrapi_http::response_type::ResponseType;
+use fastrapi_http::response::model::ResponseType;
 use fastrapi_openapi::document::deep_merge_json;
 use fastrapi_openapi::paths::parse_callbacks_to_json;
 use fastrapi_routing::analysis::get_response_type_from_class;
