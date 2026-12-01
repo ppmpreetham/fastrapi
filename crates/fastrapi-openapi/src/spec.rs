@@ -3,8 +3,7 @@
 //! the Python document that FastAPI's `openapi()` returns.
 
 use super::document::{Components, OpenApiSpec};
-use super::paths::build_paths_from_routes;
-use super::paths::{OperationIds, PathSettings};
+use super::paths::{OperationIds, PathSettings, RouteCollector, build_paths_from_routes};
 use super::schema::py_dicts_to_json_vec;
 use fastrapi_pyutil::json::py_dict_to_json;
 use fastrapi_routing::route::RouteEntry;
@@ -17,8 +16,6 @@ use serde_json::{Value, json};
 use simd_json::owned::Value as JsonValue;
 use std::iter::once;
 use tracing::debug;
-
-pub type RouteCollector = fn(Python<'_>, &Bound<'_, PyAny>) -> Option<Vec<RouteEntry>>;
 
 pub struct AppDocument<'a> {
     pub openapi_version: &'a str,

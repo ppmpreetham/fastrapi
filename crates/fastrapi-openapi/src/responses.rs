@@ -5,11 +5,11 @@
 use super::document::MediaType;
 use super::registry::SchemaRegistry;
 use super::schema::{BARE_BUILTIN_RETURNS, schema_title};
-use fastrapi_http::responses::PyHTMLResponse;
-use fastrapi_http::responses::PyJSONResponse;
-use fastrapi_http::responses::PyPlainTextResponse;
-use fastrapi_http::sse::PyEventSourceResponse;
-use fastrapi_http::sse::PyServerSentEvent;
+use fastrapi_http::response::classes::PyHTMLResponse;
+use fastrapi_http::response::classes::PyJSONResponse;
+use fastrapi_http::response::classes::PyPlainTextResponse;
+use fastrapi_http::response::sse::PyEventSourceResponse;
+use fastrapi_http::response::sse::PyServerSentEvent;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_routing::params::params_module;
 use fastrapi_routing::route::RouteHandler;

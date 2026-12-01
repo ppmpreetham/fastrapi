@@ -1,4 +1,4 @@
-use fastrapi_http::responses::PyHTMLResponse;
+use fastrapi_http::response::classes::PyHTMLResponse;
 use fastrapi_pyutil::imports::python_source_module;
 use fastrapi_pyutil::json::write_py_json;
 use pyo3::intern;

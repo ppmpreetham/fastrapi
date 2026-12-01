@@ -7,15 +7,12 @@ mod extra_responses;
 mod parameters;
 mod security;
 
-pub use callbacks::parse_callbacks_to_json;
-
 use super::document::{Operation, PathItem, Response, deep_merge_json};
 use super::registry::{SchemaRegistry, substitute};
 use super::responses::{ResponseClass, add_validation_error, success_content};
 use super::schema::{native_operation_id, schema_title};
-use super::spec::RouteCollector;
 use body::{build_request_body, password_form_body};
-use callbacks::operation_callbacks;
+use callbacks::{callbacks_document, operation_callbacks};
 use extra_responses::{additional_responses, combined_responses};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::strip_path_convertors;
@@ -36,6 +33,9 @@ use simd_json::serde::to_owned_value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::CString;
+
+/// Collects the routes of a router or an app, or `None` for an object that has no routes.
+pub type RouteCollector = fn(Python<'_>, &Bound<'_, PyAny>) -> Option<Vec<RouteEntry>>;
 
 fn route_object<'py>(
     py: Python<'py>,
@@ -339,7 +339,13 @@ fn build_operation(
         );
     let response_class = ResponseClass::of(py, handler.response.response_class.as_ref());
     let success = success_response(py, route, &response_class, &operation_id, registry);
-    let callbacks = operation_callbacks(py, route, settings.collect, schemas)?;
+    let callbacks = operation_callbacks(
+        py,
+        route,
+        settings.collect,
+        schemas,
+        &mut |routes, schemas| callback_paths(py, routes, settings.collect, schemas),
+    )?;
     let operation = Operation {
         summary: route
             .summary
@@ -393,6 +399,43 @@ fn build_operation(
         deep_merge_json(&mut operation_val, extra.clone());
     }
     Ok(operation_val)
+}
+
+/// The `callbacks` object of a route's `callbacks` argument.
+pub fn parse_callbacks_to_json(
+    py: Python<'_>,
+    callbacks: &Bound<'_, PyAny>,
+    collect: RouteCollector,
+) -> PyResult<Option<JsonValue>> {
+    callbacks_document(
+        py,
+        callbacks,
+        collect,
+        &mut IndexMap::new(),
+        &mut |routes, schemas| callback_paths(py, routes, collect, schemas),
+    )
+}
+
+/// The paths of callback routes. Like FastAPI, the security schemes of callbacks are not documented.
+fn callback_paths(
+    py: Python<'_>,
+    routes: &[RouteEntry],
+    collect: RouteCollector,
+    schemas: &mut IndexMap<String, JsonValue>,
+) -> PyResult<IndexMap<String, PathItem>> {
+    build_paths_from_routes(
+        py,
+        routes,
+        schemas,
+        &mut IndexMap::new(),
+        &mut OperationIds::default(),
+        PathSettings {
+            app_responses: None,
+            separate_input_output_schemas: false,
+            generate_unique_id_function: None,
+            collect,
+        },
+    )
 }
 
 #[must_use]
