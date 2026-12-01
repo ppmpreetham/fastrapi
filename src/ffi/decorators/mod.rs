@@ -1,21 +1,24 @@
 //! The `APIRouter` Python class and its route decorators.
-//! This module also flattens the router tree into a list of routes.
+//! The layers, from the lowest: `router` (the router data), `markers`, `init` (one route),
+//! `route_objects`, `tree` (included routers) and `api` with `requests` (the Python methods).
 
+mod api;
 mod init;
+mod markers;
 mod requests;
+mod route_objects;
+mod router;
 pub(crate) mod tree;
 
 pub(crate) use init::{
-    RouteOptionSet, add_api_route_kwargs, ensure_decorator_arguments, ensure_positional_count,
-    ensure_routed_path, mount_path,
+    RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments, ensure_decorator_arguments,
+    ensure_positional_count, ensure_routed_path, ensure_websocket_arguments, keyword_count,
+    mount_path,
 };
-pub use tree::flatten_router;
-pub(crate) use tree::walk_routers;
-mod router;
-
+pub(crate) use route_objects::is_plain_starlette_route;
 pub(crate) use router::{
-    LifespanEvent, api_router_type, collect_router_routes, ensure_api_route_arguments,
-    ensure_host_pattern, ensure_websocket_arguments, keyword_count, new_api_router,
-    warn_on_event_deprecated,
+    LifespanEvent, api_router_type, ensure_host_pattern, new_api_router, warn_on_event_deprecated,
 };
 pub use router::{PyAPIRouter, SubRouterMount};
+pub use tree::flatten_router;
+pub(crate) use tree::{collect_router_routes, walk_routers};

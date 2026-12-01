@@ -1,41 +1,28 @@
 //! The flattening of a tree of `APIRouter` objects into one list of routes.
 //! It applies the prefixes and the dependencies of the parent routers to each route.
 
-use super::init::{merge_tags, rebound_handler, security_requirements, websocket_plan};
-use super::router::SubRouterMount;
-use super::router::collect_router_routes;
-use crate::ffi::decorators::PyAPIRouter;
-use crate::ffi::openapi::add_route_objects;
+use super::init::{
+    merge_tags, rebound_handler, response_class_type, security_requirements, websocket_plan,
+};
+use super::markers::listed_markers;
+use super::router::{PyAPIRouter, SubRouterMount};
 use fastrapi_core::path::{extract_path_param_names, join_path};
 use fastrapi_core::security::RouteSecurityRequirement;
-use fastrapi_http::response::model::ResponseType;
 use fastrapi_openapi::document::deep_merge_json;
 use fastrapi_openapi::paths::parse_callbacks_to_json;
-use fastrapi_routing::analysis::get_response_type_from_class;
 use fastrapi_routing::dependencies::{
-    DependencyNode, collect_dependency_markers, listed_dependency_markers, merge_dependencies,
-    parse_external_dependencies,
+    DependencyNode, merge_dependencies, parse_external_dependencies,
 };
 use fastrapi_routing::route::{RouteEntry, RouteHandler, WebSocketEntry};
 use pyo3::Py;
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use simd_json::OwnedValue as JsonValue;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::take;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-pub(crate) fn ensure_unfrozen(frozen: &AtomicBool) -> PyResult<()> {
-    if frozen.load(Ordering::Acquire) {
-        return Err(PyRuntimeError::new_err(
-            "Cannot modify router after it has been frozen",
-        ));
-    }
-    Ok(())
-}
+use std::sync::atomic::Ordering;
 
 fn merge_responses(py: Python<'_>, layers: &[Option<&Py<PyAny>>]) -> Option<Py<PyAny>> {
     let dicts: Vec<Bound<'_, PyDict>> = layers
@@ -188,14 +175,6 @@ impl PyAPIRouter {
         Ok(version)
     }
 
-    pub fn mark_frozen(&self) {
-        self.frozen.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn ensure_mutable(&self) -> PyResult<()> {
-        ensure_unfrozen(&self.frozen)
-    }
-
     pub fn freeze(&self, py: Python<'_>) -> PyResult<()> {
         if self.frozen.load(Ordering::Acquire) && self.cached_flat.lock().is_some() {
             return Ok(());
@@ -225,7 +204,7 @@ impl PyAPIRouter {
             return Ok(Vec::new());
         }
         let router = Self::default();
-        add_route_objects(py, &router, routes.as_any())?;
+        router.add_route_objects(py, routes.as_any())?;
         Ok(take(&mut *router.route_entries.lock()))
     }
 
@@ -442,14 +421,6 @@ fn with_strict_content_type(handler: &Arc<RouteHandler>, strict: bool) -> Arc<Ro
     Arc::new(updated)
 }
 
-/// How a route renders plain return values with `class` as its `response_class`.
-pub(crate) fn response_class_type(py: Python<'_>, class: &Bound<'_, PyAny>) -> ResponseType {
-    match get_response_type_from_class(py, class) {
-        ResponseType::Auto => ResponseType::Custom,
-        builtin => builtin,
-    }
-}
-
 fn with_response_class(
     py: Python<'_>,
     handler: &Arc<RouteHandler>,
@@ -471,38 +442,6 @@ fn merge_callbacks(base: Option<&JsonValue>, extra: Option<&JsonValue>) -> Optio
             Some(merged)
         }
     }
-}
-
-/// The markers of several dependency lists in order, read now: FastAPI copies them at registration.
-pub(crate) fn chained_markers(
-    py: Python<'_>,
-    layers: &[Option<&Py<PyAny>>],
-) -> PyResult<Vec<Py<PyAny>>> {
-    let lists = layers
-        .iter()
-        .map(|layer| collect_dependency_markers(py, *layer))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(lists.into_iter().flatten().collect())
-}
-
-/// The markers of the `dependencies` lists in `layers`, in order, without a check.
-pub(crate) fn listed_markers(
-    py: Python<'_>,
-    layers: &[Option<&Py<PyAny>>],
-) -> PyResult<Vec<Py<PyAny>>> {
-    let lists = layers
-        .iter()
-        .map(|layer| listed_dependency_markers(py, *layer))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(lists.into_iter().flatten().collect())
-}
-
-pub fn validate_dependencies(py: Python<'_>, dependencies: Option<&Py<PyAny>>) -> PyResult<()> {
-    let markers = collect_dependency_markers(py, dependencies)?;
-    if !markers.is_empty() {
-        parse_external_dependencies(py, &markers, &[])?;
-    }
-    Ok(())
 }
 
 /// The routes of a router tree, in Starlette's order of matching.
@@ -634,4 +573,19 @@ fn prepend_chain_dependencies(
     merged.assign_execution_mode();
 
     Ok(Arc::new(merged))
+}
+
+/// The routes of a router or of one route object. Like FastAPI, which documents only real
+/// routes, an object that gives no routes is ignored, so an error here gives `None`.
+pub(crate) fn collect_router_routes(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> Option<Vec<RouteEntry>> {
+    if let Ok(router) = obj.cast::<PyAPIRouter>() {
+        return router.borrow().flatten(py).ok().map(|flat| flat.0.clone());
+    }
+    let routes = PyList::new(py, [obj]).ok()?;
+    let router = PyAPIRouter::default();
+    router.add_route_objects(py, routes.as_any()).ok()?;
+    router.snapshot(py).ok().map(|flat| flat.0)
 }

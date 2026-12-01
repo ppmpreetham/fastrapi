@@ -1,6 +1,7 @@
 //! Compatibility functions that copy the Python API of FastAPI.
 //! This module builds the `fastrapi` submodules for dependencies, security, exception handlers, OpenAPI and docs.
 
+use super::docs;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::exceptions::deprecation_warning_type;
 use fastrapi_openapi::schema::native_operation_id;
@@ -514,7 +515,7 @@ pub(crate) fn register_dependencies(parent: &Bound<'_, PyModule>) -> PyResult<()
 
 pub(crate) fn register_openapi_helpers(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
-    let docs = crate::ffi::docs::module(py)?;
+    let docs = docs::module(py)?;
     module.add_submodule(&docs)?;
     fastrapi_pyutil::imports::register_module(py, "fastrapi.openapi.docs", &docs)?;
     let models = python_source_module(

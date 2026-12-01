@@ -398,3 +398,41 @@ fn build_dump_options(
 
     Ok(Some(options.unbind()))
 }
+
+/// The number of keyword-only arguments of an `api_route` or `add_api_route` call.
+pub(crate) fn keyword_count(
+    methods: Option<&Bound<'_, PyAny>>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> usize {
+    usize::from(methods.is_some()) + kwargs.map_or(0, PyDictMethods::len)
+}
+
+/// Checks the arguments of `api_route(path, *, methods=None, ...)` as Python does.
+pub(crate) fn ensure_api_route_arguments(
+    callable: &str,
+    args: &Bound<'_, PyTuple>,
+    methods: Option<&Bound<'_, PyAny>>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<()> {
+    ensure_route_options(callable, kwargs, RouteOptionSet::Decorator)?;
+    ensure_positional_count(
+        callable,
+        (2, 2),
+        2 + args.len(),
+        keyword_count(methods, kwargs),
+    )
+}
+
+/// Checks the arguments of `websocket(path, name=None, *, dependencies=None)` as Python does.
+pub(crate) fn ensure_websocket_arguments(
+    callable: &str,
+    args: &Bound<'_, PyTuple>,
+    dependencies: Option<&Py<PyAny>>,
+) -> PyResult<()> {
+    ensure_positional_count(
+        callable,
+        (2, 3),
+        3 + args.len(),
+        usize::from(dependencies.is_some()),
+    )
+}

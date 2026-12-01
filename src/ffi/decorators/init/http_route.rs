@@ -1,22 +1,25 @@
 //! The decorator of an HTTP route: it analyzes the endpoint and adds the route to the router.
 
+use super::super::markers::chained_markers;
+use super::super::router::ensure_unfrozen;
 use super::options::RouteOptions;
 use super::{func_name, security_requirements};
-use crate::ffi::decorators::tree::{chained_markers, ensure_unfrozen, response_class_type};
 use ahash::AHashSet;
 use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::methods_in;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::response::model::{
-    ResponseFormatter, prepare_response_model, response_type_adapter,
+    ResponseFormatter, ResponseType, prepare_response_model, response_type_adapter,
 };
 use fastrapi_http::response::stream::stream_factory;
 use fastrapi_http::status::body_allowed;
 use fastrapi_openapi::paths::endpoint_description;
 use fastrapi_pyutil::call::CallLayout;
 use fastrapi_pyutil::json::{SerializationHint, json_to_py_object, py_any_to_json};
-use fastrapi_routing::analysis::{ParsedRouteMetadata, parse_route_metadata};
+use fastrapi_routing::analysis::{
+    ParsedRouteMetadata, get_response_type_from_class, parse_route_metadata,
+};
 use fastrapi_routing::dependencies::{
     OverrideCache, merge_dependencies, parse_external_dependencies,
 };
@@ -637,5 +640,13 @@ impl RouteDecorator {
             instance.setattr(key_str.as_str(), &value)?;
         }
         Ok(Some(instance.unbind()))
+    }
+}
+
+/// How a route renders plain return values with `class` as its `response_class`.
+pub(crate) fn response_class_type(py: Python<'_>, class: &Bound<'_, PyAny>) -> ResponseType {
+    match get_response_type_from_class(py, class) {
+        ResponseType::Auto => ResponseType::Custom,
+        builtin => builtin,
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! Path matching uses the canonical parameter parser of the crate
 
+use super::compat::py_dependant;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -832,9 +833,7 @@ fn cached_route_value<'py>(
     if let Some(value) = instance.get_item(slot)? {
         return Ok(value);
     }
-    let value = crate::ffi::compat::py_dependant(py)?
-        .getattr(builder)?
-        .call1((route,))?;
+    let value = py_dependant(py)?.getattr(builder)?.call1((route,))?;
     instance.set_item(slot, &value)?;
     Ok(value)
 }
