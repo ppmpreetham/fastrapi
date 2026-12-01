@@ -2,69 +2,17 @@
 //! This module builds the `fastrapi` submodules for dependencies, security, exception handlers, OpenAPI and docs.
 
 use super::docs;
+use super::helpers::{add_lazy_attributes, py_dependant, py_helpers};
+use super::placeholder::get_value_or_default;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::exceptions::deprecation_warning_type;
 use fastrapi_openapi::schema::native_operation_id;
-pub(crate) use fastrapi_pyutil::imports::python_source_module;
-use fastrapi_routing::dependencies::register_shared_rules;
+use fastrapi_pyutil::imports::python_source_module;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::prelude::*;
-use pyo3::types::IntoPyDict;
-use pyo3::types::{PyAny, PyDict, PyList, PyModule, PyTuple, PyType};
+use pyo3::types::{PyAny, PyDict, PyList, PyModule};
 use pyo3::{Bound, intern};
 use std::collections::HashSet;
-
-const PY_HELPERS: &str = include_str!("py/helpers.py");
-const PY_DEPENDANT: &str = include_str!("py/dependant.py");
-static PY_DEPENDANT_MODULE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::PyOnceLock::new();
-
-pub(crate) fn py_dependant(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    PY_DEPENDANT_MODULE
-        .get_or_try_init(py, || {
-            let module = python_source_module(
-                py,
-                PY_DEPENDANT,
-                c"fastrapi/dependencies/_dependant.py",
-                c"fastrapi.dependencies._dependant",
-            )?;
-            register_shared_rules(&module)?;
-            Ok::<_, PyErr>(module.unbind())
-        })
-        .map(|module| module.bind(py).clone())
-}
-
-static PY_HELPERS_MODULE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::PyOnceLock::new();
-
-pub(crate) fn py_helpers(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    PY_HELPERS_MODULE
-        .get_or_try_init(py, || {
-            python_source_module(
-                py,
-                PY_HELPERS,
-                c"fastrapi/_helpers.py",
-                c"fastrapi._helpers",
-            )
-            .map(Bound::unbind)
-        })
-        .map(|module| module.bind(py).clone())
-}
-
-/// Starlette's `WSGIMiddleware`, whose module warns on import.
-pub(crate) const WSGI_MIDDLEWARE: (&str, &str) = ("WSGIMiddleware", "starlette.middleware.wsgi");
-/// Starlette's `TestClient`, whose module warns on import when only `httpx` is installed.
-pub(crate) const TEST_CLIENT: (&str, &str) = ("TestClient", "starlette.testclient");
-
-/// Adds the `(name, source module)` attributes to `module`, imported on first use.
-pub(crate) fn add_lazy_attributes(
-    module: &Bound<'_, PyModule>,
-    sources: &[(&str, &str)],
-) -> PyResult<()> {
-    let py = module.py();
-    py_helpers(py)?
-        .getattr("install_lazy_attributes")?
-        .call1((module, sources.iter().copied().into_py_dict(py)?))?;
-    Ok(())
-}
 
 pub(crate) fn register_security(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = parent.py();
@@ -332,85 +280,6 @@ fn generate_unique_id(route: &Bound<'_, PyAny>) -> PyResult<String> {
         &path.to_cow()?,
         &method?.str()?.to_cow()?,
     ))
-}
-
-#[pyclass(
-    name = "DefaultPlaceholder",
-    module = "fastrapi.datastructures",
-    frozen
-)]
-pub(crate) struct DefaultPlaceholder {
-    #[pyo3(get)]
-    value: Py<PyAny>,
-}
-
-#[pymethods]
-impl DefaultPlaceholder {
-    #[new]
-    pub(crate) const fn new(value: Py<PyAny>) -> Self {
-        Self { value }
-    }
-
-    fn __bool__(&self, py: Python<'_>) -> PyResult<bool> {
-        self.value.bind(py).is_truthy()
-    }
-
-    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        match other.cast::<Self>() {
-            Ok(other) => self.value.bind(py).eq(other.get().value.bind(py)),
-            Err(_) => Ok(false),
-        }
-    }
-}
-
-#[pyfunction(name = "Default")]
-pub(crate) const fn default_placeholder(value: Py<PyAny>) -> DefaultPlaceholder {
-    DefaultPlaceholder::new(value)
-}
-
-pub(crate) fn register_default_placeholder(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = module.py();
-    module.add_class::<DefaultPlaceholder>()?;
-    module.add_function(wrap_pyfunction!(default_placeholder, module)?)?;
-    module.add("_Unset", DefaultPlaceholder::new(py.None()))?;
-    let default_type = py
-        .import("typing")?
-        .getattr("TypeVar")?
-        .call1(("DefaultType",))?;
-    module.add("DefaultType", default_type)
-}
-
-/// Pass items or `DefaultPlaceholder`s by descending priority.
-///
-/// The first one to _not_ be a `DefaultPlaceholder` will be returned.
-///
-/// Otherwise, the first item (a `DefaultPlaceholder`) will be returned.
-#[pyfunction]
-#[pyo3(signature = (first_item, *extra_items))]
-fn get_value_or_default(
-    py: Python<'_>,
-    first_item: Py<PyAny>,
-    extra_items: &Bound<'_, PyTuple>,
-) -> Py<PyAny> {
-    if !first_item.bind(py).is_instance_of::<DefaultPlaceholder>() {
-        return first_item;
-    }
-    extra_items
-        .iter()
-        .find(|item| !item.is_instance_of::<DefaultPlaceholder>())
-        .map_or(first_item, Bound::unbind)
-}
-
-pub(crate) fn register_virtual_bases(
-    py: Python<'_>,
-    bases: &[(&str, &str, Bound<'_, PyType>)],
-) -> PyResult<()> {
-    for (module, name, class) in bases {
-        py.import(*module)?
-            .getattr(*name)?
-            .call_method1("register", (class,))?;
-    }
-    Ok(())
 }
 
 pub(crate) fn register_types(module: &Bound<'_, PyModule>) -> PyResult<()> {

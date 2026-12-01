@@ -2,7 +2,7 @@
 //! Third-party code reads some of them from there, so the fastrapi modules have them too.
 //! it runs once at import time.
 
-use super::compat::{add_lazy_attributes, py_helpers};
+use super::helpers::{add_lazy_attributes, py_helpers};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 

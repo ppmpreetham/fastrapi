@@ -2,7 +2,7 @@
 //! Each route object is added to a router as its decorator would add it.
 
 use super::router::PyAPIRouter;
-use crate::ffi::compat::DefaultPlaceholder;
+use crate::ffi::placeholder::DefaultPlaceholder;
 use crate::ffi::routing::{PyAPIWebSocketRoute, PyRouteEntry, method_flags};
 use fastrapi_core::method::methods_in;
 use fastrapi_routing::route::{RouteEntry, WebSocketRouteClass};
@@ -82,7 +82,7 @@ impl PyAPIRouter {
                 continue;
             }
             if is_plain_starlette_route(py, &route) {
-                add_plain_route(router, &route, &path, &endpoint)?;
+                router.add_plain_route(&route, &path, &endpoint)?;
                 continue;
             }
             let Some(methods) = route.getattr("methods").ok().filter(|m| !m.is_none()) else {
@@ -115,24 +115,24 @@ impl PyAPIRouter {
         }
         Ok(())
     }
-}
 
-/// Adds a plain Starlette `Route` as `add_route` does: like FastAPI, the endpoint gets the request.
-fn add_plain_route(
-    router: &PyAPIRouter,
-    route: &Bound<'_, PyAny>,
-    path: &str,
-    endpoint: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    router.add_starlette_route(
-        route.py(),
-        path,
-        endpoint,
-        route
-            .getattr("methods")?
-            .extract::<Option<HashSet<String>>>()?
-            .map(|methods| methods.into_iter().collect()),
-        route.getattr("name")?.extract()?,
-        route.getattr("include_in_schema")?.extract()?,
-    )
+    /// Adds a plain Starlette `Route` as `add_route` does: like FastAPI, the endpoint gets the request.
+    fn add_plain_route(
+        &self,
+        route: &Bound<'_, PyAny>,
+        path: &str,
+        endpoint: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.add_starlette_route(
+            route.py(),
+            path,
+            endpoint,
+            route
+                .getattr("methods")?
+                .extract::<Option<HashSet<String>>>()?
+                .map(|methods| methods.into_iter().collect()),
+            route.getattr("name")?.extract()?,
+            route.getattr("include_in_schema")?.extract()?,
+        )
+    }
 }

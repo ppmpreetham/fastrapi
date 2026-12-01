@@ -7,10 +7,11 @@ use super::init::{
 use super::markers::{chained_markers, listed_markers, validate_dependencies};
 use super::router::{
     PyAPIRouter, SubRouterMount, ensure_host_pattern, ensure_valid_prefix, register_event_handler,
-    router_argument, warn_on_event_deprecated,
+    warn_on_event_deprecated,
 };
-use crate::ffi::compat::{DefaultPlaceholder, py_helpers};
 use crate::ffi::frontend::{CheckDir, FrontendMount};
+use crate::ffi::helpers::py_helpers;
+use crate::ffi::placeholder::DefaultPlaceholder;
 use crate::ffi::routing::{GENERATE_UNIQUE_ID, api_route_type, method_flags, route_objects};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::PyFastAPIError;
@@ -30,17 +31,19 @@ cached_py_import!(STARLETTE_ROUTER, "starlette.routing", "Router");
 cached_py_import!(STARLETTE_MATCH, "starlette.routing", "Match");
 cached_py_import!(FASTAPI, "fastrapi", "FastAPI");
 
-/// An app without documentation routes that includes `router`. The app class is the public
-/// `fastrapi.FastAPI`, because the app is a higher layer than the router.
-fn router_app<'py>(router: &Bound<'py, PyAPIRouter>) -> PyResult<Bound<'py, PyAny>> {
-    let py = router.py();
-    let kwargs = PyDict::new(py);
-    for name in ["openapi_url", "docs_url", "redoc_url"] {
-        kwargs.set_item(name, py.None())?;
+impl PyAPIRouter {
+    /// An app without documentation routes that includes this router. The app class is the
+    /// public `fastrapi.FastAPI`, because the app is a higher layer than the router.
+    fn standalone_app<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let kwargs = PyDict::new(py);
+        for name in ["openapi_url", "docs_url", "redoc_url"] {
+            kwargs.set_item(name, py.None())?;
+        }
+        let app = FASTAPI.get(py)?.call((), Some(&kwargs))?;
+        app.call_method1("include_router", (slf,))?;
+        Ok(app)
     }
-    let app = FASTAPI.get(py)?.call((), Some(&kwargs))?;
-    app.call_method1("include_router", (router,))?;
-    Ok(app)
 }
 
 #[pymethods]
@@ -51,7 +54,7 @@ impl PyAPIRouter {
         receive: &Bound<'py, PyAny>,
         send: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::asgi_app(slf, router_app)?.call1((scope, receive, send))
+        Self::asgi_app(slf, Self::standalone_app)?.call1((scope, receive, send))
     }
 
     fn app<'py>(
@@ -459,7 +462,7 @@ impl PyAPIRouter {
         generate_unique_id_function: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let py = router.py();
-        let router = &router_argument(router)?;
+        let router = &Self::from_argument(router)?;
         if ptr::eq(self, &raw const *router.borrow()) {
             return Err(PyAssertionError::new_err(
                 "Cannot include the same APIRouter instance into itself. Did you mean to include a different router?",

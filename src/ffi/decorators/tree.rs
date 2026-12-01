@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::take;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn merge_responses(py: Python<'_>, layers: &[Option<&Py<PyAny>>]) -> Option<Py<PyAny>> {
     let dicts: Vec<Bound<'_, PyDict>> = layers
@@ -72,69 +72,69 @@ fn fill_path(py: Python<'_>, template: &str, params: &Bound<'_, PyDict>) -> PyRe
     Ok(filled)
 }
 
-/// Visits `root` and each router it includes, with the full path prefix of each router.
-/// The walk stops at the first value that `visit` returns.
-pub(crate) fn walk_routers<T>(
-    py: Python<'_>,
-    root: &PyAPIRouter,
-    mut visit: impl FnMut(&PyAPIRouter, &str) -> PyResult<Option<T>>,
-) -> PyResult<Option<T>> {
-    let mut stack = vec![(root.clone(), String::new())];
-    while let Some((router, prefix)) = stack.pop() {
-        let full_prefix = join_path(&prefix, &router.prefix);
-        if let Some(found) = visit(&router, &full_prefix)? {
-            return Ok(Some(found));
+impl PyAPIRouter {
+    /// Visits this router and each router it includes, with the full path prefix of each
+    /// router. The walk stops at the first value that `visit` returns.
+    pub(crate) fn walk<T>(
+        &self,
+        py: Python<'_>,
+        mut visit: impl FnMut(&Self, &str) -> PyResult<Option<T>>,
+    ) -> PyResult<Option<T>> {
+        let mut stack = vec![(self.clone(), String::new())];
+        while let Some((router, prefix)) = stack.pop() {
+            let full_prefix = join_path(&prefix, &router.prefix);
+            if let Some(found) = visit(&router, &full_prefix)? {
+                return Ok(Some(found));
+            }
+            for sub in router.sub_routers.lock().iter() {
+                stack.push((
+                    sub.router.bind(py).borrow().clone(),
+                    join_path(&full_prefix, &sub.prefix),
+                ));
+            }
         }
-        for sub in router.sub_routers.lock().iter() {
-            stack.push((
-                sub.router.bind(py).borrow().clone(),
-                join_path(&full_prefix, &sub.prefix),
-            ));
-        }
+        Ok(None)
     }
-    Ok(None)
-}
 
-/// The URL of the route of `router` that has this name and exactly these path parameters.
-fn named_url_path(
-    router: &PyAPIRouter,
-    full_prefix: &str,
-    name: &str,
-    params: &HashMap<String, String>,
-    path_params: &Bound<'_, PyDict>,
-) -> PyResult<Option<Py<PyAny>>> {
-    let py = path_params.py();
-    let mut candidates: Vec<(String, &str)> = router
-        .route_entries
-        .lock()
-        .iter()
-        .filter(|entry| entry.name == name)
-        .map(|entry| (entry.path.clone(), "http"))
-        .collect();
-    candidates.extend(
-        router
-            .websocket_entries
+    /// The URL of the route of this router that has this name and exactly these path parameters.
+    fn named_url_path(
+        &self,
+        full_prefix: &str,
+        name: &str,
+        params: &HashMap<String, String>,
+        path_params: &Bound<'_, PyDict>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let py = path_params.py();
+        let mut candidates: Vec<(String, &str)> = self
+            .route_entries
             .lock()
             .iter()
             .filter(|entry| entry.name == name)
-            .map(|entry| (entry.path.clone(), "websocket")),
-    );
-    for (path, protocol) in candidates {
-        let template = join_path(full_prefix, &path);
-        let expected = extract_path_param_names(&template);
-        if expected.len() == params.len() && expected.iter().all(|param| params.contains_key(param))
-        {
-            let url_path = py
-                .import("starlette.datastructures")?
-                .getattr("URLPath")?
-                .call1((fill_path(py, &template, path_params)?, protocol))?;
-            return Ok(Some(url_path.unbind()));
+            .map(|entry| (entry.path.clone(), "http"))
+            .collect();
+        candidates.extend(
+            self.websocket_entries
+                .lock()
+                .iter()
+                .filter(|entry| entry.name == name)
+                .map(|entry| (entry.path.clone(), "websocket")),
+        );
+        for (path, protocol) in candidates {
+            let template = join_path(full_prefix, &path);
+            let expected = extract_path_param_names(&template);
+            if expected.len() == params.len()
+                && expected.iter().all(|param| params.contains_key(param))
+            {
+                let url_path = py
+                    .import("starlette.datastructures")?
+                    .getattr("URLPath")?
+                    .call1((fill_path(py, &template, path_params)?, protocol))?;
+                return Ok(Some(url_path.unbind()));
+            }
         }
+        Ok(None)
     }
-    Ok(None)
-}
 
-impl PyAPIRouter {
     pub(crate) fn url_path_for_name(
         &self,
         py: Python<'_>,
@@ -146,8 +146,8 @@ impl PyAPIRouter {
         for (key, value) in path_params.iter() {
             params.insert(key.extract::<String>()?, value.str()?.to_string());
         }
-        let found = walk_routers(py, self, |router, full_prefix| {
-            named_url_path(router, full_prefix, name, &params, &path_params)
+        let found = self.walk(py, |router, full_prefix| {
+            router.named_url_path(full_prefix, name, &params, &path_params)
         })?;
         if let Some(url_path) = found {
             return Ok(url_path);
@@ -164,7 +164,7 @@ impl PyAPIRouter {
     /// `_get_routes_version`: the cached OpenAPI document is made again when it changes.
     pub(crate) fn routes_version(&self, py: Python<'_>) -> PyResult<usize> {
         let mut version = 0;
-        walk_routers(py, self, |router, _| {
+        self.walk(py, |router, _| {
             version += router.route_entries.lock().len()
                 + router.websocket_entries.lock().len()
                 + router.sub_routers.lock().len()
@@ -179,7 +179,7 @@ impl PyAPIRouter {
         if self.frozen.load(Ordering::Acquire) && self.cached_flat.lock().is_some() {
             return Ok(());
         }
-        let flat = Arc::new(flatten_router(py, self, true)?);
+        let flat = Arc::new(self.flatten_tree(py, true)?);
         *self.cached_flat.lock() = Some(flat);
         self.mark_frozen();
         Ok(())
@@ -187,12 +187,12 @@ impl PyAPIRouter {
 
     pub fn flatten(&self, py: Python<'_>) -> PyResult<Arc<(Vec<RouteEntry>, Vec<WebSocketEntry>)>> {
         if !self.frozen.load(Ordering::Acquire) {
-            return flatten_router(py, self, false).map(Arc::new);
+            return self.flatten_tree(py, false).map(Arc::new);
         }
         if let Some(cached) = self.cached_flat.lock().as_ref() {
             return Ok(cached.clone());
         }
-        let flat = Arc::new(flatten_router(py, self, false)?);
+        let flat = Arc::new(self.flatten_tree(py, false)?);
         *self.cached_flat.lock() = Some(flat.clone());
         Ok(flat)
     }
@@ -209,8 +209,97 @@ impl PyAPIRouter {
     }
 
     pub fn snapshot(&self, py: Python<'_>) -> PyResult<(Vec<RouteEntry>, Vec<WebSocketEntry>)> {
-        flatten_router(py, self, false)
+        self.flatten_tree(py, false)
     }
+
+    /// The routes of the router tree, in Starlette's order of matching. With `freeze`, the
+    /// routers can no longer change.
+    fn flatten_tree(
+        &self,
+        py: Python<'_>,
+        freeze: bool,
+    ) -> PyResult<(Vec<RouteEntry>, Vec<WebSocketEntry>)> {
+        let mut flat = FlatRoutes::default();
+        flatten_level(py, Level::root(self.node(py)?), freeze, &mut flat)?;
+        // Like FastAPI's `_low_priority_routes`, they are tried after every other route.
+        flat.routes.append(&mut flat.low_priority);
+        Ok((flat.routes, flat.websockets))
+    }
+
+    /// This router and the routers it includes, with what the flattening reads from them.
+    fn node(&self, py: Python<'_>) -> PyResult<RouterNode> {
+        let includes = self.sub_routers.lock().clone();
+        Ok(RouterNode {
+            prefix: self.prefix.clone(),
+            tags: self.tags.clone(),
+            responses: self.responses.clone(),
+            strict_content_type: self.strict_content_type,
+            unique_id: self.generate_unique_id_function.clone(),
+            include_in_schema: self.include_in_schema,
+            deprecated: self.deprecated,
+            default_response_class: self.default_response_class.clone(),
+            frozen: Arc::clone(&self.frozen),
+            low_priority: self.low_priority_entries(py)?,
+            routes: self.route_entries.lock().clone(),
+            websockets: self.websocket_entries.lock().clone(),
+            callbacks: None,
+            includes: includes
+                .into_iter()
+                .map(|sub| Self::included_node(py, sub))
+                .collect::<PyResult<_>>()?,
+        })
+    }
+
+    /// The node of an included router, with the callbacks of the include as JSON.
+    fn included_node(
+        py: Python<'_>,
+        sub: SubRouterMount<Py<Self>>,
+    ) -> PyResult<SubRouterMount<RouterNode>> {
+        let mut node = sub.router.bind(py).borrow().node(py)?;
+        node.callbacks = sub
+            .callbacks
+            .as_ref()
+            .map(|callbacks| {
+                parse_callbacks_to_json(py, callbacks.bind(py), Self::documented_routes)
+            })
+            .transpose()?
+            .flatten();
+        Ok(sub.with_router(node))
+    }
+
+    /// The routes of a router or of one route object. Like FastAPI, which documents only real
+    /// routes, an object that gives no routes is ignored, so an error here gives `None`.
+    pub(crate) fn documented_routes(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+    ) -> Option<Vec<RouteEntry>> {
+        if let Ok(router) = obj.cast::<Self>() {
+            return router.borrow().flatten(py).ok().map(|flat| flat.0.clone());
+        }
+        let routes = PyList::new(py, [obj]).ok()?;
+        let router = Self::default();
+        router.add_route_objects(py, routes.as_any()).ok()?;
+        router.snapshot(py).ok().map(|flat| flat.0)
+    }
+}
+
+/// A router of the tree, with what the flattening reads from it.
+struct RouterNode {
+    prefix: String,
+    tags: Vec<String>,
+    responses: Option<Py<PyAny>>,
+    strict_content_type: Option<bool>,
+    unique_id: Option<Py<PyAny>>,
+    include_in_schema: bool,
+    deprecated: Option<bool>,
+    default_response_class: Option<Py<PyAny>>,
+    frozen: Arc<AtomicBool>,
+    low_priority: Vec<RouteEntry>,
+    routes: Vec<RouteEntry>,
+    websockets: Vec<WebSocketEntry>,
+    /// The callbacks of the include that added this router, as JSON.
+    callbacks: Option<JsonValue>,
+    includes: Vec<SubRouterMount<Self>>,
 }
 
 type ChainDependencies = Vec<Py<PyAny>>;
@@ -219,7 +308,7 @@ type ChainCache = HashMap<Vec<String>, Vec<DependencyNode>>;
 /// A router on the walk of the tree, with the settings that its parent routers give.
 #[must_use]
 struct Level {
-    router: PyAPIRouter,
+    node: RouterNode,
     prefix: String,
     tags: Vec<String>,
     dependencies: ChainDependencies,
@@ -233,9 +322,9 @@ struct Level {
 }
 
 impl Level {
-    fn root(router: &PyAPIRouter) -> Self {
+    const fn root(node: RouterNode) -> Self {
         Self {
-            router: router.clone(),
+            node,
             prefix: String::new(),
             tags: Vec::new(),
             dependencies: ChainDependencies::new(),
@@ -269,12 +358,12 @@ impl<'a> Scope<'a> {
     ) -> PyResult<Self> {
         let responses = merge_responses(
             py,
-            &[level.responses.as_ref(), level.router.responses.as_ref()],
+            &[level.responses.as_ref(), level.node.responses.as_ref()],
         );
         if freeze {
-            level.router.mark_frozen();
+            level.node.frozen.store(true, Ordering::Release);
         }
-        let tags = merge_tags(take(&mut level.tags), &level.router.tags);
+        let tags = merge_tags(take(&mut level.tags), &level.node.tags);
         let level = &*level;
         // the routes and the includes of the router copied its dependencies at registration.
         let chain_security = if level.dependencies.is_empty() {
@@ -287,13 +376,10 @@ impl<'a> Scope<'a> {
         };
         Ok(Self {
             level,
-            full_prefix: join_path(&level.prefix, &level.router.prefix),
+            full_prefix: join_path(&level.prefix, &level.node.prefix),
             tags,
             responses,
-            strict_content_type: level
-                .router
-                .strict_content_type
-                .or(level.strict_content_type),
+            strict_content_type: level.node.strict_content_type.or(level.strict_content_type),
             chain_security,
         })
     }
@@ -371,29 +457,24 @@ impl<'a> Scope<'a> {
     }
 
     /// The level of a router that the router of this level includes.
-    fn child(&self, py: Python<'_>, sub: SubRouterMount) -> PyResult<Level> {
+    fn child(&self, py: Python<'_>, sub: SubRouterMount<RouterNode>) -> Level {
         let level = self.level;
-        let router = &level.router;
-        let sub_router = sub.router.bind(py).borrow().clone();
+        let router = &level.node;
+        let mut sub_node = sub.router;
+        let sub_callbacks = sub_node.callbacks.take();
 
         let mut sub_deps = level.dependencies.clone();
         sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
 
-        let sub_callbacks = sub
-            .callbacks
-            .as_ref()
-            .map(|callbacks| parse_callbacks_to_json(py, callbacks.bind(py), collect_router_routes))
-            .transpose()?
-            .flatten();
-        Ok(Level {
-            router: sub_router,
+        Level {
+            node: sub_node,
             prefix: join_path(&self.full_prefix, &sub.prefix),
             tags: merge_tags(self.tags.clone(), sub.tags),
             dependencies: sub_deps,
             unique_id: sub
                 .generate_unique_id_function
                 .as_ref()
-                .or(router.generate_unique_id_function.as_ref())
+                .or(router.unique_id.as_ref())
                 .or(level.unique_id.as_ref())
                 .map(|function| function.clone_ref(py)),
             responses: merge_responses(py, &[self.responses.as_ref(), sub.responses.as_ref()]),
@@ -411,7 +492,7 @@ impl<'a> Scope<'a> {
                 .or(level.response_class.as_ref())
                 .map(|class| class.clone_ref(py)),
             strict_content_type: self.strict_content_type,
-        })
+        }
     }
 }
 
@@ -452,18 +533,6 @@ struct FlatRoutes {
     websockets: Vec<WebSocketEntry>,
 }
 
-pub fn flatten_router(
-    py: Python<'_>,
-    root: &PyAPIRouter,
-    freeze: bool,
-) -> PyResult<(Vec<RouteEntry>, Vec<WebSocketEntry>)> {
-    let mut flat = FlatRoutes::default();
-    flatten_level(py, Level::root(root), freeze, &mut flat)?;
-    // Like FastAPI's `_low_priority_routes`, they are tried after every other route.
-    flat.routes.append(&mut flat.low_priority);
-    Ok((flat.routes, flat.websockets))
-}
-
 /// Adds the routes of one router and of the routers it includes. Like Starlette, which
 /// matches in order, the routes of an included router come where it was included.
 fn flatten_level(
@@ -473,19 +542,19 @@ fn flatten_level(
     flat: &mut FlatRoutes,
 ) -> PyResult<()> {
     let mut chain_cache = ChainCache::new();
+    let node = &mut level.node;
+    let low_priority = take(&mut node.low_priority);
+    let mut routes = take(&mut node.routes).into_iter();
+    let mut websockets = take(&mut node.websockets).into_iter();
+    let includes = take(&mut node.includes);
     let scope = Scope::enter(py, &mut level, freeze, &mut chain_cache)?;
-    let router = &scope.level.router;
 
-    for entry in router.low_priority_entries(py)? {
+    for entry in low_priority {
         flat.low_priority
             .push(scope.route(py, entry, &mut chain_cache)?);
     }
-    let ws_entries = router.websocket_entries.lock().clone();
-    let mut routes = router.route_entries.lock().clone().into_iter();
-    let mut websockets = ws_entries.into_iter();
     let (mut routes_taken, mut websockets_taken) = (0, 0);
-    let subs = router.sub_routers.lock().clone();
-    for sub in subs {
+    for sub in includes {
         for entry in routes
             .by_ref()
             .take(sub.routes_before.saturating_sub(routes_taken))
@@ -501,7 +570,7 @@ fn flatten_level(
         }
         routes_taken = routes_taken.max(sub.routes_before);
         websockets_taken = websockets_taken.max(sub.websockets_before);
-        flatten_level(py, scope.child(py, sub)?, freeze, flat)?;
+        flatten_level(py, scope.child(py, sub), freeze, flat)?;
     }
     for entry in routes {
         flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
@@ -573,19 +642,4 @@ fn prepend_chain_dependencies(
     merged.assign_execution_mode();
 
     Ok(Arc::new(merged))
-}
-
-/// The routes of a router or of one route object. Like FastAPI, which documents only real
-/// routes, an object that gives no routes is ignored, so an error here gives `None`.
-pub(crate) fn collect_router_routes(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> Option<Vec<RouteEntry>> {
-    if let Ok(router) = obj.cast::<PyAPIRouter>() {
-        return router.borrow().flatten(py).ok().map(|flat| flat.0.clone());
-    }
-    let routes = PyList::new(py, [obj]).ok()?;
-    let router = PyAPIRouter::default();
-    router.add_route_objects(py, routes.as_any()).ok()?;
-    router.snapshot(py).ok().map(|flat| flat.0)
 }

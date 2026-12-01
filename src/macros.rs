@@ -75,7 +75,7 @@ macro_rules! generate_http_methods {
             fn route<'py>(slf: &pyo3::Bound<'py, Self>, path: String, methods: Option<Vec<String>>, name: Option<String>, include_in_schema: bool) -> pyo3::prelude::PyResult<pyo3::Bound<'py, pyo3::prelude::PyAny>> {
                 use pyo3::prelude::PyAnyMethods;
                 let add_route = slf.getattr(pyo3::intern!(slf.py(), "add_route"))?;
-                $crate::ffi::compat::py_helpers(slf.py())?
+                $crate::ffi::helpers::py_helpers(slf.py())?
                     .getattr(pyo3::intern!(slf.py(), "route_decorator"))?
                     .call1((add_route, path, methods, name, include_in_schema))
             }

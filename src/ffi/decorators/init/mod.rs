@@ -14,7 +14,7 @@ pub(crate) use options::{
 use super::markers::chained_markers;
 use super::router::PyAPIRouter;
 use super::router::ensure_unfrozen;
-use crate::ffi::compat::py_helpers;
+use crate::ffi::helpers::py_helpers;
 use crate::ffi::routing::{method_flags, parse_http_method};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};

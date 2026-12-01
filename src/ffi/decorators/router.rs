@@ -59,7 +59,7 @@ pub struct PyAPIRouter {
 
     pub route_entries: Arc<Mutex<Vec<RouteEntry>>>,
     pub websocket_entries: Arc<Mutex<Vec<WebSocketEntry>>>,
-    pub sub_routers: Arc<Mutex<Vec<SubRouterMount>>>,
+    pub sub_routers: Arc<Mutex<Vec<SubRouterMount<Py<Self>>>>>,
     pub frozen: Arc<AtomicBool>,
     pub cached_flat: Arc<Mutex<Option<Arc<(Vec<RouteEntry>, Vec<WebSocketEntry>)>>>>,
     pub startup_handlers: Arc<Mutex<Vec<Py<PyAny>>>>,
@@ -306,24 +306,27 @@ impl Default for PyAPIRouter {
     }
 }
 
-/// FastAPI reads `router._contains_router` first, so a non-router raises `AttributeError`.
-pub(crate) fn router_argument<'py>(
-    router: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAPIRouter>> {
-    router.cast::<PyAPIRouter>().cloned().map_err(|_| {
-        PyAttributeError::new_err(format!(
-            "'{}' object has no attribute '_contains_router'",
-            router
-                .get_type()
-                .name()
-                .map_or_else(|_| "?".into(), |name| name.to_string())
-        ))
-    })
+impl PyAPIRouter {
+    /// The router of an `include_router` argument. FastAPI reads `router._contains_router`
+    /// first, so a non-router raises `AttributeError`.
+    pub(super) fn from_argument<'py>(router: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Self>> {
+        router.cast::<Self>().cloned().map_err(|_| {
+            PyAttributeError::new_err(format!(
+                "'{}' object has no attribute '_contains_router'",
+                router
+                    .get_type()
+                    .name()
+                    .map_or_else(|_| "?".into(), |name| name.to_string())
+            ))
+        })
+    }
 }
 
+/// A router that another router includes, with the settings of the include. `R` is the
+/// included router: the router object, or the node that the flattening of the tree reads.
 #[derive(Clone)]
-pub struct SubRouterMount {
-    pub router: Py<PyAPIRouter>,
+pub struct SubRouterMount<R> {
+    pub router: R,
     /// The number of HTTP routes of the parent router when it included this one. Like
     /// Starlette, which matches in order, the routes of the parent before them match first.
     pub routes_before: usize,
@@ -338,6 +341,26 @@ pub struct SubRouterMount {
     pub default_response_class: Option<Py<PyAny>>,
     pub generate_unique_id_function: Option<Py<PyAny>>,
     pub callbacks: Option<Py<PyAny>>,
+}
+
+impl<R> SubRouterMount<R> {
+    /// The same include with another form of the included router.
+    pub(super) fn with_router<T>(self, router: T) -> SubRouterMount<T> {
+        SubRouterMount {
+            router,
+            routes_before: self.routes_before,
+            websockets_before: self.websockets_before,
+            prefix: self.prefix,
+            tags: self.tags,
+            dependencies: self.dependencies,
+            responses: self.responses,
+            deprecated: self.deprecated,
+            include_in_schema: self.include_in_schema,
+            default_response_class: self.default_response_class,
+            generate_unique_id_function: self.generate_unique_id_function,
+            callbacks: self.callbacks,
+        }
+    }
 }
 
 pub(crate) fn ensure_unfrozen(frozen: &AtomicBool) -> PyResult<()> {

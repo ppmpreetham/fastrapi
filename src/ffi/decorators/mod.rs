@@ -20,5 +20,3 @@ pub(crate) use router::{
     LifespanEvent, api_router_type, ensure_host_pattern, new_api_router, warn_on_event_deprecated,
 };
 pub use router::{PyAPIRouter, SubRouterMount};
-pub use tree::flatten_router;
-pub(crate) use tree::{collect_router_routes, walk_routers};

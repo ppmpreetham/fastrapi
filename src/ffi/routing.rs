@@ -2,7 +2,7 @@
 //!
 //! Path matching uses the canonical parameter parser of the crate
 
-use super::compat::py_dependant;
+use super::helpers::py_dependant;
 use std::str::FromStr;
 use std::sync::Arc;
 

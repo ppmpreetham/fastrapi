@@ -2,11 +2,10 @@
 //! This module exports the Python classes and functions and builds the submodules.
 //! It also adds the submodules to `sys.modules`, thus Python can import them by name.
 
-use crate::engine::config::FastrAPI;
-use crate::ffi::compat::{
-    TEST_CLIENT, add_lazy_attributes, py_helpers, register_types, register_virtual_bases,
-};
+use crate::engine::app::FastrAPI;
+use crate::ffi::compat::register_types;
 use crate::ffi::decorators::api_router_type;
+use crate::ffi::helpers::{TEST_CLIENT, add_lazy_attributes, py_helpers};
 use fastrapi_http::background::background_tasks_type;
 use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, exceptions_module, websocket_exception_type,
@@ -129,27 +128,30 @@ fn add_core_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Registers the fastrapi classes as virtual subclasses of the Starlette classes.
 fn register_starlette_bases(py: Python<'_>) -> PyResult<()> {
-    register_virtual_bases(
-        py,
-        &[
-            (
-                "starlette.requests",
-                "HTTPConnection",
-                py.get_type::<PyHTTPConnection>(),
-            ),
-            ("starlette.requests", "Request", py.get_type::<PyRequest>()),
-            (
-                "starlette.websockets",
-                "WebSocket",
-                py.get_type::<PyWebSocket>(),
-            ),
-            (
-                "starlette.datastructures",
-                "FormData",
-                py.get_type::<PyFormData>(),
-            ),
-        ],
-    )
+    let bases = [
+        (
+            "starlette.requests",
+            "HTTPConnection",
+            py.get_type::<PyHTTPConnection>(),
+        ),
+        ("starlette.requests", "Request", py.get_type::<PyRequest>()),
+        (
+            "starlette.websockets",
+            "WebSocket",
+            py.get_type::<PyWebSocket>(),
+        ),
+        (
+            "starlette.datastructures",
+            "FormData",
+            py.get_type::<PyFormData>(),
+        ),
+    ];
+    for (module, name, class) in bases {
+        py.import(module)?
+            .getattr(name)?
+            .call_method1("register", (class,))?;
+    }
+    Ok(())
 }
 
 /// Adds the `templating`, `testclient`, `applications`, `websockets`, `logger` and `types` submodules.
@@ -233,15 +235,14 @@ mod fastrapi {
         add_plain_submodules, add_starlette_middleware, register_asyncio_alias,
         register_starlette_bases, register_submodules_in_sys_modules,
     };
-    use crate::ffi::compat::{
-        TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes, add_security_imports,
-    };
+    use crate::ffi::compat::add_security_imports;
+    use crate::ffi::helpers::{TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes};
     use crate::ffi::namespace::add_module_imports;
     use crate::ffi::routing::register as register_routing;
     use fastrapi_http::exceptions::exception_handlers_module;
 
     #[pymodule_export]
-    use crate::engine::config::FastrAPI;
+    use crate::engine::app::FastrAPI;
 
     #[pymodule_export]
     use fastrapi_http::request::connection::PyHTTPConnection as HTTPConnection;
@@ -355,11 +356,7 @@ mod fastrapi {
             let py = m.py();
             m.add("ASGIApp", py.import("starlette.types")?.getattr("ASGIApp")?)?;
             m.add("_PING_INTERVAL", 15.0)?;
-            m.add_class::<crate::ffi::compat::DefaultPlaceholder>()?;
-            m.add_function(wrap_pyfunction!(
-                crate::ffi::compat::default_placeholder,
-                m
-            )?)?;
+            crate::ffi::placeholder::add_default_names(m)?;
             m.add("APIRouter", crate::ffi::decorators::api_router_type(py)?)?;
             let routing = py.import("starlette.routing")?;
             for name in [
@@ -377,7 +374,7 @@ mod fastrapi {
                     m.add(name, value)?;
                 }
             }
-            let dependant = crate::ffi::compat::py_dependant(py)?;
+            let dependant = crate::ffi::helpers::py_dependant(py)?;
             for name in [
                 "serialize_response",
                 "run_endpoint_function",
@@ -401,7 +398,7 @@ mod fastrapi {
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-            crate::ffi::compat::register_default_placeholder(m)?;
+            crate::ffi::placeholder::register_default_placeholder(m)?;
             let py = m.py();
             // the params source imports `_Unset` before the parent registers its submodules.
             fastrapi_pyutil::imports::register_module(py, "fastrapi.datastructures", m)?;
@@ -539,7 +536,7 @@ mod fastrapi {
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
             add_starlette_middleware(m)?;
-            crate::ffi::compat::add_lazy_attributes(m, &[crate::ffi::compat::WSGI_MIDDLEWARE])
+            crate::ffi::helpers::add_lazy_attributes(m, &[crate::ffi::helpers::WSGI_MIDDLEWARE])
         }
 
         #[pymodule]
@@ -581,7 +578,7 @@ mod fastrapi {
 
             #[pymodule_init]
             fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-                crate::ffi::compat::add_lazy_attributes(m, &[crate::ffi::compat::WSGI_MIDDLEWARE])
+                crate::ffi::helpers::add_lazy_attributes(m, &[crate::ffi::helpers::WSGI_MIDDLEWARE])
             }
         }
     }
