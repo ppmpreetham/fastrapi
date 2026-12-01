@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use fastrapi_http::exceptions::{
     http_exception_response, server_error_response, validation_error_response,
 };
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::intern;

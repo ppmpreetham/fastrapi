@@ -20,7 +20,7 @@ use axum::routing::{MethodRouter, get};
 use bytes::Bytes;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::server_error_response;
-use fastrapi_http::request_input::AsgiMount;
+use fastrapi_http::request::input::AsgiMount;
 use fastrapi_openapi::spec::with_root_path_server;
 use fastrapi_pyutil::json::write_py_json;
 use pyo3::intern;

@@ -45,8 +45,9 @@ use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, request_validation_error_type, websocket_validation_error,
     websocket_validation_error_type,
 };
-use fastrapi_http::request::{PyHTTPConnection, request_state};
-use fastrapi_http::request_input::{AsgiMount, RequestInput};
+use fastrapi_http::request::connection::PyHTTPConnection;
+use fastrapi_http::request::input::{AsgiMount, RequestInput};
+use fastrapi_http::request::scope::request_state;
 use fastrapi_http::websocket::PyWebSocket;
 use fastrapi_http::websocket::{WSDecision, WSMessage};
 use fastrapi_pyutil::json::py_any_to_json;
@@ -758,10 +759,8 @@ fn build_scope(
     }
     scope.set_item(intern!(py, "headers"), headers)?;
     let path_params = PyDict::new(py);
-    if let Some(params) = input.path_params.get() {
-        for (name, value) in params {
-            path_params.set_item(*name, *value)?;
-        }
+    for (name, value) in input.path_params() {
+        path_params.set_item(name, value)?;
     }
     scope.set_item(intern!(py, "path_params"), path_params)?;
     scope.set_item(intern!(py, "app"), &route.app)?;

@@ -3,7 +3,7 @@ use fastrapi_http::background::{
     AfterResponse, BackgroundJob, BackgroundRun, DeferredWork, OwnBackground, run_after_body,
 };
 use fastrapi_http::exceptions::is_http_exception;
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_routing::dependencies::{
     TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
 };

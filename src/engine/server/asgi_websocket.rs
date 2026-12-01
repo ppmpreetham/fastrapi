@@ -6,7 +6,7 @@ use super::websocket::{SessionIo, SocketPumpError};
 use axum::http::HeaderMap;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use bytes::Bytes;
-use fastrapi_http::middleware::asgi::{asgi_call, asgi_receive};
+use fastrapi_http::asgi::{asgi_call, asgi_receive};
 use fastrapi_http::websocket::WSMessage;
 use fastrapi_runtime::py_bridge::TaskLocals;
 use pyo3::intern;

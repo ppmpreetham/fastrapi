@@ -14,7 +14,7 @@ use axum::response::Response;
 use fastrapi_core::body::BodyPayload;
 use fastrapi_core::params::PathParamRange;
 use fastrapi_http::exceptions::PyFastAPIError;
-use fastrapi_http::request_input::RequestInput;
+use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_routing::dependencies::{self, ExitStacks, RequestPlan};
@@ -26,8 +26,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 use smallvec::SmallVec;
 
-use fastrapi_http::response_convert::{convert_response_by_type, is_plain_value};
-use fastrapi_http::responses::PyResponse;
+use fastrapi_http::response::classes::PyResponse;
+use fastrapi_http::response::convert::{convert_response_by_type, is_plain_value};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 
 pub(crate) async fn run_managed_handler(

@@ -15,9 +15,9 @@ use fastrapi_http::exceptions::{
     http_status_code, is_default_handler, is_http_exception, plain_server_error,
     request_validation_error_type, websocket_validation_error_type,
 };
-use fastrapi_http::request::{create_py_request, create_stub_request};
-use fastrapi_http::request_input::RequestInput;
-use fastrapi_http::response_convert::convert_auto_response;
+use fastrapi_http::request::input::RequestInput;
+use fastrapi_http::request::py_request::{create_py_request, create_stub_request};
+use fastrapi_http::response::convert::convert_auto_response;
 use fastrapi_runtime::py_bridge::{PyTaskFuture, current_server, schedule_task};
 use fastrapi_runtime::server_state::EventLoop;
 use parking_lot::Mutex;

@@ -12,8 +12,8 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use fastrapi_core::body::{BodyPayload, BodyView};
 use fastrapi_core::params::PathParamRange;
-use fastrapi_http::request_input::RequestInput;
-use fastrapi_http::response_type::ResponseType;
+use fastrapi_http::request::input::{PathParams, RequestInput};
+use fastrapi_http::response::model::ResponseType;
 use fastrapi_routing::dependencies::{
     self, ResolvedDependencies, TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
     offload_sync, run_teardowns_async, run_teardowns_sync, split_function_scope,
@@ -25,13 +25,13 @@ use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::deferred::{Cleanup, finish_request};
 use fastrapi_http::exceptions::plain_server_error;
-use fastrapi_http::request::create_py_request;
-use fastrapi_http::response_convert::convert_response_by_type;
-use fastrapi_http::response_convert::is_plain_or_subclass_value;
+use fastrapi_http::request::py_request::create_py_request;
+use fastrapi_http::response::convert::convert_response_by_type;
+use fastrapi_http::response::convert::is_plain_or_subclass_value;
 use fastrapi_http::status::body_allowed;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::json::py_json_response_with_dump_options;
@@ -80,28 +80,21 @@ pub(crate) fn build_request_input_from_parts<'a>(
     server: EventLoop,
 ) -> RequestInput<'a> {
     let path_str = parts.uri.path();
-    let path_params = OnceLock::new();
-
-    if !param_ranges.is_empty() {
-        let path_params_vec: SmallVec<[(&'a str, &'a str); 8]> = param_ranges
-            .iter()
-            .map(|r| {
-                let name = names.get(r.name_index).map_or("", |n| &**n);
-                (name, &path_str[r.start..r.end])
-            })
-            .collect();
-        _ = path_params.set(path_params_vec);
-    }
-
-    let mut input = RequestInput::new(
+    let path_params: PathParams<'a> = param_ranges
+        .iter()
+        .map(|r| {
+            let name = names.get(r.name_index).map_or("", |n| &**n);
+            (name, &path_str[r.start..r.end])
+        })
+        .collect();
+    RequestInput::new(
         &parts.method,
         &parts.uri,
         &parts.headers,
         &parts.extensions,
         Some(server),
-    );
-    input.path_params = path_params;
-    input
+    )
+    .with_path_params(path_params)
 }
 
 /// The request input of a route that runs dependencies: its dependencies read their body fields from it.
@@ -113,17 +106,16 @@ pub(crate) fn dependency_request_input<'a>(
     payload: Option<&'a BodyPayload>,
     server: EventLoop,
 ) -> RequestInput<'a> {
-    let mut input = build_request_input_from_parts(
+    build_request_input_from_parts(
         parts,
         param_ranges,
         &handler.payload.path_param_names,
         server,
-    );
-    input.body = BodyView {
+    )
+    .with_body(BodyView {
         payload,
         rules: handler.payload.body,
-    };
-    input
+    })
 }
 
 #[inline(always)]
