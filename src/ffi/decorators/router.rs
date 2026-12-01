@@ -70,8 +70,9 @@ pub struct PyAPIRouter {
     #[pyo3(get)]
     pub redirect_slashes: bool,
     pub default: Option<Py<PyAny>>,
+    /// The app of the router, or the provider of the `APIRouter` argument. Rust never reads it.
     #[pyo3(get)]
-    pub dependency_overrides_provider: Option<Py<PyAny>>,
+    pub(super) dependency_overrides_provider: Option<Py<PyAny>>,
     #[pyo3(get)]
     pub strict_content_type: Option<bool>,
     pub mounts: Arc<Mutex<Vec<MountedApp>>>,
@@ -101,11 +102,6 @@ impl PyAPIRouter {
             .asgi
             .get_or_try_init(py, || build(slf).map(Bound::unbind))
             .map(|app| app.bind(py).clone())
-    }
-
-    /// Sets the provider of the dependency overrides: like FastAPI, the app of the router.
-    pub(crate) fn provide_dependency_overrides(&mut self, provider: Py<PyAny>) {
-        self.dependency_overrides_provider = Some(provider);
     }
 
     /// Moves the mounted apps, hosts and frontends of this router into the lists of the app,

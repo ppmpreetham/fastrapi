@@ -108,7 +108,17 @@ fn user_middleware(py: Python<'_>, middleware: Option<&Py<PyAny>>) -> PyResult<P
     PyList::new(py, items).map(Bound::unbind)
 }
 
-/// The exception handlers of the app: the given handlers and then the default handlers.
+/// The keyword arguments of the app that, like in FastAPI, the app gives to its router.
+/// the defaults of the app and of the router are the same, so a missing argument stays missing.
+const ROUTER_ARGUMENTS: [&str; 6] = [
+    "default_response_class",
+    "strict_content_type",
+    "deprecated",
+    "include_in_schema",
+    "callbacks",
+    "dependencies",
+];
+
 /// Adds the routes of the `routes` argument and returns the number of their route objects.
 fn constructor_routes(
     py: Python<'_>,
@@ -120,6 +130,26 @@ fn constructor_routes(
     Ok(route_objects(py, &routes, &websockets)?.len())
 }
 
+/// The router of an app, made like FastAPI makes it in `FastAPI.__init__`: from the router
+/// arguments of the app, with `app` as its dependency overrides provider.
+fn app_router<'py>(
+    app: &Bound<'py, PyAny>,
+    kwargs: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyAPIRouter>> {
+    let py = app.py();
+    let options = PyDict::new(py);
+    if let Some(kwargs) = kwargs {
+        for name in ROUTER_ARGUMENTS {
+            if let Some(value) = kwargs.get_item(name)? {
+                options.set_item(name, value)?;
+            }
+        }
+    }
+    options.set_item(intern!(py, "dependency_overrides_provider"), app)?;
+    new_api_router(py, Some(&options))
+}
+
+/// The exception handlers of the app: the given handlers and then the default handlers.
 fn exception_registry(py: Python<'_>, handlers: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let registry = PyDict::new(py);
     if let Some(handlers) = handlers {
@@ -242,6 +272,8 @@ impl FastrAPI {
         powered_by_header: Option<String>,
         telemetry: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        // only the router of the app keeps it, and `__init__` makes that router.
+        let _ = strict_content_type;
         ensure_openapi_metadata(openapi_url.as_deref(), &title, &version)?;
         if !root_path.is_empty() {
             PyErr::warn(
@@ -251,9 +283,6 @@ impl FastrAPI {
                 1,
             )?;
         }
-        let explicit_default_response_class = default_response_class
-            .as_ref()
-            .map(|class| class.clone_ref(py));
         let default_response_class = match default_response_class {
             Some(c) => c,
             None => py
@@ -262,22 +291,6 @@ impl FastrAPI {
                 .and_then(|r| r.getattr(intern!(py, "JSONResponse")))
                 .map(Bound::unbind)?,
         };
-        let router_options = PyDict::new(py);
-        router_options.set_item(
-            intern!(py, "default_response_class"),
-            explicit_default_response_class,
-        )?;
-        router_options.set_item(intern!(py, "strict_content_type"), strict_content_type)?;
-        router_options.set_item(intern!(py, "deprecated"), deprecated)?;
-        router_options.set_item(intern!(py, "include_in_schema"), include_in_schema)?;
-        router_options.set_item(intern!(py, "callbacks"), callbacks.as_ref())?;
-        router_options.set_item(intern!(py, "dependencies"), dependencies.as_ref())?;
-        let base_router = new_api_router(py, Some(&router_options))?.unbind();
-        let routes_before_docs = match &routes {
-            Some(routes) => constructor_routes(py, &base_router.borrow(py), routes.bind(py))?,
-            None => 0,
-        };
-
         // like FastAPI's `servers or []`.
         let servers = match servers {
             Some(servers) if servers.bind(py).is_truthy()? => servers,
@@ -355,27 +368,40 @@ impl FastrAPI {
             asgi: new_asgi_cell(),
             stack_override: None,
             docs_routes: PyOnceLock::new(),
-            routes_before_docs,
+            routes_before_docs: 0,
             setup_docs_routes: SetupDocsRoutes::default(),
             docs_paths,
             openapi_version: "3.1.0".to_string(),
             telemetry: telemetry_config(py, telemetry)?,
-            router: base_router,
+            // the app object does not exist yet, so `__init__` makes the router of the app.
+            // `copy.copy` calls `__new__` alone and then shares the router of the original app.
+            router: new_api_router(py, None)?.unbind(),
         })
     }
 
-    /// Like FastAPI, the app is the dependency overrides provider of its router.
-    #[pyo3(signature = (*_args, **_kwargs))]
+    /// Like `FastAPI.__init__`, makes the router of the app with the app as its dependency
+    /// overrides provider, and adds the routes of the `routes` argument to it.
+    #[pyo3(signature = (*_args, **kwargs))]
     fn __init__(
         slf: &Bound<'_, Self>,
         _args: &Bound<'_, PyTuple>,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) {
-        slf.borrow()
-            .router
-            .bind(slf.py())
-            .borrow_mut()
-            .provide_dependency_overrides(slf.clone().into_any().unbind());
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let router = app_router(slf.as_any(), kwargs)?;
+        let routes = kwargs
+            .map(|kwargs| kwargs.get_item(intern!(py, "routes")))
+            .transpose()?
+            .flatten()
+            .filter(|routes| !routes.is_none());
+        let routes_before_docs = match routes {
+            Some(routes) => constructor_routes(py, &router.borrow(), &routes)?,
+            None => 0,
+        };
+        let mut app = slf.borrow_mut();
+        app.router = router.unbind();
+        app.routes_before_docs = routes_before_docs;
+        Ok(())
     }
 
     #[expect(
