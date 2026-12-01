@@ -3,7 +3,6 @@
 
 pub mod app;
 pub(crate) mod build;
-pub mod config;
 pub(crate) mod deferred;
 pub mod exception_dispatch;
 pub mod executor;

@@ -1,6 +1,5 @@
-use super::serve::prepare_app;
-use crate::engine::config::{AsgiApp, FastrAPI};
 use crate::engine::deferred::take_request_work;
+use crate::engine::server::asgi_app::AsgiApp;
 use crate::engine::server::websocket::{AsgiSocket, WebSocketOutcome};
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Request, Version};
@@ -19,22 +18,14 @@ use pyo3::types::{PyBytes, PyDict, PyString};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-fn asgi_app(slf: &Bound<'_, FastrAPI>) -> PyResult<Arc<AsgiApp>> {
-    FastrAPI::asgi_app(slf, || {
-        let app = slf.clone().unbind();
-        let prepared = prepare_app(slf.py(), &app)?;
-        Ok(Arc::new(AsgiApp::new(app, prepared)))
-    })
-}
-
+/// Serves one ASGI call with the ASGI app of an app.
 pub(crate) fn call<'py>(
-    slf: &Bound<'py, FastrAPI>,
+    asgi: Arc<AsgiApp>,
     scope: &Bound<'py, PyDict>,
     receive: Bound<'py, PyAny>,
     send: Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let py = slf.py();
-    let asgi = asgi_app(slf)?;
+    let py = scope.py();
     let locals = py_bridge::get_current_locals(py)?;
     let receive = receive.unbind();
     let send = send.unbind();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::uri::{Authority, PathAndQuery, Scheme, Uri};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self as axum_middleware, Next};
 use axum::response::{IntoResponse, Response};
 use pyo3::prelude::PyResult;
@@ -20,31 +20,30 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::engine::config::FastrAPI;
+use super::blueprint::AppBlueprint;
+use super::prometheus::record_prometheus_metrics;
 use crate::engine::server::websocket::{WebSocketOutcome, with_outcome};
-use fastrapi_core::router::RoutePattern;
 use fastrapi_http::middleware::PyMiddlewareKind;
 use fastrapi_http::middleware::{
     CorsPolicy, DeclaredLayer, GZipMiddleware, MiddlewareContainer, PreparedMiddlewares,
     PyMiddleware, SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
     execute_py_middlewares, session,
 };
-use metrics::SharedString;
 use std::time;
-use std::time::Instant;
 use tower_http::catch_panic::CatchPanicLayer;
 
-pub(crate) fn build_stack(
+pub(super) fn build_stack(
     app: Router,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
     container: &MiddlewareContainer,
     event_loop: EventLoop,
 ) -> PyResult<Router> {
-    let max_body_size = app_config.max_body_size.unwrap_or(usize::MAX);
-    let threadpool = app_config.sync_to_threadpool;
+    let settings = &blueprint.settings;
+    let max_body_size = settings.max_body_size.unwrap_or(usize::MAX);
+    let threadpool = settings.sync_to_threadpool;
     let app = apply_declared(app, container, event_loop, max_body_size, threadpool)?;
 
-    Ok(apply_config_layers(app, app_config))
+    Ok(apply_config_layers(app, blueprint))
 }
 
 fn apply_declared(
@@ -74,16 +73,17 @@ fn apply_declared(
     Ok(app)
 }
 
-fn apply_config_layers(mut app: Router, app_config: &FastrAPI) -> Router {
-    if app_config.prometheus_config.is_some() {
+fn apply_config_layers(mut app: Router, blueprint: &AppBlueprint) -> Router {
+    let layers = &blueprint.middleware;
+    if blueprint.metrics_path.is_some() {
         app = app.layer(axum_middleware::from_fn(record_prometheus_metrics));
     }
 
-    if app_config.trace_requests {
+    if layers.trace_requests {
         app = app.layer(TraceLayer::new_for_http());
     }
 
-    if let Some(header_name) = app_config
+    if let Some(header_name) = layers
         .request_id_header
         .as_deref()
         .and_then(parse_header_name)
@@ -93,7 +93,7 @@ fn apply_config_layers(mut app: Router, app_config: &FastrAPI) -> Router {
             .layer(PropagateRequestIdLayer::new(header_name));
     }
 
-    if let Some(value) = app_config
+    if let Some(value) = layers
         .powered_by_header
         .as_deref()
         .and_then(parse_header_value)
@@ -104,14 +104,14 @@ fn apply_config_layers(mut app: Router, app_config: &FastrAPI) -> Router {
         ));
     }
 
-    if let Some(seconds) = app_config.request_timeout {
+    if let Some(seconds) = layers.request_timeout {
         app = app.layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             time::Duration::from_secs(seconds),
         ));
     }
 
-    if app_config.catch_panics {
+    if layers.catch_panics {
         app = app.layer(CatchPanicLayer::new());
     }
 
@@ -294,75 +294,10 @@ fn custom_layer(
     }))
 }
 
-pub(crate) fn parse_header_name(value: &str) -> Option<HeaderName> {
+fn parse_header_name(value: &str) -> Option<HeaderName> {
     HeaderName::from_bytes(value.as_bytes()).ok()
 }
 
-pub(crate) fn parse_header_value(value: &str) -> Option<HeaderValue> {
+fn parse_header_value(value: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(value).ok()
-}
-
-pub(crate) async fn record_prometheus_metrics(req: Request, next: Next) -> Response {
-    let method = match *req.method() {
-        Method::GET => "GET",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::DELETE => "DELETE",
-        Method::PATCH => "PATCH",
-        Method::OPTIONS => "OPTIONS",
-        Method::HEAD => "HEAD",
-        _ => "OTHER",
-    };
-    let start = Instant::now();
-    let response = next.run(req).await;
-    let status: metrics::SharedString = match response.status().as_u16() {
-        200 => "200".into(),
-        201 => "201".into(),
-        204 => "204".into(),
-        301 => "301".into(),
-        302 => "302".into(),
-        304 => "304".into(),
-        307 => "307".into(),
-        308 => "308".into(),
-        400 => "400".into(),
-        401 => "401".into(),
-        403 => "403".into(),
-        404 => "404".into(),
-        405 => "405".into(),
-        409 => "409".into(),
-        413 => "413".into(),
-        422 => "422".into(),
-        429 => "429".into(),
-        500 => "500".into(),
-        502 => "502".into(),
-        503 => "503".into(),
-        504 => "504".into(),
-        other => SharedString::from(other.to_string()),
-    };
-
-    let path = SharedString::from(
-        response
-            .extensions()
-            .get::<RoutePattern>()
-            .map_or("unmatched", |pattern| pattern.0),
-    );
-
-    let elapsed = start.elapsed().as_secs_f64();
-
-    metrics::counter!(
-        "fastrapi_requests_total",
-        "method" => method,
-        "path" => path.clone(),
-        "status" => status.clone(),
-    )
-    .increment(1);
-    metrics::histogram!(
-        "fastrapi_request_duration_seconds",
-        "method" => method,
-        "path" => path,
-        "status" => status,
-    )
-    .record(elapsed);
-
-    response
 }

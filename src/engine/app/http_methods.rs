@@ -1,6 +1,6 @@
 //! The HTTP method decorators of the `FastrAPI` application class.
 
-use crate::engine::config::FastrAPI;
+use super::FastrAPI;
 use crate::ffi::decorators::PyAPIRouter;
 use crate::generate_http_methods;
 use pyo3::prelude::*;

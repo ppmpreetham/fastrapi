@@ -1,7 +1,7 @@
 //! The start of the HTTP server and the shared application state.
 //! This module runs the server, waits for the shutdown signal and supports the reload mode.
 
-use super::docs_routes::served_openapi;
+use super::blueprint::AppBlueprint;
 use super::routes::{app_state, build_router};
 use crate::engine::handler_errors::log_python_error;
 use crate::engine::server::lifecycle::{LifecycleHooks, PreparedApp};
@@ -10,10 +10,9 @@ use crate::engine::server::lifecycle::{
     stop_background_asyncio_loop,
 };
 use crate::engine::server::telemetry::Telemetry;
-use crate::ffi::compat::py_helpers;
+use crate::ffi::helpers::py_helpers;
 use fastrapi_core::reload::{ReloadConfig, resolve_reload_dirs, run_reload_supervisor};
 
-use crate::engine::config::FastrAPI;
 use fastrapi_core::connection::PeerAddrs;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::intern;
@@ -73,24 +72,25 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
     })
 }
 
-pub(crate) fn prepare_app(py: Python<'_>, app: &Py<FastrAPI>) -> PyResult<PreparedApp> {
-    let event_loop = start_background_asyncio_loop(py, app.as_any(), app.borrow(py).debug)?;
-    build_app(py, app, event_loop).inspect_err(|_| stop_background_asyncio_loop(py, event_loop))
+/// Starts the event loop of the app and builds its server.
+pub(crate) fn prepare_app(py: Python<'_>, blueprint: &AppBlueprint) -> PyResult<PreparedApp> {
+    let event_loop = start_background_asyncio_loop(py, &blueprint.app, blueprint.debug)?;
+    build_app(py, blueprint, event_loop)
+        .inspect_err(|_| stop_background_asyncio_loop(py, event_loop))
 }
 
-fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyResult<PreparedApp> {
-    let app_bound = app.bind(py);
-    app_bound.borrow_mut().apply_router_mounts(py)?;
-    let openapi = served_openapi(py, app_bound);
-    let app_config = app_bound.borrow();
-    let app_state = app_state(py, event_loop, app, &app_config).leak();
-    let hooks = lifecycle_hooks(py, &app_config)?;
-    let telemetry = Telemetry::new(py, app_config.telemetry.bind(py).as_any(), app_state);
+fn build_app(
+    py: Python<'_>,
+    blueprint: &AppBlueprint,
+    event_loop: EventLoop,
+) -> PyResult<PreparedApp> {
+    let app_state = app_state(py, event_loop, blueprint).leak();
+    let hooks = lifecycle_hooks(py, blueprint)?;
+    let telemetry = Telemetry::new(py, blueprint.telemetry.bind(py).as_any(), app_state);
     let router = build_router(
         py,
         app_state,
-        &app_config,
-        openapi,
+        blueprint,
         telemetry.is_some_and(|telemetry| telemetry.operation_spans(py)),
     )?;
     Ok(PreparedApp {
@@ -102,20 +102,21 @@ fn build_app(py: Python<'_>, app: &Py<FastrAPI>, event_loop: EventLoop) -> PyRes
     })
 }
 
-fn lifecycle_hooks(py: Python<'_>, app_config: &FastrAPI) -> PyResult<LifecycleHooks> {
-    let router_events = app_config.router.bind(py).borrow();
-    let on_startup = router_events.startup_handlers_after(py, app_config.on_startup.as_ref())?;
-    let on_shutdown = router_events.shutdown_handlers_after(py, app_config.on_shutdown.as_ref())?;
+fn lifecycle_hooks(py: Python<'_>, blueprint: &AppBlueprint) -> PyResult<LifecycleHooks> {
+    let events = &blueprint.events;
+    let router_events = blueprint.router.bind(py).borrow();
+    let on_startup = router_events.startup_handlers_after(py, events.on_startup.as_ref())?;
+    let on_shutdown = router_events.shutdown_handlers_after(py, events.on_shutdown.as_ref())?;
     let router_lifespan = router_events.nested_lifespan(py);
     drop(router_events);
     let helpers = py_helpers(py)?;
     let merge = |original: Bound<'_, PyAny>, nested: Py<PyAny>| -> PyResult<Py<PyAny>> {
         helpers
-            .getattr(pyo3::intern!(py, "merge_lifespan_context"))?
+            .getattr(intern!(py, "merge_lifespan_context"))?
             .call1((original, nested))
             .map(Bound::unbind)
     };
-    let original = app_config
+    let original = events
         .lifespan
         .as_ref()
         .map(|handler| handler.clone_ref(py));
@@ -127,7 +128,7 @@ fn lifecycle_hooks(py: Python<'_>, app_config: &FastrAPI) -> PyResult<LifecycleH
         },
         (None, Some(nested)) => {
             let handlers = helpers
-                .getattr(pyo3::intern!(py, "handlers_lifespan"))?
+                .getattr(intern!(py, "handlers_lifespan"))?
                 .call1((on_startup, on_shutdown))?;
             LifecycleHooks {
                 lifespan: Some(merge(handlers, nested)?),
@@ -147,7 +148,7 @@ pub(crate) fn serve(
     py: Python<'_>,
     host: Option<String>,
     port: Option<u16>,
-    app: &Py<FastrAPI>,
+    blueprint: &AppBlueprint,
 ) -> PyResult<()> {
     let default_filter = "info";
     let filter = var("RUST_LOG").unwrap_or_else(|_| default_filter.to_string());
@@ -171,21 +172,20 @@ pub(crate) fn serve(
             },
         telemetry,
         ..
-    } = prepare_app(py, app)?;
-    let app_config = app.bind(py).borrow();
-    let docs_url_for_log = app_config.docs_paths.docs.clone();
-    let redoc_url = app_config.docs_paths.redoc.clone();
-    let scalar_url = app_config.scalar_url.clone();
-    let elements_url = app_config.elements_url.clone();
-    drop(app_config);
-    let app = app.clone_ref(py);
+    } = prepare_app(py, blueprint)?;
+    let docs = &blueprint.docs;
+    let docs_url_for_log = docs.paths.docs.clone();
+    let redoc_url = docs.paths.redoc.clone();
+    let scalar_url = docs.scalar_url.clone();
+    let elements_url = docs.elements_url.clone();
+    let app = blueprint.app.clone_ref(py);
 
     let server_thread = spawn(move || -> PyResult<()> {
         let entered_lifespan = Python::attach(|py| {
             if let Some(telemetry) = telemetry {
                 telemetry.configure(py);
             }
-            run_startup_phase(py, app.as_any(), lifespan, on_startup, event_loop)
+            run_startup_phase(py, &app, lifespan, on_startup, event_loop)
         });
 
         let entered_lifespan = match entered_lifespan {

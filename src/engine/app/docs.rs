@@ -1,7 +1,7 @@
 //! The documentation routes of the `FastrAPI` application class.
 
-use crate::engine::config::FastrAPI;
-use crate::ffi::compat::py_helpers;
+use super::FastrAPI;
+use crate::ffi::helpers::py_helpers;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use pyo3::{Bound, intern};

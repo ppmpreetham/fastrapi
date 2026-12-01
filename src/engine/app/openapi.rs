@@ -2,7 +2,7 @@
 //! until the routes change.
 
 use super::FastrAPI;
-use crate::ffi::decorators::collect_router_routes;
+use crate::ffi::decorators::PyAPIRouter;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
 use pyo3::Bound;
 use pyo3::prelude::*;
@@ -31,7 +31,7 @@ impl FastrAPI {
             separate_input_output_schemas: self.separate_input_output_schemas,
             routes: &flat.0,
         };
-        build_openapi_spec(py, &document, collect_router_routes)
+        build_openapi_spec(py, &document, PyAPIRouter::documented_routes)
     }
 }
 
@@ -75,5 +75,17 @@ impl FastrAPI {
     #[setter]
     fn set_openapi_schema(&self, schema: Option<Py<PyAny>>) {
         *self.openapi_schema.lock() = schema;
+    }
+
+    /// FastAPI's routes version that `openapi_schema` was made for, `None` before the first
+    /// `openapi()` call.
+    #[getter(_openapi_routes_version)]
+    fn get_openapi_routes_version(&self) -> Option<usize> {
+        *self.openapi_routes_version.lock()
+    }
+
+    #[setter(_openapi_routes_version)]
+    fn set_openapi_routes_version(&self, version: Option<usize>) {
+        *self.openapi_routes_version.lock() = version;
     }
 }

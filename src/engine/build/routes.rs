@@ -2,7 +2,8 @@
 //! It registers the route handlers, the documentation endpoints and the cached responses.
 //! It also contains the 404 and 405 responses.
 
-use super::docs_routes::{ServedOpenapi, register_docs_endpoints, root_paths, served_openapi};
+use super::blueprint::{AppBlueprint, MountedApp, MountedAsgi};
+use super::docs_routes::{register_docs_endpoints, root_paths};
 use super::middleware_stack;
 use crate::engine::server::custom_route::install_custom_handlers;
 use crate::engine::server::dispatch::dispatch_or_not_found;
@@ -12,8 +13,6 @@ use crate::engine::server::mount_path::{
 };
 use crate::engine::server::responses::{not_found_response, status_handler};
 use crate::engine::server::state::AppState;
-
-use crate::engine::config::{AsgiMount as AsgiAppMount, FastrAPI, SubAppMount};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -59,18 +58,17 @@ use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::types::{PyDict, PyTuple};
 
-pub(crate) fn build_router(
+pub(super) fn build_router(
     py: Python,
     app_state: &'static AppState,
-    app_config: &FastrAPI,
-    openapi: ServedOpenapi,
+    blueprint: &AppBlueprint,
     operation_spans: bool,
 ) -> PyResult<Router> {
-    let mut middlewares = app_config.middlewares.clone();
-    merge_declared_middlewares(py, app_config, &mut middlewares)?;
+    let mut middlewares = blueprint.middleware.registered.clone();
+    merge_declared_middlewares(py, blueprint.middleware.declared.as_ref(), &mut middlewares)?;
 
-    let base_router = app_config.router.bind(py);
-    if let Some(handlers) = &app_config.exception_handlers
+    let base_router = blueprint.router.bind(py);
+    if let Some(handlers) = &blueprint.exception_handlers
         && let Ok(dict) = handlers.bind(py).cast::<PyDict>()
     {
         app_state
@@ -86,34 +84,39 @@ pub(crate) fn build_router(
     base_ref.freeze(py)?;
     let base_flat = base_ref.flatten(py)?;
 
-    let (routes, ws_routes) = served_routes(py, app_config, &base_flat, operation_spans);
+    let (routes, ws_routes) = served_routes(
+        py,
+        blueprint.dependency_overrides.as_ref(),
+        &base_flat,
+        operation_spans,
+    );
     let routes: &'static [RouteEntry] = Vec::leak(routes);
     let frozen_router = build_frozen_router(routes);
     _ = app_state.router.set(frozen_router);
     install_custom_handlers(py, routes, frozen_router, app_state)?;
 
-    let host_apps = host_apps(py, app_state, app_config)?;
+    let host_apps = host_apps(py, app_state, blueprint)?;
     let app = Router::new();
     let app = register_routes(
         app,
         py,
         app_state,
-        app_config,
+        blueprint,
         routes,
         &ws_routes,
         frozen_router,
         host_apps,
     )?;
-    let app = register_docs_endpoints(app, py, app_state, app_config, openapi)?;
-    let app = nest_sub_apps(py, app, app_state, app_config)?;
-    middleware_stack::build_stack(app, app_config, &middlewares, app_state.event_loop)
+    let app = register_docs_endpoints(app, py, app_state, blueprint)?;
+    let app = nest_sub_apps(py, app, app_state, blueprint)?;
+    middleware_stack::build_stack(app, blueprint, &middlewares, app_state.event_loop)
 }
 
 /// The routes that the server serves: the routes of the app, a copy of each route that has an
 /// encoded path, and the dependency overrides and the operation spans of the app.
 fn served_routes(
     py: Python<'_>,
-    app_config: &FastrAPI,
+    dependency_overrides: Option<&Py<PyAny>>,
     flat: &(Vec<RouteEntry>, Vec<WebSocketEntry>),
     operation_spans: bool,
 ) -> (Vec<RouteEntry>, Vec<WebSocketEntry>) {
@@ -134,7 +137,7 @@ fn served_routes(
         .filter_map(|ws| encoded_path(&ws.path).map(|path| WebSocketEntry { path, ..ws.clone() }))
         .collect();
     ws_routes.extend(encoded_ws);
-    if let Some(overrides) = &app_config.dependency_overrides {
+    if let Some(overrides) = dependency_overrides {
         for route in &mut routes {
             if !route.handler.payload.dependencies.is_empty() {
                 let mut handler = (*route.handler).clone();
@@ -199,10 +202,11 @@ fn nest_sub_apps(
     py: Python<'_>,
     app: Router,
     parent: &'static AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
 ) -> PyResult<Router> {
-    app_config
-        .app_mounts
+    blueprint
+        .mounts
+        .apps
         .iter()
         .filter(|mount| !is_root_mount(&mount.path))
         .try_fold(app, |app, mount| {
@@ -225,7 +229,7 @@ fn nest_sub_apps(
 fn sub_app_service(
     py: Python<'_>,
     parent: &'static AppState,
-    mount: &SubAppMount,
+    mount: &MountedApp,
 ) -> PyResult<Router> {
     let prefix: Arc<str> = mount_prefix(&mount.path).into();
     Ok(
@@ -248,17 +252,14 @@ fn mount_prefix(path: &str) -> &str {
 fn root_mount(
     py: Python<'_>,
     app_state: &'static AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
 ) -> PyResult<Option<Router>> {
-    if let Some(mount) = app_config
-        .app_mounts
-        .iter()
-        .find(|mount| is_root_mount(&mount.path))
-    {
+    let mounts = &blueprint.mounts;
+    if let Some(mount) = mounts.apps.iter().find(|mount| is_root_mount(&mount.path)) {
         return sub_app_service(py, app_state, mount).map(Some);
     }
-    if let Some(mount) = app_config
-        .static_mounts
+    if let Some(mount) = mounts
+        .static_files
         .iter()
         .find(|mount| is_root_mount(&mount.path))
     {
@@ -271,8 +272,8 @@ fn root_mount(
             app_state.redirect_slashes,
         )));
     }
-    Ok(app_config
-        .asgi_mounts
+    Ok(mounts
+        .asgi_apps
         .iter()
         .find(|mount| is_root_mount(&mount.path))
         .map(|mount| add_asgi_mount(Router::new(), app_state, mount)))
@@ -340,10 +341,11 @@ fastrapi_pyutil::cached_py_import!(STARLETTE_COMPILE_PATH, "starlette.routing", 
 fn host_apps(
     py: Python<'_>,
     parent: &'static AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
 ) -> PyResult<&'static [HostApp]> {
-    let apps = app_config
-        .host_mounts
+    let apps = blueprint
+        .mounts
+        .hosts
         .iter()
         .map(|mount| HostApp::new(py, &mount.host, sub_app_router(py, parent, "", &mount.app)?))
         .collect::<PyResult<Vec<_>>>()?;
@@ -381,25 +383,25 @@ async fn serve_host_app(
     Ok(app.serve(request).await)
 }
 
-/// The server state of `app` with the settings of `app_config`.
+/// The server state of the app of `blueprint`.
 pub(super) fn app_state(
     py: Python<'_>,
     event_loop: EventLoop,
-    app: &Py<FastrAPI>,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
 ) -> AppState {
+    let settings = &blueprint.settings;
     AppState {
         event_loop,
-        sync_to_threadpool: app_config.sync_to_threadpool,
-        max_body_size: app_config.max_body_size,
-        max_field_size: app_config.max_field_size,
-        max_file_size: app_config.max_file_size,
-        reject_unknown_multipart_fields: app_config.reject_unknown_multipart_fields,
-        root_path: app_config.root_path.trim_end_matches('/').into(),
+        sync_to_threadpool: settings.sync_to_threadpool,
+        max_body_size: settings.max_body_size,
+        max_field_size: settings.max_field_size,
+        max_file_size: settings.max_file_size,
+        reject_unknown_multipart_fields: settings.reject_unknown_multipart_fields,
+        root_path: settings.root_path.trim_end_matches('/').into(),
         mount_prefix: Box::default(),
-        metrics_enabled: app_config.prometheus_config.is_some(),
-        redirect_slashes: app_config.redirect_slashes,
-        app: app.clone_ref(py).into_any(),
+        metrics_enabled: blueprint.metrics_path.is_some(),
+        redirect_slashes: settings.redirect_slashes,
+        app: blueprint.app.clone_ref(py),
         router: OnceLock::new(),
         routing_handlers: OnceLock::new(),
     }
@@ -409,20 +411,14 @@ fn sub_app_router(
     py: Python<'_>,
     parent: &'static AppState,
     mount_prefix: &str,
-    app: &Py<FastrAPI>,
+    blueprint: &AppBlueprint,
 ) -> PyResult<Router> {
-    let bound = app.bind(py);
-    bound.borrow_mut().apply_router_mounts(py)?;
-    let debug = app.borrow(py).debug;
     let event_loop = parent
         .event_loop
-        .sibling(py, app.clone_ref(py).into_any(), debug);
-    let openapi = served_openapi(py, bound);
-    let config = bound.borrow();
-    let mut state = app_state(py, event_loop, app, &config);
+        .sibling(py, blueprint.app.clone_ref(py), blueprint.debug);
+    let mut state = app_state(py, event_loop, blueprint);
     state.mount_prefix = mount_prefix.into();
-    let state = state.leak();
-    build_router(py, state, &config, openapi, false)
+    build_router(py, state.leak(), blueprint, false)
 }
 
 fn mark_mounted(request: &mut Request, prefix: &str) {
@@ -442,15 +438,15 @@ fn register_routes(
     app: Router,
     py: Python<'_>,
     app_state: &'static AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
     routes: &'static [RouteEntry],
     ws_routes: &[WebSocketEntry],
     frozen_router: &'static FrozenRouter<RouteHandler>,
     host_apps: &'static [HostApp],
 ) -> PyResult<Router> {
-    let frontend_mounts = Arc::new(app_config.frontend_mounts.clone());
-    let root_mount = root_mount(py, app_state, app_config)?;
-    let reserved = reserved_paths(app_state, app_config, ws_routes);
+    let frontend_mounts = Arc::new(blueprint.mounts.frontends.clone());
+    let root_mount = root_mount(py, app_state, blueprint)?;
+    let reserved = reserved_paths(app_state, blueprint, ws_routes);
 
     // A route registered directly in axum answers only its own methods, so a
     // request for another method on its path goes through the frozen router too.
@@ -489,7 +485,7 @@ fn register_routes(
     };
     let app = register_direct_routes(app, app_state, routes, frozen_router, &reserved);
     let app = register_websocket_routes(app, py, app_state, ws_routes, &unmatched)?;
-    let app = register_mounts(app, py, app_state, app_config);
+    let app = register_mounts(app, py, app_state, blueprint);
     Ok(app
         .method_not_allowed_fallback(unmatched.clone())
         .fallback(unmatched))
@@ -500,10 +496,10 @@ fn register_routes(
 /// router, since two axum routes for one path and method panic.
 fn reserved_paths(
     state: &AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
     ws_routes: &[WebSocketEntry],
 ) -> AHashSet<String> {
-    docs_route_paths(app_config)
+    docs_route_paths(blueprint)
         .flat_map(|path| root_paths(state, path))
         .chain(ws_routes.iter().map(|ws| ws.path.clone()))
         .collect()
@@ -511,27 +507,24 @@ fn reserved_paths(
 
 /// The paths of the docs routes, in the order of FastAPI's `setup`, then the extra docs
 /// pages and the metrics page of fastrapi.
-fn docs_route_paths(app_config: &FastrAPI) -> impl Iterator<Item = &str> {
-    let paths = &app_config.docs_paths;
-    let docs = paths.openapi.as_ref().map(|openapi| {
+fn docs_route_paths(blueprint: &AppBlueprint) -> impl Iterator<Item = &str> {
+    let docs = &blueprint.docs;
+    let paths = &docs.paths;
+    let pages = paths.openapi.as_ref().map(|openapi| {
         [
             Some(openapi),
             paths.docs.as_ref(),
             paths.oauth2_redirect.as_ref(),
             paths.redoc.as_ref(),
-            app_config.scalar_url.as_ref(),
-            app_config.elements_url.as_ref(),
+            docs.scalar_url.as_ref(),
+            docs.elements_url.as_ref(),
         ]
     });
-    docs.into_iter()
+    pages
+        .into_iter()
         .flatten()
         .flatten()
-        .chain(
-            app_config
-                .prometheus_config
-                .as_ref()
-                .map(|config| &config.metrics_path),
-        )
+        .chain(blueprint.metrics_path.as_ref())
         .map(String::as_str)
 }
 
@@ -687,19 +680,20 @@ fn register_mounts(
     app: Router,
     py: Python<'_>,
     app_state: &'static AppState,
-    app_config: &FastrAPI,
+    blueprint: &AppBlueprint,
 ) -> Router {
+    let mounts = &blueprint.mounts;
     let handlers = has_custom_handlers(py, app_state.event_loop).then_some(app_state.event_loop);
-    let app = app_config
-        .static_mounts
+    let app = mounts
+        .static_files
         .iter()
         .filter(|mount| !is_root_mount(&mount.path))
         .cloned()
         .fold(app, |current_app, mount| {
             add_static_mount(current_app, mount, handlers, app_state.redirect_slashes)
         });
-    app_config
-        .asgi_mounts
+    mounts
+        .asgi_apps
         .iter()
         .filter(|mount| !is_root_mount(&mount.path))
         .fold(app, |current_app, mount| {
@@ -707,7 +701,7 @@ fn register_mounts(
         })
 }
 
-fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &AsgiAppMount) -> Router {
+fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &MountedAsgi) -> Router {
     let max_body_size = app_state.max_body_size.unwrap_or(usize::MAX);
     let mounted = Arc::clone(&mount.app);
     let prefix: Arc<str> = mount_prefix(&mount.path).into();
@@ -760,10 +754,10 @@ fn slash_redirect(
 /// `build_middleware_stack`, a malformed entry raises instead of being skipped.
 fn merge_declared_middlewares(
     py: Python<'_>,
-    app_config: &FastrAPI,
+    declared: Option<&Py<PyAny>>,
     container: &mut MiddlewareContainer,
 ) -> PyResult<()> {
-    let Some(middlewares) = &app_config.middleware else {
+    let Some(middlewares) = declared else {
         return Ok(());
     };
 
@@ -778,7 +772,7 @@ fn merge_declared_middlewares(
     Ok(())
 }
 
-pub(crate) fn apply_declared_middleware(
+fn apply_declared_middleware(
     py: Python<'_>,
     middleware_item: &Bound<'_, PyAny>,
     container: &mut MiddlewareContainer,

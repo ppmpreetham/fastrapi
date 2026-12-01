@@ -1,7 +1,7 @@
 //! The constructor of the `FastrAPI` application class.
 
-use crate::engine::config::new_asgi_cell;
-use crate::engine::config::{DocsPaths, FastrAPI, SetupDocsRoutes};
+use super::{FastrAPI, SetupDocsRoutes, new_asgi_cell};
+use crate::engine::build::blueprint::DocsPaths;
 use crate::ffi::decorators::{PyAPIRouter, ensure_routed_path, new_api_router};
 use crate::ffi::routing::route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
@@ -348,7 +348,7 @@ impl FastrAPI {
             app_mounts: Vec::new(),
             asgi_mounts: Vec::new(),
             host_mounts: Vec::new(),
-            prometheus_config: None,
+            metrics_path: None,
             middlewares: MiddlewareContainer::default(),
             openapi_schema: Mutex::new(None),
             openapi_routes_version: Mutex::new(None),

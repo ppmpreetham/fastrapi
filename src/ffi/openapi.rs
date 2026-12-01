@@ -5,11 +5,11 @@
 //! The function sends these routes through the router code of the app.
 //! Thus the output is the same as the served `/openapi.json`, and only one implementation exists.
 
-use crate::ffi::compat::{py_dependant, python_source_module, register_openapi_helpers};
-use crate::ffi::decorators::{
-    PyAPIRouter, collect_router_routes, is_plain_starlette_route, new_api_router,
-};
+use crate::ffi::compat::register_openapi_helpers;
+use crate::ffi::decorators::{PyAPIRouter, is_plain_starlette_route, new_api_router};
+use crate::ffi::helpers::py_dependant;
 use fastrapi_openapi::spec::{AppDocument, build_openapi_spec};
+use fastrapi_pyutil::imports::python_source_module;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyModule, PySet};
 
@@ -72,7 +72,7 @@ pub fn get_openapi(
         separate_input_output_schemas,
         routes: &routes,
     };
-    build_openapi_spec(py, &document, collect_router_routes).map(Bound::unbind)
+    build_openapi_spec(py, &document, PyAPIRouter::documented_routes).map(Bound::unbind)
 }
 
 fn router_from_routes<'py>(

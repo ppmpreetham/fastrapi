@@ -1,6 +1,7 @@
-//! The URL paths of the names that the mounts of the `FastrAPI` application class serve.
+//! The URL paths of the route names of the `FastrAPI` application class: the names of its
+//! routes, of its mounts and of its documentation routes.
 
-use crate::engine::config::FastrAPI;
+use super::FastrAPI;
 use fastrapi_pyutil::cached_py_import;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -85,5 +86,37 @@ impl FastrAPI {
             }
         }
         Ok(None)
+    }
+}
+
+#[pymethods]
+impl FastrAPI {
+    #[pyo3(signature = (name, /, **path_params))]
+    fn url_path_for(
+        slf: &Bound<'_, Self>,
+        name: &str,
+        path_params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let app = slf.borrow();
+        let routed = app
+            .router
+            .bind(py)
+            .borrow()
+            .url_path_for_name(py, name, path_params);
+        let Err(err) = routed else {
+            return routed;
+        };
+        if let Some(found) = app.mounted_url_path(py, name, path_params)? {
+            return Ok(found.unbind());
+        }
+        for route in Self::docs_routes(slf)?.iter() {
+            if route.getattr(intern!(py, "name"))?.eq(name)? {
+                return Ok(route
+                    .call_method(intern!(py, "url_path_for"), (name,), path_params)?
+                    .unbind());
+            }
+        }
+        Err(err)
     }
 }

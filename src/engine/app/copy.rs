@@ -1,6 +1,6 @@
 //! The shallow copy of a `FastrAPI` app, as `copy.copy` makes of a FastAPI app.
 
-use crate::engine::config::{AsgiMount, FastrAPI, HostMount};
+use super::FastrAPI;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -78,25 +78,9 @@ impl FastrAPI {
             static_mounts: self.static_mounts.clone(),
             frontend_mounts: self.frontend_mounts.clone(),
             app_mounts: self.app_mounts.clone(),
-            asgi_mounts: self
-                .asgi_mounts
-                .iter()
-                .map(|mount| AsgiMount {
-                    path: mount.path.clone(),
-                    app: Arc::clone(&mount.app),
-                    name: mount.name.clone(),
-                })
-                .collect(),
-            host_mounts: self
-                .host_mounts
-                .iter()
-                .map(|mount| HostMount {
-                    host: mount.host.clone(),
-                    app: mount.app.clone_ref(py),
-                    name: mount.name.clone(),
-                })
-                .collect(),
-            prometheus_config: self.prometheus_config.clone(),
+            asgi_mounts: self.asgi_mounts.clone(),
+            host_mounts: self.host_mounts.clone(),
+            metrics_path: self.metrics_path.clone(),
             middlewares: self.middlewares.clone(),
             openapi_schema: Mutex::new(self.openapi_schema.lock().clone()),
             openapi_routes_version: Mutex::new(*self.openapi_routes_version.lock()),

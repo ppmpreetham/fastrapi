@@ -61,7 +61,7 @@ fn recursion_error() -> PyErr {
 
 fn tables(py: Python<'_>) -> PyResult<&(Py<PyDict>, Py<PyDict>)> {
     TABLES.get_or_try_init(py, || {
-        let helpers = super::compat::py_helpers(py)?;
+        let helpers = super::helpers::py_helpers(py)?;
         Ok((
             helpers
                 .getattr("ENCODERS_BY_TYPE")?
@@ -324,7 +324,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 pub(crate) fn register_tables(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let helpers = super::compat::py_helpers(module.py())?;
+    let helpers = super::helpers::py_helpers(module.py())?;
     for name in [
         "ENCODERS_BY_TYPE",
         "encoders_by_class_tuples",

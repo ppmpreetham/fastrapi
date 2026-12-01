@@ -3,9 +3,9 @@
 //! The document and the pages are made once at startup. Only a request under another root
 //! path than the startup one makes its own copy, like FastAPI's routes that read the scope.
 
-use crate::engine::config::{DOCS_SPEC_URL, FastrAPI, ROOT_PATH_SLOT};
+use super::blueprint::{AppBlueprint, DocsSettings, ServedOpenapi};
+use super::prometheus::prometheus_handle;
 use crate::engine::handler_errors::log_python_error;
-use crate::engine::metrics::prometheus_handle;
 use crate::engine::server::dispatch::{
     dispatch_or_not_found, finish_method_not_allowed, has_method_route,
 };
@@ -27,75 +27,43 @@ use fastrapi_http::exceptions::server_error_response;
 use fastrapi_http::request::input::AsgiMount;
 use fastrapi_openapi::spec::with_root_path_server;
 use fastrapi_pyutil::json::write_py_json;
-use pyo3::intern;
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// What the `/openapi.json` route serves.
-pub(crate) enum ServedOpenapi {
-    /// The app has no `openapi_url`, so there is no route.
-    Off,
-    /// The document, made once at startup.
-    Document(Py<PyAny>),
-    /// Like FastAPI, where `app.openapi()` raises on each request, a document that cannot be
-    /// made gives a 500 response.
-    Failed(Arc<PyErr>),
-}
+/// The schema URL in the bundled Scalar and Elements pages, which the app's URL replaces.
+const DOCS_SPEC_URL: &str = "/api-docs/openapi.json";
 
-/// The document that `/openapi.json` serves: like FastAPI, the result of `app.openapi()`,
-/// which also fills `app.openapi_schema`. A failing replacement of `openapi` is logged and
-/// the built-in document is served.
-pub(crate) fn served_openapi(py: Python<'_>, app: &Bound<'_, FastrAPI>) -> ServedOpenapi {
-    if app.borrow().docs_paths.openapi.is_none() {
-        return ServedOpenapi::Off;
-    }
-    let replaced = app
-        .getattr(intern!(py, "__dict__"))
-        .and_then(|attributes| attributes.get_item(intern!(py, "openapi")))
-        .is_ok();
-    let document = app
-        .call_method0(intern!(py, "openapi"))
-        .map(Bound::unbind)
-        .or_else(|err| {
-            if !replaced {
-                return Err(err);
-            }
-            log_python_error(py, "Custom openapi() failed", &err);
-            app.borrow().openapi(py)
-        });
-    match document {
-        Ok(document) => ServedOpenapi::Document(document),
-        Err(err) => ServedOpenapi::Failed(Arc::new(err)),
-    }
-}
+/// Stands for the root path in a prepared docs page. It is plain ASCII that no URL has.
+const ROOT_PATH_SLOT: &str = "{fastrapi-root-path}";
 
-pub(crate) fn register_docs_endpoints(
+pub(super) fn register_docs_endpoints(
     mut app: Router,
     py: Python<'_>,
     state: &'static AppState,
-    app_config: &FastrAPI,
-    openapi: ServedOpenapi,
+    blueprint: &AppBlueprint,
 ) -> PyResult<Router> {
     // like FastAPI, the paths are the ones of init and the pages read the current settings.
-    let paths = &app_config.docs_paths;
+    let docs = &blueprint.docs;
+    let metrics_path = blueprint.metrics_path.as_deref();
+    let paths = &docs.paths;
     let Some(openapi_path) = paths.openapi.as_deref() else {
-        return register_metrics_endpoint(app, app_config, &AHashSet::new());
+        return register_metrics_endpoint(app, metrics_path, &AHashSet::new());
     };
-    let route = match openapi {
-        ServedOpenapi::Off => return register_metrics_endpoint(app, app_config, &AHashSet::new()),
-        ServedOpenapi::Document(document) => {
-            openapi_route(py, state, app_config, document.bind(py))
+    let route = match &docs.openapi {
+        ServedOpenapi::Off => {
+            return register_metrics_endpoint(app, metrics_path, &AHashSet::new());
         }
-        ServedOpenapi::Failed(err) => failed_openapi_route(state, err),
+        ServedOpenapi::Document(document) => openapi_route(py, state, docs, document.bind(py)),
+        ServedOpenapi::Failed(err) => failed_openapi_route(state, Arc::clone(err)),
     };
     let mut taken = AHashSet::new();
     app = add_docs_route(app, state, &mut taken, openapi_path, &route);
-    let openapi_url = app_config.openapi_url.as_deref().unwrap_or(openapi_path);
+    let openapi_url = docs.openapi_url.as_deref().unwrap_or(openapi_path);
     let spec_url = format!("{ROOT_PATH_SLOT}{openapi_url}");
-    let title = &app_config.title;
+    let title = &docs.title;
     if let Some(path) = &paths.docs {
-        match swagger_html(py, app_config, &spec_url) {
+        match swagger_html(py, docs, &spec_url) {
             Ok(html) => app = html_route(app, state, &mut taken, path, &html),
             Err(err) => log_python_error(py, "Swagger UI page setup failed", &err),
         }
@@ -113,15 +81,15 @@ pub(crate) fn register_docs_endpoints(
         );
         app = html_route(app, state, &mut taken, path, &html);
     }
-    if let Some(path) = &app_config.scalar_url {
+    if let Some(path) = &docs.scalar_url {
         let html = include_str!("../../../static/scalar.html").replace(DOCS_SPEC_URL, &spec_url);
         app = html_route(app, state, &mut taken, path, &html);
     }
-    if let Some(path) = &app_config.elements_url {
+    if let Some(path) = &docs.elements_url {
         let html = include_str!("../../../static/elements.html").replace(DOCS_SPEC_URL, &spec_url);
         app = html_route(app, state, &mut taken, path, &html);
     }
-    register_metrics_endpoint(app, app_config, &taken)
+    register_metrics_endpoint(app, metrics_path, &taken)
 }
 
 /// The root path that FastAPI's docs routes read from the scope: the `root_path` of the app,
@@ -145,7 +113,7 @@ fn startup_root_path(state: &AppState) -> &str {
 fn openapi_route(
     py: Python<'_>,
     state: &'static AppState,
-    app_config: &FastrAPI,
+    docs: &DocsSettings,
     openapi: &Bound<'_, PyAny>,
 ) -> MethodRouter {
     let mut body = Vec::new();
@@ -156,7 +124,7 @@ fn openapi_route(
             None
         }
     };
-    let root_path_in_servers = app_config.root_path_in_servers;
+    let root_path_in_servers = docs.root_path_in_servers;
     let document = document.map(|document| {
         let rooted = root_path_in_servers
             .then(|| with_root_path_server(&document, startup_root_path(state)))
@@ -198,23 +166,23 @@ fn openapi_response(body: Option<Bytes>) -> Response {
 }
 
 /// The Swagger UI page of the app, with the current settings of the app.
-fn swagger_html(py: Python<'_>, app_config: &FastrAPI, spec_url: &str) -> PyResult<String> {
-    let oauth2_redirect_url = app_config
+fn swagger_html(py: Python<'_>, docs: &DocsSettings, spec_url: &str) -> PyResult<String> {
+    let oauth2_redirect_url = docs
         .swagger_ui_oauth2_redirect_url
         .as_deref()
         .map(|url| format!("{ROOT_PATH_SLOT}{url}"));
     let page = docs::SwaggerPage {
         openapi_url: spec_url,
-        title: &format!("{} - Swagger UI", app_config.title),
+        title: &format!("{} - Swagger UI", docs.title),
         swagger_js_url: docs::SWAGGER_JS_URL,
         swagger_css_url: docs::SWAGGER_CSS_URL,
         swagger_favicon_url: docs::FAVICON_URL,
         oauth2_redirect_url: oauth2_redirect_url.as_deref(),
-        init_oauth: app_config
+        init_oauth: docs
             .swagger_ui_init_oauth
             .as_ref()
             .map(|init| init.bind(py)),
-        swagger_ui_parameters: app_config
+        swagger_ui_parameters: docs
             .swagger_ui_parameters
             .as_ref()
             .map(|params| params.bind(py)),
@@ -292,15 +260,15 @@ pub(super) fn root_paths(state: &AppState, path: &str) -> Vec<String> {
 
 fn register_metrics_endpoint(
     mut app: Router,
-    app_config: &FastrAPI,
+    metrics_path: Option<&str>,
     taken: &AHashSet<String>,
 ) -> PyResult<Router> {
-    if let Some(config) = &app_config.prometheus_config
-        && !taken.contains(&config.metrics_path)
+    if let Some(metrics_path) = metrics_path
+        && !taken.contains(metrics_path)
     {
         let handle = prometheus_handle()?;
         app = app.route(
-            &config.metrics_path,
+            metrics_path,
             get(move || {
                 let handle = handle.clone();
                 async move { handle.render() }

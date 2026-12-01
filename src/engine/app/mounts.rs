@@ -1,8 +1,9 @@
 //! The mounts of the `FastrAPI` application class: sub-apps, ASGI apps, static directories,
 //! frontend builds and hosts, also the ones of its included routers.
 
-use super::{AsgiMount, FastrAPI, HostMount, StaticMount, SubAppMount};
-use crate::ffi::decorators::{ensure_host_pattern, mount_path, walk_routers};
+use super::{FastrAPI, HostMount, Mount};
+use crate::engine::server::files::StaticMount;
+use crate::ffi::decorators::{ensure_host_pattern, mount_path};
 use crate::ffi::frontend::{CheckDir, FrontendMount};
 use fastrapi_http::staticfiles::PyStaticFiles;
 use pyo3::prelude::*;
@@ -14,10 +15,13 @@ impl FastrAPI {
         let mut mounts = Vec::new();
         let mut hosts = Vec::new();
         let frontend_mounts = &mut self.frontend_mounts;
-        walk_routers(py, &self.router.bind(py).borrow(), |router, full_prefix| {
-            router.drain_mounts(full_prefix, &mut mounts, &mut hosts, frontend_mounts);
-            Ok(None::<()>)
-        })?;
+        self.router
+            .bind(py)
+            .borrow()
+            .walk(py, |router, full_prefix| {
+                router.drain_mounts(full_prefix, &mut mounts, &mut hosts, frontend_mounts);
+                Ok(None::<()>)
+            })?;
         for (path, app, name) in mounts {
             self.mount(path, app.bind(py), name)?;
         }
@@ -52,7 +56,7 @@ impl FastrAPI {
                 .cast_into::<Self>()
                 .map_err(PyErr::from)?
                 .unbind();
-            self.app_mounts.push(SubAppMount {
+            self.app_mounts.push(Mount {
                 path: normalized_path,
                 app: owned,
                 name,
@@ -77,7 +81,7 @@ impl FastrAPI {
             return Ok(());
         }
         // like Starlette, any object mounts and a request fails if it is not an ASGI app.
-        self.asgi_mounts.push(AsgiMount {
+        self.asgi_mounts.push(Mount {
             path: normalized_path,
             app: Arc::new(app.clone().unbind()),
             name,
