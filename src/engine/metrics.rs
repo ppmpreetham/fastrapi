@@ -22,7 +22,7 @@ impl PyInstrumentator {
 
     #[pyo3(signature = (app, endpoint = "/metrics"))]
     fn expose(slf: Py<Self>, app: &Bound<'_, FastrAPI>, endpoint: &str) -> PyResult<Py<Self>> {
-        app.borrow_mut().expose_metrics(endpoint)?;
+        FastrAPI::expose_metrics(app, endpoint)?;
         Ok(slf)
     }
 }

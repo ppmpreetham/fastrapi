@@ -4,6 +4,7 @@
 
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
+use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -211,7 +212,7 @@ fn lookup_handler<'py>(
     })?
 }
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_HTTP_EXCEPTION,
     "starlette.exceptions",
     "HTTPException"

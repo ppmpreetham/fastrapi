@@ -40,6 +40,7 @@ impl FastrAPI {
         let py = slf.py();
         slf.borrow_mut().apply_router_mounts(py)?;
         let openapi = Self::served_openapi(slf);
+        let mounts = Self::mount_blueprints(slf)?;
         let app = slf.borrow();
         Ok(AppBlueprint {
             app: slf.clone().into_any().unbind(),
@@ -48,7 +49,7 @@ impl FastrAPI {
             settings: app.server_settings(),
             docs: app.docs_settings(openapi),
             middleware: app.middleware_settings(),
-            mounts: app.mount_blueprints(py)?,
+            mounts,
             events: AppEvents {
                 lifespan: app.lifespan.clone(),
                 on_startup: app.on_startup.clone(),
@@ -130,31 +131,37 @@ impl FastrAPI {
     }
 
     /// The mounts of the app. The host apps come first, as the server builds them first.
-    fn mount_blueprints(&self, py: Python<'_>) -> PyResult<Mounts> {
-        let hosts = self
-            .host_mounts
-            .iter()
+    /// The app is not borrowed while the mounted apps give their blueprints, because a
+    /// mounted app runs Python code that can change this app.
+    fn mount_blueprints(slf: &Bound<'_, Self>) -> PyResult<Mounts> {
+        let py = slf.py();
+        let (host_mounts, app_mounts) = {
+            let app = slf.borrow();
+            (app.host_mounts.clone(), app.app_mounts.clone())
+        };
+        let hosts = host_mounts
+            .into_iter()
             .map(|mount| {
                 Ok(HostedApp {
-                    host: mount.host.clone(),
+                    host: mount.host,
                     app: Self::blueprint(mount.app.bind(py))?,
                 })
             })
             .collect::<PyResult<_>>()?;
-        let apps = self
-            .app_mounts
-            .iter()
+        let apps = app_mounts
+            .into_iter()
             .map(|mount| {
                 Ok(MountedApp {
-                    path: mount.path.clone(),
+                    path: mount.path,
                     app: Self::blueprint(mount.app.bind(py))?,
                 })
             })
             .collect::<PyResult<_>>()?;
+        let app = slf.borrow();
         Ok(Mounts {
-            static_files: self.static_mounts.clone(),
-            frontends: self.frontend_mounts.clone(),
-            asgi_apps: self
+            static_files: app.static_mounts.clone(),
+            frontends: app.frontend_mounts.clone(),
+            asgi_apps: app
                 .asgi_mounts
                 .iter()
                 .map(|mount| MountedAsgi {

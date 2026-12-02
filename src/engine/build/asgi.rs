@@ -1,3 +1,6 @@
+//! The ASGI entry point of a built app: it serves the HTTP, WebSocket and lifespan calls of
+//! an ASGI server with the native router of the app.
+
 use crate::engine::deferred::take_request_work;
 use crate::engine::server::asgi_app::AsgiApp;
 use crate::engine::server::websocket::{AsgiSocket, WebSocketOutcome};
@@ -219,6 +222,8 @@ async fn lifespan(
     loop {
         match message_type(&locals, &receive).await?.as_str() {
             "lifespan.startup" => {
+                // the state of an earlier startup is cleared before the new startup sets its state.
+                drop(entered.take());
                 let app = asgi.clone();
                 let started = run_python(move |py| app.startup(py))
                     .await

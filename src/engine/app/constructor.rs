@@ -10,10 +10,10 @@ use fastrapi_pyutil::imports::STARLETTE_STATE;
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyAssertionError, PyTypeError, PyUserWarning};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{IntoPyDict, PyAny, PyDict, PyList, PyMapping, PyTuple};
-use pyo3::{Bound, PyTraverseError, PyVisit, intern};
+use pyo3::{Bound, intern};
 use std::env::var;
+use std::sync::OnceLock;
 
 fn telemetry_config(py: Python<'_>, overrides: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyDict>> {
     let auto_configure =
@@ -367,7 +367,7 @@ impl FastrAPI {
             openapi_routes_version: Mutex::new(None),
             asgi: new_asgi_cell(),
             stack_override: None,
-            docs_routes: PyOnceLock::new(),
+            docs_routes: OnceLock::new(),
             routes_before_docs: 0,
             setup_docs_routes: SetupDocsRoutes::default(),
             docs_paths,
@@ -402,13 +402,5 @@ impl FastrAPI {
         app.router = router.unbind();
         app.routes_before_docs = routes_before_docs;
         Ok(())
-    }
-
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "pyo3 passes the visitor by value"
-    )]
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.router)
     }
 }

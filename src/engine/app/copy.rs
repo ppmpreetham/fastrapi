@@ -86,7 +86,7 @@ impl FastrAPI {
             openapi_routes_version: Mutex::new(*self.openapi_routes_version.lock()),
             asgi: Arc::new(copied_cell(py, &self.asgi)),
             stack_override: self.stack_override.clone(),
-            docs_routes: copied_cell(py, &self.docs_routes),
+            docs_routes: self.docs_routes.clone(),
             routes_before_docs: self.routes_before_docs,
             setup_docs_routes: Arc::clone(&self.setup_docs_routes),
             docs_paths: self.docs_paths.clone(),

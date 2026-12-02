@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::map_request;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, get, on};
+use fastrapi_pyutil::cached_py_import;
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
@@ -336,7 +337,7 @@ impl HostApp {
     }
 }
 
-fastrapi_pyutil::cached_py_import!(STARLETTE_COMPILE_PATH, "starlette.routing", "compile_path");
+cached_py_import!(STARLETTE_COMPILE_PATH, "starlette.routing", "compile_path");
 
 fn host_apps(
     py: Python<'_>,

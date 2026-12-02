@@ -3,6 +3,7 @@
 //! A context lives for the rest of the process, so code passes a server around as a plain `EventLoop` reference.
 
 use parking_lot::RwLock;
+use pyaio_faq::tokio as pyaio_tokio;
 use pyaio_faq::{Bridge, CallFuture};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -74,7 +75,7 @@ impl ServerContext {
         debug: bool,
     ) -> PyResult<EventLoop> {
         _ = par::init_with_runtime(&PYTHON_RUNTIME);
-        _ = pyaio_faq::tokio::init_with_runtime(&PYTHON_RUNTIME);
+        _ = pyaio_tokio::init_with_runtime(&PYTHON_RUNTIME);
         let bridge = Bridge::for_loop(py, event_loop.bind(py))?;
         let server = Self::leak_new(event_loop, bridge, app, debug, None);
         *LAST_STARTED.write() = Some(server);

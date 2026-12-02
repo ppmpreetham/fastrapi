@@ -4,6 +4,7 @@
 use super::telemetry::Telemetry;
 use crate::engine::handler_errors::log_python_error;
 use axum::Router;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_runtime::py_bridge::schedule_task;
 use fastrapi_runtime::server_state::{EnteredLifespanState, EventLoop, ServerContext};
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
@@ -11,8 +12,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use std::thread::Builder;
 
-fastrapi_pyutil::cached_py_import!(ASYNCIO_MODULE, "asyncio");
-fastrapi_pyutil::cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
+cached_py_import!(ASYNCIO_MODULE, "asyncio");
+cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
 
 pub(crate) struct EnteredLifespan {
     manager: Py<PyAny>,

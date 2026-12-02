@@ -7,30 +7,15 @@ mod transport;
 pub(crate) use asgi::AsgiSocket;
 use transport::{NativeSocket, SessionIo, SocketPumpError};
 
+use crate::engine::exception_dispatch::find_handler;
 use crate::engine::executor::{build_request_input_from_parts, schedule_python_coroutine};
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
-use fastrapi_core::params::PathParamRange;
-use fastrapi_routing::dependencies::{self, execute_teardowns_async};
-use fastrapi_routing::params::ParsedParameter;
-use fastrapi_routing::request_data::{Errors, request_param_value};
-use fastrapi_routing::route::WebSocketInjections;
-use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::py_bridge::RequestContext;
-use fastrapi_runtime::server_state::EventLoop;
-use fastwebsockets::upgrade;
-use pyo3::intern;
-use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyList, PyString};
-use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
-use tracing::error;
-
-use crate::engine::exception_dispatch::find_handler;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::StatusCode;
 use axum::http::header::{HOST, UPGRADE};
 use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use fastrapi_core::params::PathParamRange;
 use fastrapi_core::path::host_without_port;
 use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, request_validation_error_type, websocket_validation_error,
@@ -39,13 +24,26 @@ use fastrapi_http::exceptions::{
 use fastrapi_http::request::connection::PyHTTPConnection;
 use fastrapi_http::request::input::{AsgiMount, RequestInput};
 use fastrapi_http::request::scope::request_state;
-use fastrapi_http::websocket::PyWebSocket;
-use fastrapi_http::websocket::{WSDecision, WSMessage};
+use fastrapi_http::websocket::{PyWebSocket, WSDecision, WSMessage};
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::py_any_to_json;
+use fastrapi_routing::dependencies::{self, execute_teardowns_async};
+use fastrapi_routing::params::ParsedParameter;
+use fastrapi_routing::request_data::{Errors, request_param_value};
+use fastrapi_routing::route::WebSocketInjections;
+use fastrapi_runtime::py_bridge::{self, RequestContext};
+use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
+use fastwebsockets::upgrade;
 use parking_lot::Mutex;
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::types::{IntoPyDict, PyDict, PyList, PyString};
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use tokio::sync::{mpsc, oneshot};
+use tracing::error;
 
 #[derive(Clone)]
 pub(crate) struct WsRouteState {
@@ -352,7 +350,7 @@ enum HandlerOutcome {
     Unhandled,
 }
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_WEBSOCKET_EXCEPTION,
     "starlette.exceptions",
     "WebSocketException"

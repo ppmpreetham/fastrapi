@@ -7,16 +7,20 @@ use pyo3::types::PyList;
 use pyo3::{Bound, intern};
 
 impl FastrAPI {
-    /// The built-in documentation routes, made once.
+    /// The built-in documentation routes, made once. When two threads make them at the same
+    /// time, both get the routes that were stored first.
     pub(super) fn docs_routes<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
         let py = slf.py();
-        let docs = slf
+        if let Some(routes) = slf.borrow().docs_routes.get() {
+            return Ok(routes.bind(py).clone());
+        }
+        let routes = Self::new_docs_routes(slf)?.unbind();
+        Ok(slf
             .borrow()
             .docs_routes
-            .get_or_try_init(py, || Self::new_docs_routes(slf).map(Bound::unbind))?
+            .get_or_init(|| routes)
             .bind(py)
-            .clone();
-        Ok(docs)
+            .clone())
     }
 
     /// New route objects for the documentation paths of the app.

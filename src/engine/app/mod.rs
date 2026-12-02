@@ -5,6 +5,7 @@
 mod constructor;
 mod copy;
 mod docs;
+mod gc;
 mod handlers;
 mod http_methods;
 mod middleware;
@@ -25,7 +26,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyDict, PyList};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The documentation routes of each later `setup()` call, with the position in `app.routes`.
 type SetupDocsRoutes = Arc<Mutex<Vec<(usize, Py<PyList>)>>>;
@@ -74,7 +75,7 @@ struct HostMount<A> {
     clippy::struct_excessive_bools,
     reason = "FastAPI application options require multiple boolean configuration flags"
 )]
-#[pyclass(name = "FastrAPI", dict)]
+#[pyclass(name = "FastrAPI", dict, weakref)]
 pub struct FastrAPI {
     #[pyo3(get, set)]
     pub debug: bool,
@@ -196,7 +197,9 @@ pub struct FastrAPI {
     openapi_routes_version: Mutex<Option<usize>>,
     asgi: AsgiCell,
     stack_override: Option<Py<PyAny>>,
-    docs_routes: PyOnceLock<Py<PyList>>,
+    /// The built-in documentation routes. A `OnceLock` and not a `PyOnceLock`, because the
+    /// garbage collector reads them without a `Python` token.
+    docs_routes: OnceLock<Py<PyList>>,
     /// The number of route objects from the `routes` argument. Like FastAPI, they come
     /// before the documentation routes.
     routes_before_docs: usize,
@@ -208,13 +211,15 @@ pub struct FastrAPI {
 
 impl FastrAPI {
     /// Serves the Prometheus metrics of the app at `endpoint`, which must start with `/`.
-    pub(crate) fn expose_metrics(&mut self, endpoint: &str) -> PyResult<()> {
+    /// The endpoint is checked before the app is borrowed, so a bad endpoint always gives
+    /// a `ValueError`.
+    pub(crate) fn expose_metrics(slf: &Bound<'_, Self>, endpoint: &str) -> PyResult<()> {
         if !endpoint.starts_with('/') {
             return Err(PyValueError::new_err(
                 "Prometheus metrics endpoint must start with '/'",
             ));
         }
-        self.metrics_path = Some(endpoint.to_owned());
+        slf.borrow_mut().metrics_path = Some(endpoint.to_owned());
         Ok(())
     }
 }

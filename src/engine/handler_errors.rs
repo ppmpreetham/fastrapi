@@ -7,6 +7,7 @@ use fastrapi_http::exceptions::{
     http_exception_response, server_error_response, validation_error_response,
 };
 use fastrapi_http::request::input::RequestInput;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::intern;
@@ -15,7 +16,7 @@ use tracing::error;
 
 use crate::engine::exception_dispatch::dispatch_exception_handler;
 
-fastrapi_pyutil::cached_py_import!(TRACEBACK_MODULE, "traceback");
+cached_py_import!(TRACEBACK_MODULE, "traceback");
 
 #[expect(
     clippy::needless_pass_by_value,
