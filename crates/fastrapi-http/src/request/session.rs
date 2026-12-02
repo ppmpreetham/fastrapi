@@ -30,9 +30,7 @@ fn dict_method<'py>(
     let py = slf.py();
     let call_args = PyTuple::new(
         py,
-        std::iter::once(slf.as_any().clone())
-            .chain(args)
-            .collect::<Vec<_>>(),
+        once(slf.as_any().clone()).chain(args).collect::<Vec<_>>(),
     )?;
     py.get_type::<PyDict>()
         .getattr(name)?

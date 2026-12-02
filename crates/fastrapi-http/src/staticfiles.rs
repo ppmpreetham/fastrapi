@@ -2,6 +2,7 @@
 //! The class sends files from a directory or from Python packages.
 //! Some methods send the call to the starlette `StaticFiles` class.
 
+use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -9,7 +10,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString, PyTuple};
 use std::path::{Path, PathBuf};
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_STATIC_FILES,
     "starlette.staticfiles",
     "StaticFiles"

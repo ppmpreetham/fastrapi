@@ -3,6 +3,7 @@
 //! Its `read`, `write`, `seek`, and `close` methods are asynchronous in Python.
 
 use bytes::{Bytes, BytesMut};
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::subclass::NativeSubclass;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
@@ -17,9 +18,9 @@ use std::cmp::min;
 use std::mem::take;
 use std::sync::Arc;
 
-fastrapi_pyutil::cached_py_import!(TEMPFILE_MODULE, "tempfile");
-fastrapi_pyutil::cached_py_import!(STARLETTE_DATASTRUCTURES, "starlette.datastructures");
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(TEMPFILE_MODULE, "tempfile");
+cached_py_import!(STARLETTE_DATASTRUCTURES, "starlette.datastructures");
+cached_py_import!(
     STARLETTE_UPLOAD_FILE,
     "starlette.datastructures",
     "UploadFile"

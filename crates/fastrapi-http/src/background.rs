@@ -4,6 +4,7 @@
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::subclass::NativeSubclass;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tracing::error;
 
-fastrapi_pyutil::cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
+cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
 
 /// A collection of background tasks that will be called after a response has been
 /// sent to the client.

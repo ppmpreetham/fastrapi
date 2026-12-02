@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::is_coroutine_code;
 use fastrapi_pyutil::imports::INSPECT;
 use fastrapi_pyutil::lazy::LazyPyAttr;
@@ -31,27 +32,27 @@ pub enum DeclaredLayer {
     Decorator(Arc<PyMiddleware>),
 }
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_CORS,
     "starlette.middleware.cors",
     "CORSMiddleware"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_TRUSTED_HOST,
     "starlette.middleware.trustedhost",
     "TrustedHostMiddleware"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_HTTPS_REDIRECT,
     "starlette.middleware.httpsredirect",
     "HTTPSRedirectMiddleware"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_GZIP,
     "starlette.middleware.gzip",
     "GZipMiddleware"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_SESSION,
     "starlette.middleware.sessions",
     "SessionMiddleware"
@@ -144,6 +145,32 @@ impl MiddlewareContainer {
         };
         self.order.push(layer);
         Ok(())
+    }
+
+    /// The Python objects of the Python middleware that only this container refers to.
+    /// The garbage collector reads them to find the reference cycles through an app. A
+    /// middleware that a copy or a built server shares is left out, so the collector does
+    /// not count its one reference more than once.
+    pub fn owned_python_objects(&self) -> impl Iterator<Item = &Py<PyAny>> {
+        self.order
+            .iter()
+            .filter_map(|layer| match layer {
+                DeclaredLayer::Custom(middleware) | DeclaredLayer::Decorator(middleware)
+                    if Arc::strong_count(middleware) == 1 =>
+                {
+                    Some(middleware)
+                }
+                _ => None,
+            })
+            .flat_map(|middleware| {
+                [
+                    Some(&middleware.func),
+                    Some(middleware.init_args.as_any()),
+                    middleware.init_kwargs.as_ref().map(Py::as_any),
+                ]
+                .into_iter()
+                .flatten()
+            })
     }
 }
 

@@ -9,6 +9,7 @@ use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use bytes::{BufMut, Bytes, BytesMut};
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_runtime::py_bridge;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
@@ -142,7 +143,7 @@ pub struct PyWebSocket {
     pub denial: Arc<Mutex<Option<DenialParts>>>,
 }
 
-fastrapi_pyutil::cached_py_import!(WEBSOCKET_STATE, "starlette.websockets", "WebSocketState");
+cached_py_import!(WEBSOCKET_STATE, "starlette.websockets", "WebSocketState");
 
 fn websocket_state(py: Python<'_>, value: u8) -> PyResult<Py<PyAny>> {
     Ok(WEBSOCKET_STATE.get(py)?.call1((value,))?.unbind())

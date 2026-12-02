@@ -3,10 +3,11 @@
 //! `urlsplit` gives the correct result for IPv6 hosts and user information, and the class keeps the parts in a cache.
 //! Rust code makes a URL from an ASGI scope and changes the query string.
 
+use fastrapi_pyutil::cached_py_import;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-fastrapi_pyutil::cached_py_import!(SPLIT_RESULT, "urllib.parse", "SplitResult");
+cached_py_import!(SPLIT_RESULT, "urllib.parse", "SplitResult");
 
 use pyo3::class::basic::CompareOp;
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyTypeError};

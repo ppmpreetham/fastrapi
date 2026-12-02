@@ -7,6 +7,7 @@ use crate::status::body_allowed;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::{python_source_module, register_module};
 use fastrapi_pyutil::json::{plain_json_response_with_status, py_json_response_with_status};
 use fastrapi_runtime::py_bridge::current_server;
@@ -29,19 +30,19 @@ static REQUEST_VALIDATION_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static WEBSOCKET_VALIDATION_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DEPRECATION_WARNING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_HTTP_EXCEPTION,
     "starlette.exceptions",
     "HTTPException"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_WEBSOCKET_EXCEPTION,
     "starlette.exceptions",
     "WebSocketException"
 );
-fastrapi_pyutil::cached_py_import!(METHOD_TYPE, "types", "MethodType");
-fastrapi_pyutil::cached_py_import!(PARTIAL, "functools", "partial");
-fastrapi_pyutil::cached_py_import!(STATUS_PHRASES, "http.client", "responses");
+cached_py_import!(METHOD_TYPE, "types", "MethodType");
+cached_py_import!(PARTIAL, "functools", "partial");
+cached_py_import!(STATUS_PHRASES, "http.client", "responses");
 
 #[pyclass(
     extends = PyRuntimeError,
