@@ -1,13 +1,14 @@
 //! Builds the OpenAPI models of the security classes, as the `model` attribute of each class gives them.
 
+use fastrapi_pyutil::cached_py_import;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyString};
 
-fastrapi_pyutil::cached_py_import!(API_KEY_MODEL, "fastrapi.openapi.models", "APIKey");
-fastrapi_pyutil::cached_py_import!(HTTP_MODEL, "fastrapi.openapi.models", "HTTPBase");
-fastrapi_pyutil::cached_py_import!(BEARER_MODEL, "fastrapi.openapi.models", "HTTPBearer");
-fastrapi_pyutil::cached_py_import!(OAUTH2_MODEL, "fastrapi.openapi.models", "OAuth2");
-fastrapi_pyutil::cached_py_import!(OPENID_MODEL, "fastrapi.openapi.models", "OpenIdConnect");
+cached_py_import!(API_KEY_MODEL, "fastrapi.openapi.models", "APIKey");
+cached_py_import!(HTTP_MODEL, "fastrapi.openapi.models", "HTTPBase");
+cached_py_import!(BEARER_MODEL, "fastrapi.openapi.models", "HTTPBearer");
+cached_py_import!(OAUTH2_MODEL, "fastrapi.openapi.models", "OAuth2");
+cached_py_import!(OPENID_MODEL, "fastrapi.openapi.models", "OpenIdConnect");
 
 fn build_model<'py>(
     model: &Bound<'py, PyAny>,

@@ -2,6 +2,7 @@
 //! The OpenAPI schema and the route security requirements use this value.
 
 use fastrapi_core::security::SecurityKind;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::{py_any_to_json, py_dict_to_json};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -13,7 +14,7 @@ use super::{
     OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer, OpenIdConnect,
 };
 
-fastrapi_pyutil::cached_py_import!(SECURITY_BASE, "fastrapi.security.base", "SecurityBase");
+cached_py_import!(SECURITY_BASE, "fastrapi.security.base", "SecurityBase");
 
 #[derive(Clone, Debug)]
 pub struct SchemeSpec {
