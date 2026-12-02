@@ -5,6 +5,7 @@
 use super::invoke::{Resolution, ResolvedDependencies, dependency_args};
 use super::node::DependencyNode;
 use fastrapi_http::request::input::RequestInput;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
@@ -12,9 +13,9 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
-fastrapi_pyutil::cached_py_import!(ASYNC_EXIT_STACK, "contextlib", "AsyncExitStack");
-fastrapi_pyutil::cached_py_import!(TO_THREAD, "asyncio", "to_thread");
-fastrapi_pyutil::cached_py_import!(PARTIAL, "functools", "partial");
+cached_py_import!(ASYNC_EXIT_STACK, "contextlib", "AsyncExitStack");
+cached_py_import!(TO_THREAD, "asyncio", "to_thread");
+cached_py_import!(PARTIAL, "functools", "partial");
 
 /// The exit stacks of one request, one for each dependency scope. A stack is made when a generator needs it.
 #[derive(Default)]

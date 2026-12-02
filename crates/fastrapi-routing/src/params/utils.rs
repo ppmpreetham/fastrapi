@@ -6,18 +6,19 @@ use crate::params::PyDepends;
 use crate::params::module::params_module;
 use crate::security::PySecurityScopes;
 use fastrapi_core::params::ParameterSource;
+use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple, PyType};
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     STARLETTE_BACKGROUND_TASKS,
     "starlette.background",
     "BackgroundTasks"
 );
-fastrapi_pyutil::cached_py_import!(PYDANTIC_FIELD_INFO, "pydantic.fields", "FieldInfo");
-fastrapi_pyutil::cached_py_import!(INSPECT_PARAMETER_EMPTY, "inspect", "Parameter", "empty");
+cached_py_import!(PYDANTIC_FIELD_INFO, "pydantic.fields", "FieldInfo");
+cached_py_import!(INSPECT_PARAMETER_EMPTY, "inspect", "Parameter", "empty");
 
 pub fn is_inspect_empty(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool {
     INSPECT_PARAMETER_EMPTY.is(py, value)

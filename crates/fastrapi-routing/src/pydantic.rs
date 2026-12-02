@@ -1,12 +1,13 @@
 //! Integration with pydantic models.
 //! This module finds pydantic models and validates Python data and JSON data with them.
 
+use fastrapi_pyutil::cached_py_import;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule, PyType};
 use pyo3::{Bound, Py, intern};
 use simd_json::OwnedValue as Value;
 
-fastrapi_pyutil::cached_py_import!(BASEMODEL_TYPE, "pydantic", "BaseModel");
+cached_py_import!(BASEMODEL_TYPE, "pydantic", "BaseModel");
 
 fn get_base_model(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     BASEMODEL_TYPE.get(py)?.cast().map_err(PyErr::from)

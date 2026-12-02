@@ -3,6 +3,7 @@
 
 use crate::params::ParsedParameter;
 use crate::request_data::BodyFields;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::{ArgName, CallLayout};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -11,8 +12,8 @@ use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 use std::{mem, slice};
 
-fastrapi_pyutil::cached_py_import!(CONTEXT_MANAGER, "contextlib", "contextmanager");
-fastrapi_pyutil::cached_py_import!(ASYNC_CONTEXT_MANAGER, "contextlib", "asynccontextmanager");
+cached_py_import!(CONTEXT_MANAGER, "contextlib", "contextmanager");
+cached_py_import!(ASYNC_CONTEXT_MANAGER, "contextlib", "asynccontextmanager");
 
 /// The `scope` of a `Depends` marker: when the teardown of a generator dependency runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -168,7 +169,7 @@ fn collect_body_fields<'a>(
         return;
     }
     let node = &plan[index];
-    fields.extend(node.body_fields().into_iter().flat_map(BodyFields::iter));
+    fields.extend(node.body_fields().into_iter().flatten());
     for (_, injection) in &node.injection_plan {
         if let InjectionType::Dependency(child) = injection {
             collect_body_fields(plan, *child, seen, fields);

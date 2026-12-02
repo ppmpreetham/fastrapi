@@ -1,4 +1,5 @@
 use crate::kernel_values::{plain_json, value_to_py};
+use fastrapi_pyutil::cached_py_import;
 use pydantic_core_kernel::json::serde_to_value;
 use pydantic_core_kernel::{CompiledSchema, CoreSchema, Int, Value};
 use pyo3::intern;
@@ -10,11 +11,11 @@ use simd_json::{OwnedValue, StaticNode};
 
 const IGNORED: [&str; 3] = ["metadata", "ref", "serialization"];
 
-fastrapi_pyutil::cached_py_import!(UUID, "uuid", "UUID");
-fastrapi_pyutil::cached_py_import!(DECIMAL, "decimal", "Decimal");
-fastrapi_pyutil::cached_py_import!(SAFE_UNKNOWN, "uuid", "SafeUUID", "unknown");
-fastrapi_pyutil::cached_py_import!(OBJECT_NEW, "builtins", "object", "__new__");
-fastrapi_pyutil::cached_py_import!(OBJECT_SETATTR, "builtins", "object", "__setattr__");
+cached_py_import!(UUID, "uuid", "UUID");
+cached_py_import!(DECIMAL, "decimal", "Decimal");
+cached_py_import!(SAFE_UNKNOWN, "uuid", "SafeUUID", "unknown");
+cached_py_import!(OBJECT_NEW, "builtins", "object", "__new__");
+cached_py_import!(OBJECT_SETATTR, "builtins", "object", "__setattr__");
 
 #[derive(Debug)]
 enum Shape {

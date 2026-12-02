@@ -1,6 +1,7 @@
 //! Converts values between Python objects and the values of the `pydantic-core-kernel` crate.
 //! The kernel modules share these conversions in both directions.
 
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::cached_key;
 use pydantic_core_kernel::{Int, Value};
 use pyo3::prelude::*;
@@ -125,7 +126,7 @@ pub(crate) fn value_to_py(py: Python<'_>, value: &Value) -> Option<Py<PyAny>> {
     })
 }
 
-fastrapi_pyutil::cached_py_import!(TZ_INFO, "pydantic_core", "TzInfo");
+cached_py_import!(TZ_INFO, "pydantic_core", "TzInfo");
 
 fn py_tz(py: Python<'_>, offset_seconds: i32) -> Option<Bound<'_, PyTzInfo>> {
     TZ_INFO

@@ -4,6 +4,7 @@
 use fastrapi_http::request::connection::PyHTTPConnection;
 use fastrapi_http::request::py_request::PyRequest;
 use fastrapi_http::websocket::PyWebSocket;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_pyutil::lazy::LazyPyAttr;
 use pyo3::prelude::*;
@@ -49,9 +50,9 @@ pub fn is_none_type(obj: &Bound<'_, PyAny>) -> bool {
     obj.is(obj.py().None().bind(obj.py()).get_type())
 }
 
-fastrapi_pyutil::cached_py_import!(STARLETTE_CONNECTION, "starlette.requests", "HTTPConnection");
-fastrapi_pyutil::cached_py_import!(STARLETTE_REQUEST, "starlette.requests", "Request");
-fastrapi_pyutil::cached_py_import!(STARLETTE_WEBSOCKET, "starlette.websockets", "WebSocket");
+cached_py_import!(STARLETTE_CONNECTION, "starlette.requests", "HTTPConnection");
+cached_py_import!(STARLETTE_REQUEST, "starlette.requests", "Request");
+cached_py_import!(STARLETTE_WEBSOCKET, "starlette.websockets", "WebSocket");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionKind {

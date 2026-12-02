@@ -2,6 +2,7 @@
 //! The teardowns run in reverse order, and each generator gets the exception in flight at its `yield`.
 
 use super::node::DependencyNode;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_runtime::py_bridge::current_server;
 use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
@@ -13,7 +14,7 @@ use pyo3::types::PyAny;
 use smallvec::SmallVec;
 use std::mem::take;
 
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     RUN_COROUTINE_THREADSAFE,
     "asyncio",
     "run_coroutine_threadsafe"
