@@ -34,7 +34,11 @@ define_api_key_security!(
     /// async def read_items(key: str = Depends(header_scheme)):
     ///     return {"key": key}
     /// ```
-    APIKeyHeader, "APIKeyHeader", header, Header);
+    APIKeyHeader,
+    "APIKeyHeader",
+    header,
+    Header
+);
 define_api_key_security!(
     /// API key authentication using a query parameter.
     ///
@@ -64,7 +68,11 @@ define_api_key_security!(
     /// async def read_items(api_key: str = Depends(query_scheme)):
     ///     return {"api_key": api_key}
     /// ```
-    APIKeyQuery, "APIKeyQuery", query, Query);
+    APIKeyQuery,
+    "APIKeyQuery",
+    query,
+    Query
+);
 define_api_key_security!(
     /// API key authentication using a cookie.
     ///
@@ -94,9 +102,13 @@ define_api_key_security!(
     /// async def read_items(session: str = Depends(cookie_scheme)):
     ///     return {"session": session}
     /// ```
-    APIKeyCookie, "APIKeyCookie", cookie, Cookie);
+    APIKeyCookie,
+    "APIKeyCookie",
+    cookie,
+    Cookie
+);
 
-security_settings!(APIKeyHeader, APIKeyQuery, APIKeyCookie =>
+security_settings!(APIKeyHeader, APIKeyQuery, APIKeyCookie ("(*, name, scheme_name=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug, PartialEq, Eq)]
     ApiKeySettings {
         name: String,

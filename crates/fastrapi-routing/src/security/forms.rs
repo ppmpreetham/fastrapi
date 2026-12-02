@@ -49,7 +49,7 @@ use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 /// know that it is application specific, it's not part of the specification.
 #[pyclass(
     name = "OAuth2PasswordRequestForm",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     subclass,
     skip_from_py_object
 )]
@@ -130,7 +130,7 @@ pub struct OAuth2PasswordRequestForm {
 ///     using HTTP Basic auth, as: client_id:client_secret
 #[pyclass(
     name = "OAuth2PasswordRequestFormStrict",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     extends = OAuth2PasswordRequestForm,
     subclass
 )]
@@ -244,7 +244,10 @@ impl OAuth2PasswordRequestForm {
 impl OAuth2PasswordRequestForm {
     /// Accepts all arguments, so a Python subclass can give its own `__init__` arguments.
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(
+        signature = (*_args, **_kwargs),
+        text_signature = "(*, grant_type=None, username, password, scope='', client_id=None, client_secret=None)"
+    )]
     fn py_new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
         Self::default()
     }
@@ -308,7 +311,10 @@ impl From<PasswordForm> for OAuth2PasswordRequestForm {
 impl OAuth2PasswordRequestFormStrict {
     /// Accepts all arguments, so a Python subclass can give its own `__init__` arguments.
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
+    #[pyo3(
+        signature = (*_args, **_kwargs),
+        text_signature = "(grant_type, username, password, scope='', client_id=None, client_secret=None)"
+    )]
     fn py_new(
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
@@ -316,7 +322,7 @@ impl OAuth2PasswordRequestFormStrict {
         PyClassInitializer::from(OAuth2PasswordRequestForm::default()).add_subclass(Self)
     }
 
-    #[pyo3(signature = (*, grant_type, username, password, scope=String::new(), client_id=None, client_secret=None))]
+    #[pyo3(signature = (grant_type, username, password, scope=String::new(), client_id=None, client_secret=None))]
     fn __init__(
         slf: PyRefMut<'_, Self>,
         grant_type: String,

@@ -41,14 +41,14 @@ use crate::macros::{http_challenge, security_settings};
     frozen,
     subclass,
     name = "HTTPBearer",
-    module = "fastrapi.security",
+    module = "fastrapi.security.http",
     from_py_object,
     eq
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HTTPBearer(pub(crate) Settings<BearerSettings>);
 
-security_settings!(HTTPBearer =>
+security_settings!(HTTPBearer ("(*, bearerFormat=None, scheme_name=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug, PartialEq, Eq)]
     BearerSettings {
         bearer_format: Option<String>,
@@ -144,14 +144,14 @@ impl HTTPBearer {
     frozen,
     subclass,
     name = "HTTPBasic",
-    module = "fastrapi.security",
+    module = "fastrapi.security.http",
     from_py_object,
     eq
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HTTPBasic(pub(crate) Settings<BasicSettings>);
 
-security_settings!(HTTPBasic =>
+security_settings!(HTTPBasic ("(*, scheme_name=None, realm=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug, PartialEq, Eq)]
     BasicSettings {
         scheme_name: Option<String>,
@@ -243,14 +243,14 @@ impl HTTPBasic {
     frozen,
     subclass,
     name = "HTTPDigest",
-    module = "fastrapi.security",
+    module = "fastrapi.security.http",
     from_py_object,
     eq
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HTTPDigest(pub(crate) Settings<DigestSettings>);
 
-security_settings!(HTTPDigest =>
+security_settings!(HTTPDigest ("(*, scheme_name=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug, PartialEq, Eq)]
     DigestSettings {
         scheme_name: Option<String>,

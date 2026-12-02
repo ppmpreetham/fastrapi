@@ -27,7 +27,7 @@ use crate::macros::credentials_model;
 #[pyclass(
     frozen,
     name = "HTTPAuthorizationCredentials",
-    module = "fastrapi.security",
+    module = "fastrapi.security.http",
     get_all,
     from_py_object,
     eq
@@ -67,7 +67,7 @@ impl HTTPAuthorizationCredentials {
 #[pyclass(
     frozen,
     name = "HTTPBasicCredentials",
-    module = "fastrapi.security",
+    module = "fastrapi.security.http",
     get_all,
     from_py_object,
     eq

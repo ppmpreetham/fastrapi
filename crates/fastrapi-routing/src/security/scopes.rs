@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// [FastAPI docs for OAuth2 scopes](https://fastapi.tiangolo.com/advanced/security/oauth2-scopes/).
 #[pyclass(
     name = "SecurityScopes",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     skip_from_py_object
 )]
 #[derive(Clone, Debug)]

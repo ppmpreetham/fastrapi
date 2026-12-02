@@ -22,13 +22,13 @@ use crate::macros::security_settings;
     frozen,
     subclass,
     name = "OAuth2",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     from_py_object
 )]
 #[derive(Clone, Debug)]
 pub struct OAuth2(pub(crate) Settings<OAuth2Settings>);
 
-security_settings!(OAuth2 =>
+security_settings!(OAuth2 ("(*, flows=None, scheme_name=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug)]
     OAuth2Settings {
         flows: Py<PyAny>,
@@ -82,13 +82,13 @@ impl OAuth2 {
     frozen,
     subclass,
     name = "OAuth2PasswordBearer",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     from_py_object
 )]
 #[derive(Clone, Debug)]
 pub struct OAuth2PasswordBearer(pub(crate) Settings<PasswordBearerSettings>);
 
-security_settings!(OAuth2PasswordBearer =>
+security_settings!(OAuth2PasswordBearer ("(tokenUrl, scheme_name=None, scopes=None, description=None, auto_error=True, refreshUrl=None)") =>
     #[derive(Clone, Debug)]
     PasswordBearerSettings {
         token_url: String,
@@ -173,13 +173,13 @@ impl OAuth2PasswordBearer {
     frozen,
     subclass,
     name = "OAuth2AuthorizationCodeBearer",
-    module = "fastrapi.security",
+    module = "fastrapi.security.oauth2",
     from_py_object
 )]
 #[derive(Clone, Debug)]
 pub struct OAuth2AuthorizationCodeBearer(pub(crate) Settings<AuthorizationCodeSettings>);
 
-security_settings!(OAuth2AuthorizationCodeBearer =>
+security_settings!(OAuth2AuthorizationCodeBearer ("(authorizationUrl, tokenUrl, refreshUrl=None, scheme_name=None, scopes=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug)]
     AuthorizationCodeSettings {
         authorization_url: String,
@@ -313,13 +313,13 @@ fn missing_code_urls(no_authorization_url: bool, no_token_url: bool) -> PyErr {
     frozen,
     subclass,
     name = "OpenIdConnect",
-    module = "fastrapi.security",
+    module = "fastrapi.security.open_id_connect_url",
     from_py_object
 )]
 #[derive(Clone, Debug)]
 pub struct OpenIdConnect(pub(crate) Settings<OpenIdConnectSettings>);
 
-security_settings!(OpenIdConnect =>
+security_settings!(OpenIdConnect ("(*, openIdConnectUrl, scheme_name=None, description=None, auto_error=True)") =>
     #[derive(Clone, Debug)]
     OpenIdConnectSettings {
         openid_connect_url: String,
