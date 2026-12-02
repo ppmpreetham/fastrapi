@@ -1,8 +1,6 @@
 //! This module contains the helpers of the Python response classes.
 //! The helpers render the content, make the header list, and set cookies.
 
-use cookie::time::Duration;
-use cookie::{Cookie, SameSite};
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::SIMPLE_COOKIE;
 use fastrapi_pyutil::json::plain_json_bytes;
@@ -29,6 +27,19 @@ impl FromPyObject<'_, '_> for HeadersArg {
             dict.set_item(key, value)?;
         }
         Ok(Self(dict.unbind()))
+    }
+}
+
+/// The `value` of `set_cookie`. Like Starlette, a value that the caller gives, `None` too, is
+/// written with `str(value)`; the default is `""`.
+#[derive(Default)]
+pub struct CookieValue(Option<Py<PyAny>>);
+
+impl FromPyObject<'_, '_> for CookieValue {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
+        Ok(Self(Some(obj.to_owned().unbind())))
     }
 }
 
@@ -87,8 +98,7 @@ impl RenderOverrides {
         RENDER_OVERRIDES
             .pin()
             .get(&key)
-            .map(|(_, overrides)| overrides.clone())
-            .unwrap_or_default()
+            .map_or_default(|(_, overrides)| overrides.clone())
     }
 
     /// Records what `cls` overrides. A class that overrides `render` gets an `__init__`
@@ -276,11 +286,13 @@ pub fn content_type<'a>(media_type: &'a str, charset: &str) -> Cow<'a, str> {
     Cow::Owned(format!("{media_type}; charset={charset}"))
 }
 
+/// Adds a `set-cookie` header like Starlette's `Response.set_cookie`. Like Starlette,
+/// `SimpleCookie` makes the cookie value with `str(value)`.
 pub fn set_cookie(
     py: Python<'_>,
     raw: &Py<PyList>,
-    key: String,
-    value: String,
+    key: &str,
+    value: CookieValue,
     max_age: Option<i64>,
     expires: Option<&Bound<'_, PyAny>>,
     path: Option<String>,
@@ -290,48 +302,32 @@ pub fn set_cookie(
     samesite: Option<String>,
     partitioned: bool,
 ) -> PyResult<()> {
-    let same_site = match samesite.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("lax") => Some(SameSite::Lax),
-        Some("strict") => Some(SameSite::Strict),
-        Some("none") => Some(SameSite::None),
-        None => None,
-        _ => {
-            return Err(PyAssertionError::new_err(
-                "samesite must be either 'strict', 'lax' or 'none'",
-            ));
-        }
-    };
+    if samesite.as_deref().is_some_and(|value| {
+        !["strict", "lax", "none"].contains(&value.to_ascii_lowercase().as_str())
+    }) {
+        return Err(PyAssertionError::new_err(
+            "samesite must be either 'strict', 'lax' or 'none'",
+        ));
+    }
     if partitioned && py.version_info() < (3, 14) {
         return Err(PyValueError::new_err(
             "Partitioned cookies are only supported in Python 3.14 and above.",
         ));
     }
-    let mut cookie = Cookie::new(key, value);
-    cookie.set_secure(secure);
-    cookie.set_http_only(httponly);
-    if let Some(value) = path {
-        cookie.set_path(value);
-    }
-    if let Some(value) = domain {
-        cookie.set_domain(value);
-    }
-    if let Some(value) = same_site {
-        cookie.set_same_site(value);
-    }
-    if let Some(value) = max_age {
-        cookie.set_max_age(Duration::seconds(value));
-    }
     let jar = SIMPLE_COOKIE.get(py)?.call0()?;
-    jar.set_item(cookie.name(), cookie.value())?;
-    let morsel = jar.get_item(cookie.name())?;
-    if let Some(value) = cookie.path() {
+    match value.0 {
+        Some(value) => jar.set_item(key, value)?,
+        None => jar.set_item(key, intern!(py, ""))?,
+    }
+    let morsel = jar.get_item(key)?;
+    if let Some(value) = path {
         morsel.set_item(intern!(py, "path"), value)?;
     }
-    if let Some(value) = cookie.domain() {
+    if let Some(value) = domain {
         morsel.set_item(intern!(py, "domain"), value)?;
     }
-    if let Some(value) = cookie.max_age() {
-        morsel.set_item("max-age", value.whole_seconds())?;
+    if let Some(value) = max_age {
+        morsel.set_item("max-age", value)?;
     }
     if secure {
         morsel.set_item(intern!(py, "secure"), true)?;

@@ -72,7 +72,9 @@ json_response_subclass!(
     ///
     /// **Note**: `orjson` is not included with FastAPI and must be installed
     /// separately, e.g. `pip install orjson`.
-    PyORJSONResponse, "ORJSONResponse");
+    PyORJSONResponse,
+    "ORJSONResponse"
+);
 json_response_subclass!(
     /// JSON response using the ujson library to serialize data to JSON.
     ///
@@ -87,7 +89,9 @@ json_response_subclass!(
     ///
     /// **Note**: `ujson` is not included with FastAPI and must be installed
     /// separately, e.g. `pip install ujson`.
-    PyUJSONResponse, "UJSONResponse");
+    PyUJSONResponse,
+    "UJSONResponse"
+);
 define_response_class!(PyPlainTextResponse, "PlainTextResponse", 200);
 define_response_class!(PyStreamingResponse, "StreamingResponse", 200);
 

@@ -196,7 +196,8 @@ impl PyUploadFile {
     }
 
     #[classmethod]
-    fn _validate<'py>(
+    #[pyo3(name = "_validate")]
+    fn validate<'py>(
         _cls: &Bound<'py, PyType>,
         value: Bound<'py, PyAny>,
         _info: &Bound<'py, PyAny>,

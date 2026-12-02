@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::registry::PyMiddleware;
 use crate::exceptions::{UnhandledError, plain_server_error, server_error_response};
-use crate::render::{headers, set_cookie};
+use crate::render::{CookieValue, headers, set_cookie};
 use crate::request::input::RequestInput;
 use crate::request::py_request::create_middleware_request;
 use crate::response::convert::convert_auto_response;
@@ -67,7 +67,10 @@ impl PyDownstreamResponse {
         }
     }
 
-    #[pyo3(signature = (key, value=String::new(), max_age=None, expires=None, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false))]
+    #[pyo3(
+        signature = (key, value=CookieValue::default(), max_age=None, expires=None, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+        text_signature = "($self, key, value='', max_age=None, expires=None, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature copies starlette Response.set_cookie"
@@ -75,8 +78,8 @@ impl PyDownstreamResponse {
     fn set_cookie(
         &self,
         py: Python<'_>,
-        key: String,
-        value: String,
+        key: &str,
+        value: CookieValue,
         max_age: Option<i64>,
         expires: Option<&Bound<'_, PyAny>>,
         path: Option<String>,
@@ -102,7 +105,10 @@ impl PyDownstreamResponse {
         )
     }
 
-    #[pyo3(signature = (key, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false))]
+    #[pyo3(
+        signature = (key, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+        text_signature = "($self, key, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature copies starlette Response.delete_cookie"
@@ -110,7 +116,7 @@ impl PyDownstreamResponse {
     fn delete_cookie(
         &self,
         py: Python<'_>,
-        key: String,
+        key: &str,
         path: Option<String>,
         domain: Option<String>,
         secure: bool,
@@ -123,7 +129,7 @@ impl PyDownstreamResponse {
             py,
             &self.raw_headers,
             key,
-            String::new(),
+            CookieValue::default(),
             Some(0),
             Some(expires.as_any()),
             path,

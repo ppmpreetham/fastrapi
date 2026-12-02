@@ -278,5 +278,5 @@ pub(crate) fn content_type_of(py: Python<'_>, scope: &Bound<'_, PyAny>) -> Strin
             .extract::<Vec<u8>>()
             .map(|raw| String::from_utf8_lossy(&raw).into_owned())
     });
-    text.map(|text| text.trim().to_owned()).unwrap_or_default()
+    text.map_or_default(|text| text.trim().to_owned())
 }

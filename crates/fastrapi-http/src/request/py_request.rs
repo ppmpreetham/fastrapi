@@ -404,8 +404,7 @@ impl PyRequest {
                     body_bytes
                         .bind(py)
                         .cast::<PyBytes>()
-                        .map(bytes_body)
-                        .unwrap_or_default()
+                        .map_or_default(bytes_body)
                 })
             });
 

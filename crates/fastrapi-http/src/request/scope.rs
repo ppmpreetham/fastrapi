@@ -182,6 +182,10 @@ pub fn asgi_scope<'py>(py: Python<'py>, input: &RequestInput<'_>) -> PyResult<Bo
     asgi.set_item(intern!(py, "version"), intern!(py, "3.0"))?;
     asgi.set_item(intern!(py, "spec_version"), intern!(py, "2.3"))?;
     scope.set_item(intern!(py, "asgi"), asgi)?;
+    // like Starlette's `Host`, an app behind a host pattern gets the parameters it captured.
+    if let Some(host) = input.host_path_params() {
+        scope.set_item(intern!(py, "path_params"), host.bind(py).copy()?)?;
+    }
     if !scope.contains(intern!(py, "client"))? {
         scope.set_item(intern!(py, "client"), py.None())?;
     }

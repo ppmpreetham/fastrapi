@@ -672,8 +672,7 @@ pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
         .getattr(intern!(py, "headers"))
         .ok()
         .filter(|headers| !headers.is_none())
-        .map(|headers| response_headers(&headers))
-        .unwrap_or_default();
+        .map_or_default(|headers| response_headers(&headers));
     if !body_allowed(status.as_u16()) {
         return Some((status, headers).into_response());
     }

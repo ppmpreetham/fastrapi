@@ -157,7 +157,10 @@ pub const KEEPALIVE_COMMENT: &[u8] = b": ping\n\n";
 #[pymethods]
 impl PyServerSentEvent {
     #[new]
-    #[pyo3(signature = (*, data=None, raw_data=None, event=None, id=None, retry=None, comment=None, **_given))]
+    #[pyo3(
+        signature = (*, data=None, raw_data=None, event=None, id=None, retry=None, comment=None, **_given),
+        text_signature = "(*, data=None, raw_data=None, event=None, id=None, retry=None, comment=None)"
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature copies the FastAPI ServerSentEvent model"
