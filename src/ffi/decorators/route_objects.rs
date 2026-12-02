@@ -5,6 +5,8 @@ use super::router::PyAPIRouter;
 use crate::ffi::placeholder::DefaultPlaceholder;
 use crate::ffi::routing::{PyAPIWebSocketRoute, PyRouteEntry, method_flags};
 use fastrapi_core::method::methods_in;
+use fastrapi_openapi::paths::apply_route_overrides;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_routing::route::{RouteEntry, WebSocketRouteClass};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -35,7 +37,7 @@ const ROUTE_OPTIONS: [&str; 22] = [
     "response_model_exclude_none",
 ];
 
-fastrapi_pyutil::cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
+cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
 
 pub(crate) fn is_plain_starlette_route(py: Python<'_>, route: &Bound<'_, PyAny>) -> bool {
     STARLETTE_ROUTE
@@ -51,7 +53,6 @@ impl PyAPIRouter {
         py: Python<'_>,
         routes: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let router = self;
         for item in routes.try_iter()? {
             let item = item?;
             let route = item.getattr("route").unwrap_or_else(|_| item.clone());
@@ -59,10 +60,9 @@ impl PyAPIRouter {
                 && let Ok(handle) = handle.cast::<PyRouteEntry>()
             {
                 let mut entry = handle.get().entry.clone();
-                fastrapi_openapi::paths::apply_route_overrides(&route, &mut entry);
+                apply_route_overrides(&route, &mut entry);
                 // one route object stands for the entries of all the methods of its declaration.
-                router
-                    .route_entries
+                self.route_entries
                     .lock()
                     .extend(methods_in(entry.methods).map(|method| RouteEntry {
                         method,
@@ -82,7 +82,7 @@ impl PyAPIRouter {
                 continue;
             }
             if is_plain_starlette_route(py, &route) {
-                router.add_plain_route(&route, &path, &endpoint)?;
+                self.add_plain_route(&route, &path, &endpoint)?;
                 continue;
             }
             let Some(methods) = route.getattr("methods").ok().filter(|m| !m.is_none()) else {
@@ -95,8 +95,7 @@ impl PyAPIRouter {
                 } else {
                     WebSocketRouteClass::Starlette
                 };
-                router
-                    .create_ws_decorator(py, path, name, None, class)?
+                self.create_ws_decorator(py, path, name, None, class)?
                     .bind(py)
                     .call1((endpoint,))?;
                 continue;
@@ -111,7 +110,7 @@ impl PyAPIRouter {
                     kwargs.set_item(option, value)?;
                 }
             }
-            router.add_api_route_impl(py, &path, &endpoint, methods, &kwargs)?;
+            self.add_api_route_impl(py, &path, &endpoint, methods, &kwargs)?;
         }
         Ok(())
     }

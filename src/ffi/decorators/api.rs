@@ -289,13 +289,26 @@ impl PyAPIRouter {
         }
     }
 
-    /// The app is the provider of its router, so the garbage collector must see this reference cycle.
+    /// The app is the provider of its router, so the garbage collector must see this reference
+    /// cycle. The objects behind an `Arc` are left out, because the clones of a router share them.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "pyo3 passes the visitor by value"
     )]
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.dependency_overrides_provider)
+        for object in [
+            &self.dependency_overrides_provider,
+            &self.dependencies,
+            &self.responses,
+            &self.default_response_class,
+            &self.generate_unique_id_function,
+            &self.route_class,
+            &self.callbacks,
+            &self.default,
+        ] {
+            visit.call(object)?;
+        }
+        visit.call(&self.low_priority_routes)
     }
 
     fn __clear__(&mut self) {

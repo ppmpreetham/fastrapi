@@ -9,12 +9,15 @@ use fastrapi_core::body::BodyRules;
 use fastrapi_core::method::methods_in;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
+use fastrapi_http::response::classes::PyResponse;
 use fastrapi_http::response::model::{
     ResponseFormatter, ResponseType, prepare_response_model, response_type_adapter,
 };
+use fastrapi_http::response::sse::PyEventSourceResponse;
 use fastrapi_http::response::stream::stream_factory;
 use fastrapi_http::status::body_allowed;
 use fastrapi_openapi::paths::endpoint_description;
+use fastrapi_openapi::schema::BARE_BUILTIN_RETURNS;
 use fastrapi_pyutil::call::CallLayout;
 use fastrapi_pyutil::json::{SerializationHint, json_to_py_object, py_any_to_json};
 use fastrapi_routing::analysis::{
@@ -32,7 +35,7 @@ use pyo3::Bound;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString, PyType};
 use simd_json::OwnedValue;
 use smallvec::SmallVec;
 use std::iter::once;
@@ -59,14 +62,11 @@ fn generator_stream_factory(
     let mode = match response_class {
         None => "jsonl",
         Some(class)
-            if class
-                .bind(py)
-                .cast::<pyo3::types::PyType>()
-                .is_ok_and(|class| {
-                    class
-                        .is_subclass_of::<fastrapi_http::response::sse::PyEventSourceResponse>()
-                        .unwrap_or(false)
-                }) =>
+            if class.bind(py).cast::<PyType>().is_ok_and(|class| {
+                class
+                    .is_subclass_of::<PyEventSourceResponse>()
+                    .unwrap_or(false)
+            }) =>
         {
             "sse"
         }
@@ -138,7 +138,7 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
                 .ok()?
                 .get_item("return")
                 .ok()
-                .filter(|annotation| !annotation.is_instance_of::<pyo3::types::PyString>())
+                .filter(|annotation| !annotation.is_instance_of::<PyString>())
         })?;
     if annotation.is_none() || annotation.is(&typing.getattr("Any").ok()?) {
         return None;
@@ -148,16 +148,14 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
     if annotation.is(&none_type) {
         return None;
     }
-    for name in fastrapi_openapi::schema::BARE_BUILTIN_RETURNS {
+    for name in BARE_BUILTIN_RETURNS {
         if annotation.is(&builtins.getattr(name).ok()?) {
             return None;
         }
     }
     let is_response_class = |candidate: &Bound<'_, PyAny>| {
-        candidate.cast::<pyo3::types::PyType>().is_ok_and(|class| {
-            class
-                .is_subclass_of::<fastrapi_http::response::classes::PyResponse>()
-                .unwrap_or(false)
+        candidate.cast::<PyType>().is_ok_and(|class| {
+            class.is_subclass_of::<PyResponse>().unwrap_or(false)
                 || py
                     .import("starlette.responses")
                     .and_then(|module| module.getattr("Response"))

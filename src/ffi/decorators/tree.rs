@@ -197,17 +197,6 @@ impl PyAPIRouter {
         Ok(flat)
     }
 
-    /// The routes in `_low_priority_routes`, as entries of this router.
-    fn low_priority_entries(&self, py: Python<'_>) -> PyResult<Vec<RouteEntry>> {
-        let routes = self.low_priority_routes.bind(py);
-        if routes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let router = Self::default();
-        router.add_route_objects(py, routes.as_any())?;
-        Ok(take(&mut *router.route_entries.lock()))
-    }
-
     pub fn snapshot(&self, py: Python<'_>) -> PyResult<(Vec<RouteEntry>, Vec<WebSocketEntry>)> {
         self.flatten_tree(py, false)
     }
@@ -228,8 +217,18 @@ impl PyAPIRouter {
 
     /// This router and the routers it includes, with what the flattening reads from them.
     fn node(&self, py: Python<'_>) -> PyResult<RouterNode> {
-        let includes = self.sub_routers.lock().clone();
-        Ok(RouterNode {
+        Self::completed_node(
+            py,
+            self.local_node(),
+            self.sub_routers.lock().clone(),
+            self.low_priority_routes.bind(py),
+        )
+    }
+
+    /// What the flattening reads from this router alone, without its low priority routes
+    /// and the routers it includes, which run Python code.
+    fn local_node(&self) -> RouterNode {
+        RouterNode {
             prefix: self.prefix.clone(),
             tags: self.tags.clone(),
             responses: self.responses.clone(),
@@ -239,23 +238,57 @@ impl PyAPIRouter {
             deprecated: self.deprecated,
             default_response_class: self.default_response_class.clone(),
             frozen: Arc::clone(&self.frozen),
-            low_priority: self.low_priority_entries(py)?,
+            low_priority: Vec::new(),
             routes: self.route_entries.lock().clone(),
             websockets: self.websocket_entries.lock().clone(),
             callbacks: None,
-            includes: includes
-                .into_iter()
-                .map(|sub| Self::included_node(py, sub))
-                .collect::<PyResult<_>>()?,
-        })
+            includes: Vec::new(),
+        }
     }
 
-    /// The node of an included router, with the callbacks of the include as JSON.
+    /// The local `node` with the low priority routes and the nodes of the included routers.
+    fn completed_node(
+        py: Python<'_>,
+        mut node: RouterNode,
+        includes: Vec<SubRouterMount<Py<Self>>>,
+        low_priority_routes: &Bound<'_, PyList>,
+    ) -> PyResult<RouterNode> {
+        node.low_priority = Self::low_priority_entries(py, low_priority_routes)?;
+        node.includes = includes
+            .into_iter()
+            .map(|sub| Self::included_node(py, sub))
+            .collect::<PyResult<_>>()?;
+        Ok(node)
+    }
+
+    /// The routes in `_low_priority_routes` of a router, as route entries.
+    fn low_priority_entries(
+        py: Python<'_>,
+        routes: &Bound<'_, PyList>,
+    ) -> PyResult<Vec<RouteEntry>> {
+        if routes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let router = Self::default();
+        router.add_route_objects(py, routes.as_any())?;
+        Ok(take(&mut *router.route_entries.lock()))
+    }
+
+    /// The node of an included router, with the callbacks of the include as JSON. The
+    /// included router is not borrowed while Python code runs.
     fn included_node(
         py: Python<'_>,
         sub: SubRouterMount<Py<Self>>,
     ) -> PyResult<SubRouterMount<RouterNode>> {
-        let mut node = sub.router.bind(py).borrow().node(py)?;
+        let (node, includes, low_priority_routes) = {
+            let router = sub.router.bind(py).borrow();
+            (
+                router.local_node(),
+                router.sub_routers.lock().clone(),
+                router.low_priority_routes.clone_ref(py),
+            )
+        };
+        let mut node = Self::completed_node(py, node, includes, low_priority_routes.bind(py))?;
         node.callbacks = sub
             .callbacks
             .as_ref()

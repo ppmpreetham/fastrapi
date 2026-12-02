@@ -348,6 +348,9 @@ mod fastrapi {
     mod routing {
         use pyo3::prelude::*;
 
+        use crate::ffi::decorators::api_router_type;
+        use crate::ffi::helpers::py_dependant;
+        use crate::ffi::placeholder::add_default_names;
         use crate::ffi::routing::register;
 
         #[pymodule_init]
@@ -356,8 +359,8 @@ mod fastrapi {
             let py = m.py();
             m.add("ASGIApp", py.import("starlette.types")?.getattr("ASGIApp")?)?;
             m.add("_PING_INTERVAL", 15.0)?;
-            crate::ffi::placeholder::add_default_names(m)?;
-            m.add("APIRouter", crate::ffi::decorators::api_router_type(py)?)?;
+            add_default_names(m)?;
+            m.add("APIRouter", api_router_type(py)?)?;
             let routing = py.import("starlette.routing")?;
             for name in [
                 "BaseRoute",
@@ -374,7 +377,7 @@ mod fastrapi {
                     m.add(name, value)?;
                 }
             }
-            let dependant = crate::ffi::helpers::py_dependant(py)?;
+            let dependant = py_dependant(py)?;
             for name in [
                 "serialize_response",
                 "run_endpoint_function",
@@ -389,6 +392,9 @@ mod fastrapi {
 
     #[pymodule]
     mod datastructures {
+        use crate::ffi::placeholder::register_default_placeholder;
+        use fastrapi_http::form::upload_file::upload_file_type;
+        use fastrapi_pyutil::imports::register_module;
         use pyo3::prelude::*;
 
         #[pymodule_export]
@@ -398,14 +404,11 @@ mod fastrapi {
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-            crate::ffi::placeholder::register_default_placeholder(m)?;
+            register_default_placeholder(m)?;
             let py = m.py();
             // the params source imports `_Unset` before the parent registers its submodules.
-            fastrapi_pyutil::imports::register_module(py, "fastrapi.datastructures", m)?;
-            m.add(
-                "UploadFile",
-                fastrapi_http::form::upload_file::upload_file_type(py)?,
-            )?;
+            register_module(py, "fastrapi.datastructures", m)?;
+            m.add("UploadFile", upload_file_type(py)?)?;
             let module = py.import("starlette.datastructures")?;
             for name in [
                 "Address",
@@ -424,6 +427,7 @@ mod fastrapi {
 
     #[pymodule]
     mod background {
+        use fastrapi_http::background::background_tasks_type;
         use pyo3::prelude::*;
 
         #[pymodule_init]
@@ -435,10 +439,7 @@ mod fastrapi {
                     .getattr("ParamSpec")?
                     .call1(("P",))?,
             )?;
-            m.add(
-                "BackgroundTasks",
-                fastrapi_http::background::background_tasks_type(m.py())?,
-            )
+            m.add("BackgroundTasks", background_tasks_type(m.py())?)
         }
     }
 
@@ -524,6 +525,7 @@ mod fastrapi {
 
     #[pymodule]
     mod middleware {
+        use crate::ffi::helpers::{WSGI_MIDDLEWARE, add_lazy_attributes};
         use crate::python_module::add_starlette_middleware;
         use pyo3::prelude::*;
 
@@ -536,7 +538,7 @@ mod fastrapi {
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
             add_starlette_middleware(m)?;
-            crate::ffi::helpers::add_lazy_attributes(m, &[crate::ffi::helpers::WSGI_MIDDLEWARE])
+            add_lazy_attributes(m, &[WSGI_MIDDLEWARE])
         }
 
         #[pymodule]
@@ -574,11 +576,12 @@ mod fastrapi {
 
         #[pymodule]
         mod wsgi {
+            use crate::ffi::helpers::{WSGI_MIDDLEWARE, add_lazy_attributes};
             use pyo3::prelude::*;
 
             #[pymodule_init]
             fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-                crate::ffi::helpers::add_lazy_attributes(m, &[crate::ffi::helpers::WSGI_MIDDLEWARE])
+                add_lazy_attributes(m, &[WSGI_MIDDLEWARE])
             }
         }
     }

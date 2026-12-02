@@ -3,6 +3,7 @@
 //! Path matching uses the canonical parameter parser of the crate
 
 use super::helpers::py_dependant;
+use fastrapi_pyutil::cached_py_import;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -20,25 +21,25 @@ use fastrapi_pyutil::json::json_to_py_object;
 use fastrapi_pyutil::lazy::LazyPyAttr;
 use fastrapi_pyutil::subclass::NativeSubclass;
 
-fastrapi_pyutil::cached_py_import!(COMPILE_PATH, "starlette.routing", "compile_path");
-fastrapi_pyutil::cached_py_import!(GET_ROUTE_PATH, "starlette.routing", "get_route_path");
-fastrapi_pyutil::cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(COMPILE_PATH, "starlette.routing", "compile_path");
+cached_py_import!(GET_ROUTE_PATH, "starlette.routing", "get_route_path");
+cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
+cached_py_import!(
     STARLETTE_WEBSOCKET_ROUTE,
     "starlette.routing",
     "WebSocketRoute"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     DEFAULT_PLACEHOLDER,
     "fastrapi.datastructures",
     "DefaultPlaceholder"
 );
-fastrapi_pyutil::cached_py_import!(
+cached_py_import!(
     pub(crate) GENERATE_UNIQUE_ID,
     "fastrapi.utils",
     "generate_unique_id"
 );
-fastrapi_pyutil::cached_py_import!(JSON_RESPONSE, "fastrapi.responses", "JSONResponse");
+cached_py_import!(JSON_RESPONSE, "fastrapi.responses", "JSONResponse");
 use fastrapi_routing::route::{RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass};
 use pyo3::Bound;
 
