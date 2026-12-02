@@ -92,8 +92,7 @@ pub fn json_key_for(key: &Bound<'_, PyAny>) -> String {
     }
     json_key_text(key.py(), key, 0).unwrap_or_else(|_| {
         key.str()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|s| s.to_string_lossy().into_owned())
     })
 }
 
