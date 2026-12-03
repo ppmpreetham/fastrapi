@@ -165,7 +165,15 @@ const OPENAPI_UTILS_IMPORTS: &[(&str, &[&str])] = &[
     ),
     ("fastrapi.datastructures", &["DefaultPlaceholder", "_Unset"]),
     ("fastrapi.dependencies.models", &["Dependant"]),
-    ("fastrapi.dependencies.utils", &["get_flat_params"]),
+    (
+        "fastrapi.dependencies.utils",
+        &[
+            "_get_flat_fields_from_params",
+            "_get_param_aliases",
+            "_get_param_model",
+            "get_flat_params",
+        ],
+    ),
     ("fastrapi.encoders", &["jsonable_encoder"]),
     ("fastrapi.exceptions", &["FastAPIDeprecationWarning"]),
     (

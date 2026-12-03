@@ -15,14 +15,15 @@ use super::markers::chained_markers;
 use super::router::PyAPIRouter;
 use super::router::ensure_unfrozen;
 use crate::ffi::helpers::py_helpers;
-use crate::ffi::routing::{method_flags, parse_http_method};
-use fastrapi_core::method::HttpMethod;
+use crate::ffi::routing::{declared_methods, parse_http_method};
+use fastrapi_core::method::{DeclaredMethods, HttpMethod};
 use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};
 use fastrapi_core::security::{CompiledSecurityScheme, RouteSecurityRequirement};
 use fastrapi_routing::analysis::{WebSocketSignature, parse_websocket_signature};
 use fastrapi_routing::dependencies::{
     DependencyNode, merge_dependencies, parse_dependencies, parse_external_dependencies,
 };
+use fastrapi_routing::params::PathParams;
 use fastrapi_routing::route::{RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass};
 use fastrapi_routing::security::describe_scheme;
 pub(crate) use http_route::rebound_handler;
@@ -35,10 +36,10 @@ pub(crate) fn websocket_plan(
     path: &str,
     markers: &[Py<PyAny>],
 ) -> PyResult<(SmallVec<[DependencyNode; 4]>, WebSocketSignature)> {
-    let path_param_names = extract_path_param_names(path);
-    let mut nodes = parse_dependencies(py, func, &path_param_names)?;
+    let path_params = PathParams::new(path);
+    let mut nodes = parse_dependencies(py, func, &path_params)?;
     if !markers.is_empty() {
-        let external = parse_external_dependencies(py, markers, &path_param_names)?;
+        let external = parse_external_dependencies(py, markers, &path_params)?;
         nodes = merge_dependencies(external, nodes);
     }
     let deps: SmallVec<[DependencyNode; 4]> = nodes.into();
@@ -165,11 +166,11 @@ fn func_name(func: &Bound<'_, PyAny>) -> String {
 }
 
 impl PyAPIRouter {
-    /// The decorator that adds one route for the methods in `methods`, as `HttpMethod::bit` flags.
+    /// The decorator that adds one route for the methods in `methods`.
     pub fn create_method_decorator_kw(
         &self,
         py: Python<'_>,
-        methods: u8,
+        methods: DeclaredMethods,
         path: String,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
@@ -285,7 +286,7 @@ impl PyAPIRouter {
         methods: Option<&Bound<'_, PyAny>>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        self.create_method_decorator_kw(py, method_flags(methods)?, path.to_owned(), kwargs)
+        self.create_method_decorator_kw(py, declared_methods(methods)?, path.to_owned(), kwargs)
     }
 
     pub(crate) fn add_starlette_route(
@@ -298,14 +299,15 @@ impl PyAPIRouter {
         include_in_schema: bool,
     ) -> PyResult<()> {
         let mut methods = match methods {
-            Some(methods) => methods.iter().try_fold(0, |flags, method| {
-                parse_http_method(method).map(|method| flags | method.bit())
-            })?,
-            None => HttpMethod::GET.bit(),
+            Some(methods) => methods
+                .iter()
+                .map(|method| parse_http_method(method))
+                .collect::<PyResult<DeclaredMethods>>()?,
+            None => HttpMethod::GET.into(),
         };
         // Starlette's `Route` answers HEAD wherever it allows GET.
-        if methods & HttpMethod::GET.bit() != 0 {
-            methods |= HttpMethod::HEAD.bit();
+        if methods.iter().any(|method| method == HttpMethod::GET) {
+            methods.add(HttpMethod::HEAD);
         }
         let wrapped = py_helpers(py)?
             .getattr("request_endpoint")?
@@ -322,13 +324,13 @@ impl PyAPIRouter {
         Ok(())
     }
 
-    /// Adds the route of `endpoint` for the methods in `methods`, as `HttpMethod::bit` flags.
+    /// Adds the route of `endpoint` for the methods in `methods`.
     pub(crate) fn add_api_route_impl(
         &self,
         py: Python<'_>,
         path: &str,
         endpoint: &Bound<'_, PyAny>,
-        methods: u8,
+        methods: DeclaredMethods,
         kwargs: &Bound<'_, PyDict>,
     ) -> PyResult<()> {
         self.create_method_decorator_kw(py, methods, path.to_owned(), Some(kwargs))?

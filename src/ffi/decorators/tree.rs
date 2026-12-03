@@ -8,16 +8,14 @@ use super::markers::listed_markers;
 use super::router::{PyAPIRouter, SubRouterMount};
 use fastrapi_core::path::{extract_path_param_names, join_path};
 use fastrapi_core::security::RouteSecurityRequirement;
-use fastrapi_openapi::document::deep_merge_json;
-use fastrapi_openapi::paths::parse_callbacks_to_json;
 use fastrapi_routing::dependencies::{
     DependencyNode, merge_dependencies, parse_external_dependencies,
 };
-use fastrapi_routing::route::{RouteEntry, RouteHandler, WebSocketEntry};
+use fastrapi_routing::params::PathParams;
+use fastrapi_routing::route::{RouteEntry, RouteHandler, WebSocketEntry, merge_callbacks};
 use pyo3::Py;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use simd_json::OwnedValue as JsonValue;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::take;
@@ -292,11 +290,7 @@ impl PyAPIRouter {
         node.callbacks = sub
             .callbacks
             .as_ref()
-            .map(|callbacks| {
-                parse_callbacks_to_json(py, callbacks.bind(py), Self::documented_routes)
-            })
-            .transpose()?
-            .flatten();
+            .map(|callbacks| callbacks.clone_ref(py));
         Ok(sub.with_router(node))
     }
 
@@ -330,13 +324,13 @@ struct RouterNode {
     low_priority: Vec<RouteEntry>,
     routes: Vec<RouteEntry>,
     websockets: Vec<WebSocketEntry>,
-    /// The callbacks of the include that added this router, as JSON.
-    callbacks: Option<JsonValue>,
+    /// The callback routes of the include that added this router.
+    callbacks: Option<Py<PyAny>>,
     includes: Vec<SubRouterMount<Self>>,
 }
 
 type ChainDependencies = Vec<Py<PyAny>>;
-type ChainCache = HashMap<Vec<String>, Vec<DependencyNode>>;
+type ChainCache = HashMap<PathParams, Vec<DependencyNode>>;
 
 /// A router on the walk of the tree, with the settings that its parent routers give.
 #[must_use]
@@ -347,7 +341,7 @@ struct Level {
     dependencies: ChainDependencies,
     unique_id: Option<Py<PyAny>>,
     responses: Option<Py<PyAny>>,
-    callbacks: Option<JsonValue>,
+    callbacks: Option<Py<PyAny>>,
     include_in_schema: bool,
     deprecated: bool,
     response_class: Option<Py<PyAny>>,
@@ -404,7 +398,7 @@ impl<'a> Scope<'a> {
         } else {
             security_requirements(
                 py,
-                chain_nodes(py, &level.dependencies, Vec::new(), chain_cache)?,
+                chain_nodes(py, &level.dependencies, PathParams::default(), chain_cache)?,
             )
         };
         Ok(Self {
@@ -439,7 +433,11 @@ impl<'a> Scope<'a> {
         if level.deprecated {
             entry.deprecated = Some(true);
         }
-        entry.callbacks = merge_callbacks(level.callbacks.as_ref(), entry.callbacks.as_ref());
+        entry.include_callbacks = merge_callbacks(
+            py,
+            level.callbacks.as_ref(),
+            entry.include_callbacks.as_ref(),
+        )?;
         if !entry.explicit_response_class
             && let Some(class) = &level.response_class
         {
@@ -455,7 +453,7 @@ impl<'a> Scope<'a> {
 
         if !level.dependencies.is_empty() {
             entry.handler =
-                prepend_chain_dependencies(py, &entry.handler, &level.dependencies, chain_cache)?;
+                prepend_chain_dependencies(py, &entry, &level.dependencies, chain_cache)?;
             let mut security = self.chain_security.clone();
             security.append(&mut entry.security);
             entry.security = security;
@@ -471,10 +469,10 @@ impl<'a> Scope<'a> {
         mut ws: WebSocketEntry,
         chain_cache: &mut ChainCache,
     ) -> PyResult<WebSocketEntry> {
-        let local_names = extract_path_param_names(&ws.path);
+        let local_params = PathParams::new(&ws.path);
         ws.path = join_path(&self.full_prefix, &ws.path);
-        let names = extract_path_param_names(&ws.path);
-        if names != local_names {
+        let path_params = PathParams::new(&ws.path);
+        if path_params != local_params {
             let (deps, signature) =
                 websocket_plan(py, ws.handler.bind(py), &ws.path, &ws.dependency_markers)?;
             ws.deps = deps;
@@ -483,14 +481,14 @@ impl<'a> Scope<'a> {
             ws.params = signature.params;
         }
         if !self.level.dependencies.is_empty() {
-            let chain = chain_nodes(py, &self.level.dependencies, names, chain_cache)?;
+            let chain = chain_nodes(py, &self.level.dependencies, path_params, chain_cache)?;
             ws.deps = merge_dependencies(chain.to_vec(), ws.deps.into_vec()).into();
         }
         Ok(ws)
     }
 
     /// The level of a router that the router of this level includes.
-    fn child(&self, py: Python<'_>, sub: SubRouterMount<RouterNode>) -> Level {
+    fn child(&self, py: Python<'_>, sub: SubRouterMount<RouterNode>) -> PyResult<Level> {
         let level = self.level;
         let router = &level.node;
         let mut sub_node = sub.router;
@@ -499,7 +497,7 @@ impl<'a> Scope<'a> {
         let mut sub_deps = level.dependencies.clone();
         sub_deps.extend(sub.dependencies.iter().map(|marker| marker.clone_ref(py)));
 
-        Level {
+        Ok(Level {
             node: sub_node,
             prefix: join_path(&self.full_prefix, &sub.prefix),
             tags: merge_tags(self.tags.clone(), sub.tags),
@@ -511,7 +509,7 @@ impl<'a> Scope<'a> {
                 .or(level.unique_id.as_ref())
                 .map(|function| function.clone_ref(py)),
             responses: merge_responses(py, &[self.responses.as_ref(), sub.responses.as_ref()]),
-            callbacks: merge_callbacks(level.callbacks.as_ref(), sub_callbacks.as_ref()),
+            callbacks: merge_callbacks(py, level.callbacks.as_ref(), sub_callbacks.as_ref())?,
             include_in_schema: level.include_in_schema
                 && router.include_in_schema
                 && sub.include_in_schema,
@@ -525,7 +523,7 @@ impl<'a> Scope<'a> {
                 .or(level.response_class.as_ref())
                 .map(|class| class.clone_ref(py)),
             strict_content_type: self.strict_content_type,
-        }
+        })
     }
 }
 
@@ -544,18 +542,6 @@ fn with_response_class(
     updated.response.response_type = response_class_type(py, class.bind(py));
     updated.response.response_class = Some(class.clone_ref(py));
     Arc::new(updated)
-}
-
-fn merge_callbacks(base: Option<&JsonValue>, extra: Option<&JsonValue>) -> Option<JsonValue> {
-    match (base, extra) {
-        (None, None) => None,
-        (Some(only), None) | (None, Some(only)) => Some(only.clone()),
-        (Some(base), Some(extra)) => {
-            let mut merged = base.clone();
-            deep_merge_json(&mut merged, extra.clone());
-            Some(merged)
-        }
-    }
 }
 
 /// The routes of a router tree, in Starlette's order of matching.
@@ -603,7 +589,7 @@ fn flatten_level(
         }
         routes_taken = routes_taken.max(sub.routes_before);
         websockets_taken = websockets_taken.max(sub.websockets_before);
-        flatten_level(py, scope.child(py, sub), freeze, flat)?;
+        flatten_level(py, scope.child(py, sub)?, freeze, flat)?;
     }
     for entry in routes {
         flat.routes.push(scope.route(py, entry, &mut chain_cache)?);
@@ -635,10 +621,10 @@ fn handler_for_path(py: Python<'_>, entry: &RouteEntry) -> PyResult<Arc<RouteHan
 fn chain_nodes<'c>(
     py: Python<'_>,
     chain: &[Py<PyAny>],
-    path_param_names: Vec<String>,
-    cache: &'c mut HashMap<Vec<String>, Vec<DependencyNode>>,
+    path_params: PathParams,
+    cache: &'c mut ChainCache,
 ) -> PyResult<&'c [DependencyNode]> {
-    let nodes = match cache.entry(path_param_names) {
+    let nodes = match cache.entry(path_params) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
             let nodes = parse_external_dependencies(py, chain, entry.key())?;
@@ -650,18 +636,12 @@ fn chain_nodes<'c>(
 
 fn prepend_chain_dependencies(
     py: Python<'_>,
-    handler: &Arc<RouteHandler>,
+    entry: &RouteEntry,
     chain: &[Py<PyAny>],
-    cache: &mut HashMap<Vec<String>, Vec<DependencyNode>>,
+    cache: &mut ChainCache,
 ) -> PyResult<Arc<RouteHandler>> {
-    let path_param_names: Vec<String> = handler
-        .payload
-        .path_param_names
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-
-    let externals = chain_nodes(py, chain, path_param_names, cache)?;
+    let handler = &entry.handler;
+    let externals = chain_nodes(py, chain, PathParams::new(&entry.path), cache)?;
     if externals.is_empty() {
         return Ok(handler.clone());
     }

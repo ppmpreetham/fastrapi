@@ -353,6 +353,10 @@ pub(crate) fn register_dependencies(parent: &Bound<'_, PyModule>) -> PyResult<()
         "request_params_to_args",
         "request_body_to_args",
         "SolvedDependency",
+        "_get_model_type",
+        "_get_param_model",
+        "_get_flat_fields_from_params",
+        "_get_param_aliases",
     ] {
         utils.add(name, dependant.getattr(name)?)?;
     }
@@ -375,7 +379,9 @@ pub(crate) fn register_dependencies(parent: &Bound<'_, PyModule>) -> PyResult<()
     fastrapi_pyutil::imports::register_module(py, "fastrapi.dependencies.utils", &utils)?;
     let models = PyModule::new(py, "models")?;
     for name in ["Dependant", "SecurityRequirement"] {
-        models.add(name, dependant.getattr(name)?)?;
+        let class = dependant.getattr(name)?;
+        class.setattr("__module__", "fastrapi.dependencies.models")?;
+        models.add(name, class)?;
     }
     parent.add_submodule(&models)?;
     fastrapi_pyutil::imports::register_module(py, "fastrapi.dependencies.models", &models)?;

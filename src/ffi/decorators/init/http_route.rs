@@ -6,7 +6,7 @@ use super::options::RouteOptions;
 use super::{func_name, security_requirements};
 use ahash::AHashSet;
 use fastrapi_core::body::BodyRules;
-use fastrapi_core::method::methods_in;
+use fastrapi_core::method::{DeclaredMethods, methods_in};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::response::classes::PyResponse;
@@ -26,7 +26,7 @@ use fastrapi_routing::analysis::{
 use fastrapi_routing::dependencies::{
     OverrideCache, merge_dependencies, parse_external_dependencies,
 };
-use fastrapi_routing::params::PydanticValidator;
+use fastrapi_routing::params::{CallableKind, PathParams, PydanticValidator};
 use fastrapi_routing::route::{
     ExecutionMode, ExecutionPlan, PayloadSpec, RouteEntry, RouteHandler, ValidationRules,
 };
@@ -42,6 +42,12 @@ use std::iter::once;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
+/// Like FastAPI's `Dependant`, a generator endpoint is a sync or async generator callable,
+/// seen through `functools.partial` and `functools.wraps`.
+fn is_generator(func: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(CallableKind::Generator.matches(func)? || CallableKind::AsyncGenerator.matches(func)?)
+}
+
 fn generator_stream_factory(
     py: Python<'_>,
     func: &Bound<'_, PyAny>,
@@ -49,14 +55,7 @@ fn generator_stream_factory(
     dump_options: Option<&Py<PyDict>>,
     status_code: Option<u16>,
 ) -> PyResult<Option<Py<PyAny>>> {
-    let inspect = py.import("inspect")?;
-    let is_generator = inspect
-        .call_method1("isgeneratorfunction", (func,))?
-        .is_truthy()?
-        || inspect
-            .call_method1("isasyncgenfunction", (func,))?
-            .is_truthy()?;
-    if !is_generator {
+    if !is_generator(func)? {
         return Ok(None);
     }
     let mode = match response_class {
@@ -183,7 +182,8 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
         .ok()?
         .call1((&annotation,))
         .ok()?;
-    if !origin.is_none() {
+    // like FastAPI, only a generator streams its items: another endpoint validates the iterable.
+    if is_generator(func).ok()? && !origin.is_none() {
         let abc = py.import("collections.abc").ok()?;
         for name in [
             "Iterator",
@@ -296,8 +296,8 @@ impl InstanceOverrides {
 /// The state of a route decorator: the route options and the settings of the router.
 pub(super) struct RouteDecorator {
     pub(super) opts: RouteOptions,
-    /// The methods of the route, as `HttpMethod::bit` flags.
-    pub(super) methods: u8,
+    /// The methods of the route, in the declared order.
+    pub(super) methods: DeclaredMethods,
     pub(super) path: String,
     pub(super) include_in_schema: bool,
     pub(super) default_response_class: Option<Py<PyAny>>,
@@ -317,7 +317,7 @@ fn route_metadata(
 ) -> PyResult<ParsedRouteMetadata> {
     let mut metadata = parse_route_metadata(py, func, path)?;
     if !markers.is_empty() {
-        let external = parse_external_dependencies(py, markers, &extract_path_param_names(path))?;
+        let external = parse_external_dependencies(py, markers, &PathParams::new(path))?;
         metadata.dependencies = merge_dependencies(external, metadata.dependencies);
     }
     Ok(metadata)
@@ -348,7 +348,7 @@ fn path_payload(
         body,
         dependency_reads_body: false,
         needs_body: false,
-        override_cache: OverrideCache::default(),
+        override_cache: OverrideCache::new(PathParams::new(path)),
         dependencies: metadata.dependencies,
         parsed_params: metadata.parsed_params,
         has_multiple_query_params: analysis.has_multiple_query_params,
@@ -385,7 +385,7 @@ impl RouteDecorator {
         if !func.is_callable() {
             return Err(PyAssertionError::new_err("An endpoint must be a callable"));
         }
-        let mut methods = methods_in(self.methods);
+        let mut methods = methods_in(self.methods.bits());
         let Some(first) = methods.next() else {
             return Err(PyAssertionError::new_err(()));
         };
@@ -407,14 +407,13 @@ impl RouteDecorator {
             self.route_instance(py, func, &name, handler.response.response_model.as_ref())?;
         let overrides = route_instance
             .as_ref()
-            .map(|instance| InstanceOverrides::read(py, instance.bind(py)))
-            .unwrap_or_default();
+            .map_or_default(|instance| InstanceOverrides::read(py, instance.bind(py)));
 
         ensure_unfrozen(&self.frozen)?;
         // The entry is built first: `endpoint_description` calls Python, which must not run under the lock.
         let entry = RouteEntry {
             method: first,
-            methods: self.methods,
+            methods: self.methods.clone(),
             path: self.path.clone(),
             name,
             explicit_response_class,
@@ -442,9 +441,8 @@ impl RouteDecorator {
                 .as_ref()
                 .map(|responses| responses.clone_ref(py)),
             openapi_extra: opts.openapi_extra.clone().or(overrides.openapi_extra),
-            // the own callbacks are documented from `callback_routes`.
-            callbacks: None,
             dependency_markers: Some(PyList::new(py, markers)?.into_any().unbind()),
+            include_callbacks: None,
             callback_routes: opts
                 .callback_routes
                 .as_ref()

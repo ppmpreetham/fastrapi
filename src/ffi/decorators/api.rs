@@ -12,7 +12,7 @@ use super::router::{
 use crate::ffi::frontend::{CheckDir, FrontendMount};
 use crate::ffi::helpers::py_helpers;
 use crate::ffi::placeholder::DefaultPlaceholder;
-use crate::ffi::routing::{GENERATE_UNIQUE_ID, api_route_type, method_flags, route_objects};
+use crate::ffi::routing::{GENERATE_UNIQUE_ID, api_route_type, declared_methods, route_objects};
 use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::PyFastAPIError;
 use fastrapi_http::response::classes::PyJSONResponse;
@@ -348,7 +348,7 @@ impl PyAPIRouter {
         // The same as `get(path, cache_resp=True)`: the response is rendered once and then reused.
         let kwargs = PyDict::new(py);
         kwargs.set_item("cache_resp", true)?;
-        self.create_method_decorator_kw(py, HttpMethod::GET.bit(), path, Some(&kwargs))
+        self.create_method_decorator_kw(py, HttpMethod::GET.into(), path, Some(&kwargs))
     }
 
     #[pyo3(signature = (path, endpoint, *args, methods=None, **kwargs), text_signature = "(self, path, endpoint, *, response_model=None, status_code=None, tags=None, dependencies=None, summary=None, description=None, response_description='Successful Response', responses=None, deprecated=None, methods=None, operation_id=None, response_model_include=None, response_model_exclude=None, response_model_by_alias=True, response_model_exclude_unset=False, response_model_exclude_defaults=False, response_model_exclude_none=False, include_in_schema=True, response_class=None, name=None, route_class_override=None, callbacks=None, openapi_extra=None, generate_unique_id_function=None, strict_content_type=None)")]
@@ -370,7 +370,13 @@ impl PyAPIRouter {
             3 + args.len(),
             keyword_count(methods, kwargs),
         )?;
-        self.add_api_route_impl(py, path, endpoint, method_flags(methods)?, &route_kwargs)
+        self.add_api_route_impl(
+            py,
+            path,
+            endpoint,
+            declared_methods(methods)?,
+            &route_kwargs,
+        )
     }
 
     #[getter]

@@ -15,13 +15,13 @@ use pyo3::types::{
     PyTuple, PyType,
 };
 
-use fastrapi_core::method::{HttpMethod, methods_in};
+use fastrapi_core::method::{DeclaredMethods, HttpMethod};
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_pyutil::json::json_to_py_object;
 use fastrapi_pyutil::lazy::LazyPyAttr;
 use fastrapi_pyutil::subclass::NativeSubclass;
 
-cached_py_import!(COMPILE_PATH, "starlette.routing", "compile_path");
+cached_py_import!(pub(crate) COMPILE_PATH, "starlette.routing", "compile_path");
 cached_py_import!(GET_ROUTE_PATH, "starlette.routing", "get_route_path");
 cached_py_import!(STARLETTE_ROUTE, "starlette.routing", "Route");
 cached_py_import!(
@@ -40,7 +40,9 @@ cached_py_import!(
     "generate_unique_id"
 );
 cached_py_import!(JSON_RESPONSE, "fastrapi.responses", "JSONResponse");
-use fastrapi_routing::route::{RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass};
+use fastrapi_routing::route::{
+    RouteEntry, StarletteRoute, WebSocketEntry, WebSocketRouteClass, method_names,
+};
 use pyo3::Bound;
 
 /// Matches a scope against a route, as `starlette.routing.Route.matches` and FastAPI's
@@ -122,15 +124,16 @@ pub(crate) fn parse_http_method(method: &str) -> PyResult<HttpMethod> {
         .map_err(|_| PyValueError::new_err(format!("Invalid HTTP method: {method}")))
 }
 
-/// The methods of an `api_route` or `add_api_route` call as [`HttpMethod::bit`] flags. Like
+/// The methods of an `api_route` or `add_api_route` call, in the declared order. Like
 /// FastAPI, `methods` is any iterable of names (a `str` gives its letters), and `None` is `GET`.
-pub(crate) fn method_flags(methods: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
+pub(crate) fn declared_methods(methods: Option<&Bound<'_, PyAny>>) -> PyResult<DeclaredMethods> {
     let Some(methods) = methods.filter(|methods| !methods.is_none()) else {
-        return Ok(HttpMethod::GET.bit());
+        return Ok(HttpMethod::GET.into());
     };
-    methods.try_iter()?.try_fold(0, |flags, method| {
-        Ok(flags | parse_http_method(&method?.extract::<String>()?)?.bit())
-    })
+    methods
+        .try_iter()?
+        .map(|method| parse_http_method(&method?.extract::<String>()?))
+        .collect()
 }
 
 /// The public `APIRoute` class, which is also a Starlette `Route`, as in FastAPI.
@@ -475,14 +478,6 @@ pub(crate) fn route_objects<'py>(
     Ok(objects)
 }
 
-/// The methods of `entry` as a list of names.
-fn method_names<'py>(py: Python<'py>, entry: &RouteEntry) -> PyResult<Bound<'py, PyList>> {
-    PyList::new(
-        py,
-        methods_in(entry.methods).map(|method| PyString::new(py, method.as_ref())),
-    )
-}
-
 /// The Starlette `Route` of a route that `add_route` added, as FastAPI makes it.
 fn plain_route_object<'py>(
     py: Python<'py>,
@@ -490,7 +485,7 @@ fn plain_route_object<'py>(
     starlette: &StarletteRoute,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(py);
-    kwargs.set_item("methods", method_names(py, entry)?)?;
+    kwargs.set_item("methods", method_names(py, &entry.methods)?)?;
     kwargs.set_item("name", &entry.name)?;
     kwargs.set_item("include_in_schema", starlette.include_in_schema)?;
     STARLETTE_ROUTE.get(py)?.call(
@@ -502,7 +497,7 @@ fn plain_route_object<'py>(
 /// The `APIRoute` object of `entry`, with the options of the route as attributes.
 fn api_route_object<'py>(py: Python<'py>, entry: &RouteEntry) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(py);
-    kwargs.set_item("methods", method_names(py, entry)?)?;
+    kwargs.set_item("methods", method_names(py, &entry.methods)?)?;
     kwargs.set_item("name", &entry.name)?;
     kwargs.set_item("include_in_schema", entry.include_in_schema)?;
     kwargs.set_item("tags", &entry.tags)?;

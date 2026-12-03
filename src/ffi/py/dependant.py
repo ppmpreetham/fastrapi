@@ -1,7 +1,8 @@
 import dataclasses
 import inspect
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, Callable, Literal, Optional, Sequence, get_origin
+from types import UnionType
+from typing import Any, Callable, Literal, Optional, Sequence, Union, get_args, get_origin
 
 from pydantic import BaseModel, create_model
 from pydantic_core import PydanticUndefined
@@ -191,15 +192,62 @@ def get_parameterless_sub_dependant(*, depends, path):
     )
 
 
-def _flat_param_fields(fields):
+def _get_model_type(annotation):
+    if get_origin(annotation) in (Union, UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            annotation = next(arg for arg in args if arg is not type(None))
+    return annotation if _subclass(annotation, BaseModel) else None
+
+
+def _get_param_model(field):
+    from pydantic import Json
+
+    params = _fastrapi().params
+    annotation = field.field_info.annotation
+    if isinstance(field.field_info, (params.Query, params.Header, params.Cookie)):
+        annotation = _get_model_type(annotation)
+    is_json = any(type(item) is Json for item in field.field_info.metadata)
+    return annotation if _subclass(annotation, BaseModel) and not is_json else None
+
+
+def _get_flat_fields_from_params(fields):
+    from fastrapi._compat import get_cached_model_fields
+
     flat = []
     for field in fields:
-        annotation = field.field_info.annotation
-        if _subclass(annotation, BaseModel):
-            flat.extend(_model_field(info, name) for name, info in annotation.model_fields.items())
-        else:
+        model = _get_param_model(field)
+        if model is None:
             flat.append(field)
+        else:
+            flat.extend(get_cached_model_fields(model))
     return flat
+
+
+def _get_param_aliases(field, *, convert_underscores=False):
+    # a port of FastAPI's function: (validation alias, request key) pairs in preference order.
+    from pydantic import AliasChoices, AliasPath
+
+    alias = getattr(field, "validation_alias", None) or field.alias
+    request_alias = alias.replace("_", "-") if convert_underscores and alias == field.name else alias
+    validation_alias = field.field_info.validation_alias
+    if isinstance(field.field_info, _fastrapi().params.Path) or isinstance(validation_alias, AliasPath):
+        return [(alias, request_alias)]
+    aliases = [(alias, request_alias)]
+    if isinstance(validation_alias, AliasChoices):
+        if any(isinstance(choice, AliasPath) for choice in validation_alias.choices):
+            return aliases
+        aliases = [(choice, choice) for choice in validation_alias.choices]
+    config = field.config or {}
+    if config.get("validate_by_alias") is False or config.get(
+        "validate_by_name", config.get("populate_by_name", False)
+    ):
+        request_name = field.name.replace("_", "-") if convert_underscores else field.name
+        if config.get("validate_by_alias") is False:
+            return [(field.name, request_name)]
+        if field.name not in [alias for alias, _ in aliases]:
+            aliases.append((field.name, request_name))
+    return aliases
 
 
 def get_flat_params(dependant):
@@ -214,7 +262,7 @@ def get_flat_params(dependant):
         for group, fields in groups.items():
             fields.extend(getattr(current, group))
         pending.extend(reversed(current.dependencies))
-    return [field for fields in groups.values() for field in _flat_param_fields(fields)]
+    return [field for fields in groups.values() for field in _get_flat_fields_from_params(fields)]
 
 
 def _flat_body_params(dependant):

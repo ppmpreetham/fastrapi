@@ -3,7 +3,7 @@
 
 use super::router::PyAPIRouter;
 use crate::ffi::placeholder::DefaultPlaceholder;
-use crate::ffi::routing::{PyAPIWebSocketRoute, PyRouteEntry, method_flags};
+use crate::ffi::routing::{PyAPIWebSocketRoute, PyRouteEntry, declared_methods};
 use fastrapi_core::method::methods_in;
 use fastrapi_openapi::paths::apply_route_overrides;
 use fastrapi_pyutil::cached_py_import;
@@ -64,7 +64,7 @@ impl PyAPIRouter {
                 // one route object stands for the entries of all the methods of its declaration.
                 self.route_entries
                     .lock()
-                    .extend(methods_in(entry.methods).map(|method| RouteEntry {
+                    .extend(methods_in(entry.methods.bits()).map(|method| RouteEntry {
                         method,
                         ..entry.clone()
                     }));
@@ -100,7 +100,7 @@ impl PyAPIRouter {
                     .call1((endpoint,))?;
                 continue;
             };
-            let methods = method_flags(Some(&methods))?;
+            let methods = declared_methods(Some(&methods))?;
             let kwargs = PyDict::new(py);
             for option in ROUTE_OPTIONS {
                 if let Ok(value) = route.getattr(option)
