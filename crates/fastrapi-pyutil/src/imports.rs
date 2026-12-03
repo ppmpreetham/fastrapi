@@ -11,6 +11,8 @@ cached_py_import!(pub ENUM, "enum");
 cached_py_import!(pub TYPES, "types");
 cached_py_import!(pub STARLETTE_STATE, "starlette.datastructures", "State");
 cached_py_import!(pub STARLETTE_HEADERS, "starlette.datastructures", "Headers");
+cached_py_import!(pub STARLETTE_RESPONSE, "starlette.responses", "Response");
+cached_py_import!(pub PYDANTIC_UNDEFINED_TYPE, "pydantic_core", "PydanticUndefinedType");
 cached_py_import!(pub SIMPLE_COOKIE, "http.cookies", "SimpleCookie");
 cached_py_import!(SYS_MODULES, "sys", "modules");
 

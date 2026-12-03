@@ -11,13 +11,13 @@ use pyo3::types::{
 
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::config::MAX_JSON_DEPTH;
+use fastrapi_pyutil::imports::PYDANTIC_UNDEFINED_TYPE;
 use fastrapi_pyutil::json::object_fields;
 use pyo3::Bound;
 
 cached_py_import!(BASE_MODEL, "pydantic", "BaseModel");
 cached_py_import!(ENUM, "enum", "Enum");
 cached_py_import!(PURE_PATH, "pathlib", "PurePath");
-cached_py_import!(UNDEFINED_TYPE, "pydantic_core", "PydanticUndefinedType");
 cached_py_import!(GENERATOR_TYPE, "types", "GeneratorType");
 cached_py_import!(DEQUE, "collections", "deque");
 cached_py_import!(IS_DATACLASS, "dataclasses", "is_dataclass");
@@ -240,7 +240,7 @@ fn encode_object<'py>(
     {
         return Ok(obj.clone());
     }
-    if UNDEFINED_TYPE.is_instance(py, obj) {
+    if PYDANTIC_UNDEFINED_TYPE.is_instance(py, obj) {
         return Ok(py.None().into_bound(py));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
@@ -331,6 +331,7 @@ pub(crate) fn register_tables(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "generate_encoders_by_class_tuples",
         "isoformat",
         "decimal_encoder",
+        "Color",
         "PyExtraColor",
         "IncEx",
         "is_pydantic_v1_model_instance",
