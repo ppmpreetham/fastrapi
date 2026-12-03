@@ -292,6 +292,19 @@ impl OAuth2PasswordRequestForm {
     fn __call__(&self, request: &Bound<'_, PyRequest>) -> PyResult<Self> {
         password_form(request, false).map(Self::from)
     }
+
+    /// The attributes as FastAPI's plain class keeps them, so `vars()` and `jsonable_encoder` work.
+    #[getter(__dict__)]
+    fn attributes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let attributes = PyDict::new(py);
+        attributes.set_item("grant_type", &self.grant_type)?;
+        attributes.set_item("username", &self.username)?;
+        attributes.set_item("password", &self.password)?;
+        attributes.set_item("scopes", self.scopes())?;
+        attributes.set_item("client_id", &self.client_id)?;
+        attributes.set_item("client_secret", &self.client_secret)?;
+        Ok(attributes)
+    }
 }
 
 impl From<PasswordForm> for OAuth2PasswordRequestForm {

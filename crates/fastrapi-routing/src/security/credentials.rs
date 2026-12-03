@@ -2,7 +2,7 @@
 //! Each class is a small pydantic-like model with `model_dump`, `model_dump_json`, `model_validate`, and `model_copy`.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::{PyAny, PyDict, PyString};
 
 use crate::macros::credentials_model;
 
@@ -111,6 +111,19 @@ pub(crate) fn credentials_dump<'py>(
         }
     }
     Ok(dump)
+}
+
+/// The repr of a pydantic model, like `HTTPBasicCredentials(username='a', password='b')`.
+pub(crate) fn credentials_repr(
+    py: Python<'_>,
+    name: &str,
+    [(first, first_value), (second, second_value)]: [(&str, &str); 2],
+) -> PyResult<String> {
+    Ok(format!(
+        "{name}({first}={}, {second}={})",
+        PyString::new(py, first_value).repr()?,
+        PyString::new(py, second_value).repr()?
+    ))
 }
 
 pub(crate) fn credentials_json(fields: [(&str, &str); 2]) -> String {
