@@ -188,7 +188,7 @@ pub struct FastrAPI {
     frontend_mounts: Vec<FrontendMount>,
     app_mounts: Vec<Mount<Py<Self>>>,
     asgi_mounts: Vec<Mount<Arc<Py<PyAny>>>>,
-    host_mounts: Vec<HostMount<Py<Self>>>,
+    host_mounts: Vec<HostMount<Py<PyAny>>>,
     /// The path of the Prometheus metrics page, which `Instrumentator.expose()` sets.
     metrics_path: Option<String>,
     middlewares: MiddlewareContainer,

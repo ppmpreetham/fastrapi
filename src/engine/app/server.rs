@@ -3,8 +3,8 @@
 
 use super::FastrAPI;
 use crate::engine::build::blueprint::{
-    AppBlueprint, AppEvents, DocsSettings, HostedApp, MiddlewareSettings, MountedApp, MountedAsgi,
-    Mounts, ServedOpenapi, ServerSettings,
+    AppBlueprint, AppEvents, DocsSettings, HostTarget, HostedApp, MiddlewareSettings, MountedApp,
+    MountedAsgi, Mounts, ServedOpenapi, ServerSettings,
 };
 use crate::engine::build::serve::{prepare_app, serve, serve_with_reload};
 use crate::engine::handler_errors::log_python_error;
@@ -142,9 +142,16 @@ impl FastrAPI {
         let hosts = host_mounts
             .into_iter()
             .map(|mount| {
+                let app = match mount.app.bind(py).cast::<Self>() {
+                    Ok(app) => HostTarget::App(Box::new(Self::blueprint(app)?)),
+                    Err(_) => HostTarget::Asgi(MountedAsgi {
+                        path: "/".to_owned(),
+                        app: Arc::new(mount.app),
+                    }),
+                };
                 Ok(HostedApp {
                     host: mount.host,
-                    app: Self::blueprint(mount.app.bind(py))?,
+                    app,
                 })
             })
             .collect::<PyResult<_>>()?;

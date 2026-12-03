@@ -147,8 +147,7 @@ fn close_code(frame: &Frame<'_>) -> (u16, String) {
         .map_or(1000, |prefix| u16::from_be_bytes(*prefix));
     let reason = payload
         .get(2..)
-        .map(|reason| String::from_utf8_lossy(reason).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|reason| String::from_utf8_lossy(reason).into_owned());
     (code, reason)
 }
 

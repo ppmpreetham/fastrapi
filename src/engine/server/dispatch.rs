@@ -117,26 +117,24 @@ pub(crate) async fn dispatch_or_not_found(
 
     let full_path = req.uri().path();
     let path_base = full_path.as_ptr() as usize;
-    let mut param_ranges: SmallVec<[PathParamRange; 4]> = params_iter
-        .map(|params| {
-            params
-                .iter()
-                .enumerate()
-                .map(|(i, (_k, v))| {
-                    let start = v.as_ptr() as usize - path_base;
-                    debug_assert!(
-                        start <= full_path.len(),
-                        "matchit returned a string outside the input path"
-                    );
-                    PathParamRange {
-                        name_index: i,
-                        start,
-                        end: start + v.len(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut param_ranges: SmallVec<[PathParamRange; 4]> = params_iter.map_or_default(|params| {
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, (_k, v))| {
+                let start = v.as_ptr() as usize - path_base;
+                debug_assert!(
+                    start <= full_path.len(),
+                    "matchit returned a string outside the input path"
+                );
+                PathParamRange {
+                    name_index: i,
+                    start,
+                    end: start + v.len(),
+                }
+            })
+            .collect()
+    });
     if let Some(name_index) = target.empty_tail {
         param_ranges.push(PathParamRange {
             name_index,

@@ -154,7 +154,6 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
             py,
             &route.deps,
             route.dependency_overrides.as_ref(),
-            &route.param_names,
             &route.override_cache,
         )
     }) {

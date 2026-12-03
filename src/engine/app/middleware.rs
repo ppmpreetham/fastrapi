@@ -164,8 +164,8 @@ impl FastrAPI {
         self.stack_override = stack;
     }
 
-    #[getter]
-    fn _middleware_stack_override(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+    #[getter(_middleware_stack_override)]
+    fn middleware_stack_override(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.stack_override
             .as_ref()
             .map(|stack| stack.clone_ref(py))
@@ -178,7 +178,8 @@ impl FastrAPI {
         Self::server_error_stack(slf)
     }
 
-    fn _asgi<'py>(
+    #[pyo3(name = "_asgi")]
+    fn call_asgi<'py>(
         slf: &Bound<'py, Self>,
         scope: &Bound<'py, PyDict>,
         receive: Bound<'py, PyAny>,

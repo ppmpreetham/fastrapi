@@ -47,7 +47,6 @@ pub(crate) async fn run_managed_handler(
                 py,
                 &handler.payload.dependencies,
                 handler.payload.dependency_overrides.as_ref(),
-                &handler.payload.path_param_names,
                 &handler.payload.override_cache,
             )?;
             let (needs_request, needs_response) = match &plan {

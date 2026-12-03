@@ -2,7 +2,7 @@
 //! scheme of a request.
 
 use super::state::AppState;
-use crate::engine::exception_dispatch::dispatch_status_handler;
+use crate::engine::exception_dispatch::{dispatch_status_handler, resolve_pending_handler};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
@@ -43,6 +43,20 @@ pub(crate) fn not_found_response() -> Response {
         StatusCode::NOT_FOUND,
         Bytes::from_static(br#"{"detail":"Not Found"}"#),
     )
+}
+
+/// The 404 of the app: the answer of its handler for 404 if it has one, else Starlette's.
+pub(crate) fn app_not_found(
+    state: &AppState,
+    request: &Request,
+) -> impl Future<Output = Response> + Send + 'static {
+    let handled = status_handler(state, StatusCode::NOT_FOUND, None, request);
+    async move {
+        match handled {
+            Some(response) => resolve_pending_handler(response).await,
+            None => not_found_response(),
+        }
+    }
 }
 
 /// Runs the exception handler that the app resolved for its router's 404 or 405, if any.

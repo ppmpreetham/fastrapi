@@ -3,6 +3,7 @@
 
 use super::mount_path::mount_service;
 use super::responses::request_scheme;
+use super::state::AppState;
 use crate::engine::exception_dispatch::{dispatch_http_error, resolve_pending_handler};
 use crate::ffi::frontend::FrontendMount;
 use axum::Router;
@@ -181,7 +182,7 @@ pub(crate) fn add_static_mount(
     app: Router,
     mount: StaticMount,
     handlers: Option<EventLoop>,
-    redirect_slashes: bool,
+    state: &'static AppState,
 ) -> Router {
     let mount_path = if mount.path == "/" {
         "/".to_string()
@@ -218,7 +219,7 @@ pub(crate) fn add_static_mount(
                 Ok(origin.finish(StatusCode::NOT_FOUND.into_response()).await)
             }
         });
-        return mount_service(app, &mount_path, service, redirect_slashes);
+        return mount_service(app, &mount_path, service, state);
     }
 
     let serve_dir = ServeDir::new(&mount.directory).append_index_html_on_directories(mount.html);
@@ -231,7 +232,7 @@ pub(crate) fn add_static_mount(
                 Ok::<_, Infallible>(origin.finish(response).await)
             }
         });
-        return mount_service(app, &mount_path, service, redirect_slashes);
+        return mount_service(app, &mount_path, service, state);
     }
 
     let root = Arc::new(StaticRoot::new(PathBuf::from(mount.directory)));
@@ -254,7 +255,7 @@ pub(crate) fn add_static_mount(
         }
     });
 
-    mount_service(app, &mount_path, service, redirect_slashes)
+    mount_service(app, &mount_path, service, state)
 }
 
 fn frontend_safe_path(directory: &Path, request_path: &str) -> Option<PathBuf> {

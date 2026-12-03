@@ -2,7 +2,8 @@
 //! axum's `nest_service` also serves the mount path itself and joins the slashes after it,
 //! so these functions give the requests their Starlette form.
 
-use super::responses::request_scheme;
+use super::responses::{app_not_found, request_scheme};
+use super::state::AppState;
 use axum::Router;
 use axum::extract::{OriginalUri, Request};
 use axum::http::header::{HOST, LOCATION};
@@ -32,17 +33,29 @@ pub(crate) fn temporary_redirect(request: &Request, path: &str) -> Option<Respon
 }
 
 /// Like Starlette's `Mount`, which only matches `{path}/...`, a request for the mount path
-/// itself is redirected to `{path}/` when the parent app redirects slashes. Inside the
-/// nested service such a request has the path `/`, and its original path has no end slash.
-pub(crate) fn mount_path_redirect(request: &Request, redirect_slashes: bool) -> Option<Response> {
-    if !redirect_slashes || request.uri().path() != "/" {
-        return None;
+/// itself is redirected to `{path}/` when the parent app redirects slashes, else it gets the
+/// 404 of the parent app. Inside the nested service such a request has the path `/`, and its
+/// original path has no end slash.
+async fn bare_mount_path(request: Request, state: &AppState) -> Result<Request, Response> {
+    if request.uri().path() != "/" {
+        return Ok(request);
     }
-    let original = request.extensions().get::<OriginalUri>()?.path();
-    if original.ends_with('/') {
-        return None;
+    let Some(OriginalUri(original)) = request
+        .extensions()
+        .get::<OriginalUri>()
+        .filter(|original| !original.path().ends_with('/'))
+        .cloned()
+    else {
+        return Ok(request);
+    };
+    if state.redirect_slashes {
+        return temporary_redirect(&request, &format!("{}/", original.path()))
+            .map_or(Ok(request), Err);
     }
-    temporary_redirect(request, &format!("{original}/"))
+    let (mut parts, body) = request.into_parts();
+    parts.uri = original;
+    let not_found = app_not_found(state, &Request::from_parts(parts, body));
+    Err(not_found.await)
 }
 
 /// Like Starlette's `Mount`, the mounted app sees all of the path after the mount path:
@@ -75,13 +88,12 @@ pub(crate) fn is_root_mount(path: &str) -> bool {
 
 /// Mounts `service` at `path`. axum cannot nest at the root, so a mount at `/` becomes the
 /// fallback of `app`; the server keeps such a router for the requests that no route matches.
-/// Like Starlette's `Mount`, a request for `path` itself redirects to `{path}/` when the
-/// app redirects slashes.
+/// Like Starlette's `Mount`, a request for `path` itself does not reach `service`.
 pub(crate) fn mount_service<S>(
     app: Router,
     path: &str,
     service: S,
-    redirect_slashes: bool,
+    state: &'static AppState,
 ) -> Router
 where
     S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
@@ -91,10 +103,7 @@ where
     if is_root_mount(path) {
         return app.fallback_service(service);
     }
-    let guarded = map_request(move |request: Request| {
-        let redirect = mount_path_redirect(&request, redirect_slashes);
-        async move { redirect.map_or(Ok(request), Err) }
-    })
-    .layer(service);
+    let guarded =
+        map_request(move |request: Request| bare_mount_path(request, state)).layer(service);
     app.nest_service(path, guarded)
 }

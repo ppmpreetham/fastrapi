@@ -6,7 +6,7 @@ use crate::ffi::decorators::{
     PyAPIRouter, RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments,
     ensure_positional_count, ensure_websocket_arguments, keyword_count,
 };
-use crate::ffi::routing::{method_flags, route_objects};
+use crate::ffi::routing::{declared_methods, route_objects};
 use fastrapi_routing::route::WebSocketRouteClass;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
@@ -92,7 +92,7 @@ impl FastrAPI {
             py,
             path,
             endpoint,
-            method_flags(methods)?,
+            declared_methods(methods)?,
             &route_kwargs,
         )
     }

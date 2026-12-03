@@ -2,7 +2,7 @@
 //! It registers the route handlers, the documentation endpoints and the cached responses.
 //! It also contains the 404 and 405 responses.
 
-use super::blueprint::{AppBlueprint, MountedApp, MountedAsgi};
+use super::blueprint::{AppBlueprint, HostTarget, MountedApp, MountedAsgi};
 use super::docs_routes::{register_docs_endpoints, root_paths};
 use super::middleware_stack;
 use crate::engine::server::custom_route::install_custom_handlers;
@@ -11,7 +11,7 @@ use crate::engine::server::files::{add_static_mount, serve_frontend_mounts};
 use crate::engine::server::mount_path::{
     is_root_mount, keep_mounted_slashes, mount_service, temporary_redirect,
 };
-use crate::engine::server::responses::{not_found_response, status_handler};
+use crate::engine::server::responses::{app_not_found, not_found_response};
 use crate::engine::server::state::AppState;
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
@@ -54,6 +54,8 @@ use fastrapi_http::middleware::asgi::mounted_asgi;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
 use fastrapi_http::request::input::{AsgiMount, HostPathParams, RequestInput};
 use fastrapi_http::response::model::ResponseType;
+use fastrapi_routing::dependencies::OverrideCache;
+use fastrapi_routing::params::PathParams;
 use fastrapi_routing::route::{ExecutionMode, RouteEntry, RouteHandler, WebSocketEntry};
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
@@ -217,12 +219,7 @@ fn nest_sub_apps(
                 async move { request }
             })
             .layer(sub_app_service(py, parent, mount)?);
-            Ok(mount_service(
-                app,
-                &mount.path,
-                service,
-                parent.redirect_slashes,
-            ))
+            Ok(mount_service(app, &mount.path, service, parent))
         })
 }
 
@@ -270,7 +267,7 @@ fn root_mount(
             Router::new(),
             mount.clone(),
             handlers,
-            app_state.redirect_slashes,
+            app_state,
         )));
     }
     Ok(mounts
@@ -348,7 +345,13 @@ fn host_apps(
         .mounts
         .hosts
         .iter()
-        .map(|mount| HostApp::new(py, &mount.host, sub_app_router(py, parent, "", &mount.app)?))
+        .map(|mount| {
+            let router = match &mount.app {
+                HostTarget::App(app) => sub_app_router(py, parent, "", app)?,
+                HostTarget::Asgi(app) => add_asgi_mount(Router::new(), parent, app),
+            };
+            HostApp::new(py, &mount.host, router)
+        })
         .collect::<PyResult<Vec<_>>>()?;
     Ok(Vec::leak(apps))
 }
@@ -479,10 +482,7 @@ fn register_routes(
                 return response;
             }
         }
-        match status_handler(app_state, StatusCode::NOT_FOUND, None, &req) {
-            Some(response) => resolve_pending_handler(response).await,
-            None => not_found_response(),
-        }
+        app_not_found(app_state, &req).await
     };
     let app = register_direct_routes(app, app_state, routes, frozen_router, &reserved);
     let app = register_websocket_routes(app, py, app_state, ws_routes, &unmatched)?;
@@ -623,7 +623,7 @@ where
                 .dependency_overrides
                 .as_ref()
                 .map(|overrides| overrides.clone_ref(py)),
-            override_cache: Arc::default(),
+            override_cache: Arc::new(OverrideCache::new(PathParams::new(&ws.path))),
             host: ws.host.as_deref().map(Into::into),
         });
         let pattern = matchit_pattern(&ws.path);
@@ -691,7 +691,7 @@ fn register_mounts(
         .filter(|mount| !is_root_mount(&mount.path))
         .cloned()
         .fold(app, |current_app, mount| {
-            add_static_mount(current_app, mount, handlers, app_state.redirect_slashes)
+            add_static_mount(current_app, mount, handlers, app_state)
         });
     mounts
         .asgi_apps
@@ -719,7 +719,7 @@ fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &MountedAsgi
             );
             async move { Ok::<_, Infallible>(response.await) }
         }),
-        app_state.redirect_slashes,
+        app_state,
     )
 }
 

@@ -1,13 +1,70 @@
 //! The URL paths of the route names of the `FastrAPI` application class: the names of its
 //! routes, of its mounts and of its documentation routes.
 
-use super::FastrAPI;
+use super::{FastrAPI, HostMount};
+use crate::ffi::routing::COMPILE_PATH;
 use fastrapi_pyutil::cached_py_import;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use pyo3::{Bound, intern};
 
 cached_py_import!(URL_PATH, "starlette.datastructures", "URLPath");
+cached_py_import!(REPLACE_PARAMS, "starlette.routing", "replace_params");
+cached_py_import!(NO_MATCH_FOUND, "starlette.routing", "NoMatchFound");
+
+/// Like Starlette's `Host`, the parameters of the host pattern fill the host name, and the
+/// other parameters of `params` go to the app.
+fn fill_host<'py>(
+    py: Python<'py>,
+    host: &str,
+    params: Bound<'py, PyDict>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let (_, host_format, convertors) = COMPILE_PATH.get(py)?.call1((host,))?.extract::<(
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+    )>()?;
+    REPLACE_PARAMS
+        .get(py)?
+        .call1((host_format, convertors, params))?
+        .extract()
+}
+
+/// Like Starlette's `Host`, the name of the host with a `path` parameter gives that path on
+/// the host, when the other parameters fill the host name exactly.
+fn named_host_path<'py>(
+    py: Python<'py>,
+    mount: &HostMount<Py<PyAny>>,
+    name: &str,
+    path_params: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(params) = path_params.filter(|_| mount.name.as_deref() == Some(name)) else {
+        return Ok(None);
+    };
+    let Some(path) = params.get_item("path")? else {
+        return Ok(None);
+    };
+    let params = params.copy()?;
+    params.del_item("path")?;
+    let (host, remaining) = fill_host(py, &mount.host, params)?;
+    if !remaining.is_empty() {
+        return Ok(None);
+    }
+    URL_PATH.get(py)?.call1((path, "", host)).map(Some)
+}
+
+/// The URL path of a mounted app, or `None` when the app raises `NoMatchFound`.
+/// like Starlette, the other errors of the app are raised.
+fn matched<'py>(
+    py: Python<'py>,
+    found: PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.is_instance(py, NO_MATCH_FOUND.get(py)?) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 fn child_name<'a>(mount_name: Option<&str>, name: &'a str) -> Option<&'a str> {
     match mount_name {
@@ -68,20 +125,31 @@ impl FastrAPI {
             let Some(child) = child_name(mount.name.as_deref(), name) else {
                 continue;
             };
-            if let Ok(found) = Self::url_path_for(mount.app.bind(py), child, path_params) {
-                let found = found.into_bound(py);
+            let found = Self::url_path_for(mount.app.bind(py), child, path_params)
+                .map(|found| found.into_bound(py));
+            if let Some(found) = matched(py, found)? {
                 let path = format!("{}{}", mount.path.trim_end_matches('/'), found.str()?);
                 return url_path.call1((path, found.getattr(protocol)?)).map(Some);
             }
         }
         for mount in &self.host_mounts {
+            if let Some(found) = named_host_path(py, mount, name, path_params)? {
+                return Ok(Some(found));
+            }
             let Some(child) = child_name(mount.name.as_deref(), name) else {
                 continue;
             };
-            if let Ok(found) = Self::url_path_for(mount.app.bind(py), child, path_params) {
-                let found = found.into_bound(py);
+            // like Starlette's `Host`, a host app of any class gives its own URL paths.
+            let params = path_params.map_or_else(|| Ok(PyDict::new(py)), PyDictMethods::copy)?;
+            let (host, app_params) = fill_host(py, &mount.host, params)?;
+            let found = mount.app.bind(py).call_method(
+                intern!(py, "url_path_for"),
+                (child,),
+                Some(&app_params),
+            );
+            if let Some(found) = matched(py, found)? {
                 return url_path
-                    .call1((found.str()?, found.getattr(protocol)?, &mount.host))
+                    .call1((found.str()?, found.getattr(protocol)?, host))
                     .map(Some);
             }
         }

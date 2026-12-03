@@ -98,15 +98,10 @@ impl FastrAPI {
         name: Option<String>,
     ) -> PyResult<()> {
         ensure_host_pattern(&host)?;
-        let owned = app
-            .clone()
-            .into_any()
-            .cast_into::<Self>()
-            .map_err(PyErr::from)?
-            .unbind();
+        // like Starlette's `Host`, any object mounts and a request fails if it is not an ASGI app.
         self.host_mounts.push(HostMount {
             host,
-            app: owned,
+            app: app.clone().unbind(),
             name,
         });
         Ok(())
