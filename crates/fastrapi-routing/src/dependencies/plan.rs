@@ -5,7 +5,7 @@
 use super::node::{CacheKey, DependencyNode, DependencyScope, InjectionType};
 use super::schemes::adapt_security_schemes;
 use crate::annotations::{base_annotation, connection_kind};
-use crate::params::{self, ParsedParameter};
+use crate::params::{self, ParsedParameter, PathParams};
 use crate::request_data::BodyFields;
 use crate::security::describe_scheme;
 use fastrapi_core::params::ParameterSource;
@@ -108,7 +108,7 @@ impl Depth {
 pub fn parse_dependencies(
     py: Python,
     func: &Bound<PyAny>,
-    path_param_names: &[String],
+    path_params: &PathParams,
 ) -> PyResult<Vec<DependencyNode>> {
     let keys = ParserKeys::new(py);
     let mut flat_plan = Vec::new();
@@ -118,7 +118,7 @@ pub fn parse_dependencies(
         py,
         &keys,
         func,
-        path_param_names,
+        path_params,
         Depth::Endpoint,
         None,
         &[],
@@ -136,7 +136,7 @@ pub fn parse_dependencies(
 pub fn parse_external_dependencies(
     py: Python<'_>,
     markers: &[Py<PyAny>],
-    path_param_names: &[String],
+    path_params: &PathParams,
 ) -> PyResult<Vec<DependencyNode>> {
     let keys = ParserKeys::new(py);
     let mut flat_plan = Vec::new();
@@ -159,7 +159,7 @@ pub fn parse_external_dependencies(
             py,
             &keys,
             &callable,
-            path_param_names,
+            path_params,
             Depth::TopLevel,
             None,
             &[],
@@ -258,7 +258,7 @@ fn extract_and_flatten(
     py: Python,
     keys: &ParserKeys<'_>,
     func: &Bound<PyAny>,
-    path_param_names: &[String],
+    path_params: &PathParams,
     depth: Depth,
     parent_param_name: Option<&str>,
     parent_scopes: &[String],
@@ -304,7 +304,7 @@ fn extract_and_flatten(
         yields_in_request_scope: (is_generator || is_async_generator)
             && scope == Some(DependencyScope::Request),
     };
-    let plan = plan_parameters(py, keys, path_param_names, &parent, flat_plan, visited)?;
+    let plan = plan_parameters(py, keys, path_params, &parent, flat_plan, visited)?;
     visited.uses_scopes.insert(func_id, plan.uses_scopes);
     let uses_scopes = plan.uses_scopes || !own_scopes.is_empty();
     let is_async = params::CallableKind::Coroutine.matches(func)?;
@@ -366,7 +366,7 @@ struct ParameterPlan {
 fn plan_parameters(
     py: Python<'_>,
     keys: &ParserKeys<'_>,
-    path_param_names: &[String],
+    path_params: &PathParams,
     parent: &Parent<'_, '_>,
     flat_plan: &mut Vec<DependencyNode>,
     visited: &mut Visited,
@@ -377,13 +377,13 @@ fn plan_parameters(
         py,
         keys,
         &parameters,
-        path_param_names,
+        path_params,
         parent,
         flat_plan,
         visited,
     )?;
     let (injection_plan, needs_request_object) =
-        build_injection_plan(py, &parameters, path_param_names, &sub_deps, keys)?;
+        build_injection_plan(py, &parameters, path_params, &sub_deps, keys)?;
     let uses_scopes = sub_deps_use_scopes
         || injection_plan
             .iter()
@@ -405,7 +405,7 @@ fn flatten_sub_dependencies(
     py: Python<'_>,
     keys: &ParserKeys<'_>,
     parameters: &Bound<'_, PyAny>,
-    path_param_names: &[String],
+    path_params: &PathParams,
     parent: &Parent<'_, '_>,
     flat_plan: &mut Vec<DependencyNode>,
     visited: &mut Visited,
@@ -435,7 +435,7 @@ fn flatten_sub_dependencies(
             py,
             keys,
             &target_callable,
-            path_param_names,
+            path_params,
             parent.depth.child(),
             Some(param_name_str),
             parent.scopes,
@@ -516,7 +516,7 @@ fn scope_error(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyErr {
 fn build_injection_plan(
     py: Python,
     parameters: &Bound<PyAny>,
-    path_param_names: &[String],
+    path_params: &PathParams,
     sub_deps: &[(String, usize)],
     keys: &ParserKeys<'_>,
 ) -> PyResult<(Vec<(String, InjectionType)>, bool)> {
@@ -563,8 +563,7 @@ fn build_injection_plan(
                 plan.push((name, injection));
             }
             None => {
-                let parsed_param =
-                    params::parse_parameter_spec(py, &name, &param, path_param_names)?;
+                let parsed_param = params::parse_parameter_spec(py, &name, &param, path_params)?;
                 if parsed_param.source == ParameterSource::Body {
                     body_params.push(parsed_param);
                 } else {

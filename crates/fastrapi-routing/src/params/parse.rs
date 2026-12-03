@@ -2,6 +2,7 @@
 //! It finds the source of the value (path, query, header, body, or other source), the default value, the external name, and the constraints.
 
 use super::constraints::extract_constraints;
+use super::convertors::{PathParams, apply_path_convertor};
 use super::module::analyze;
 use super::parsed::{EmptyDefault, FastKind, ModelKey, ModelPresence, ParamModel, ParsedParameter};
 use super::utils::{assert_no_field_info, injected_source, is_inspect_empty};
@@ -156,7 +157,7 @@ pub fn parse_parameter_spec(
     py: Python<'_>,
     param_name: &str,
     param_obj: &Bound<'_, PyAny>,
-    path_param_names: &[String],
+    path_params: &PathParams,
 ) -> PyResult<ParsedParameter> {
     let raw_annotation = param_obj.getattr(intern!(py, "annotation"))?.into_any();
     let has_annotation = !is_inspect_empty(py, &raw_annotation);
@@ -165,9 +166,9 @@ pub fn parse_parameter_spec(
         return Ok(injected_parameter(py, param_name, source));
     }
 
-    let is_path_param = path_param_names.iter().any(|name| name == param_name);
+    let is_path_param = path_params.names().iter().any(|name| name == param_name);
     let uploads = PyTuple::new(py, [py.get_type::<PyUploadFile>()])?;
-    let route_params = PyTuple::new(py, path_param_names)?;
+    let route_params = PyTuple::new(py, path_params.names())?;
     let spec = analyze(py)?.call1((param_name, param_obj, is_path_param, uploads, route_params))?;
 
     let source = source_of(spec.getattr(intern!(py, "source"))?.extract::<&str>()?);
@@ -202,7 +203,7 @@ pub fn parse_parameter_spec(
         .flatten()
         .map(Arc::new);
 
-    Ok(ParsedParameter {
+    let mut parsed = ParsedParameter {
         name: param_name.to_owned(),
         name_py: ArgName::intern(py, param_name),
         alias_py: PyString::intern(py, &external_name).unbind(),
@@ -242,5 +243,7 @@ pub fn parse_parameter_spec(
         external_name,
         alias_choices: alias_choices(&spec)?,
         validator_index: None,
-    })
+    };
+    apply_path_convertor(py, &mut parsed, path_params)?;
+    Ok(parsed)
 }

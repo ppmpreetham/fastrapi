@@ -10,7 +10,7 @@ mod parse;
 mod parsed;
 mod utils;
 
-pub use convertors::{apply_path_convertor, typed_path_convertors};
+pub use convertors::PathParams;
 pub use depends::{PyDepends, PySecurity};
 pub use module::{
     CallableKind, errors_with_loc, is_unset, json_error, params_module, resolved_signature,

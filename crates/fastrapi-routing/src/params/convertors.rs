@@ -8,28 +8,45 @@ use fastrapi_core::path::{extract_path_convertors, extract_path_param_names};
 use pyo3::intern;
 use pyo3::prelude::*;
 
-/// The typed convertors of the parameters of `path`, by parameter name.
-#[must_use]
-pub fn typed_path_convertors(path: &str) -> Vec<(String, String)> {
-    extract_path_param_names(path)
-        .into_iter()
-        .zip(extract_path_convertors(path))
-        .filter(|(_, kind)| matches!(kind.as_str(), "int" | "float" | "uuid"))
-        .collect()
+/// The parameters of a route path: their names, and the typed convertor of each one that has one.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct PathParams {
+    names: Vec<String>,
+    convertors: Vec<(String, String)>,
+}
+
+impl PathParams {
+    #[must_use]
+    pub fn new(path: &str) -> Self {
+        let names = extract_path_param_names(path);
+        let convertors = names
+            .iter()
+            .cloned()
+            .zip(extract_path_convertors(path))
+            .filter(|(_, kind)| matches!(kind.as_str(), "int" | "float" | "uuid"))
+            .collect();
+        Self { names, convertors }
+    }
+
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
 }
 
 /// Like FastAPI, a path parameter with a typed convertor validates the converted value. When the
 /// annotation is not the type the convertor gives (for example `str` for `{x:uuid}`), the
 /// parameter gets a validator that converts first and loses its fast text paths.
-pub fn apply_path_convertor(
+pub(super) fn apply_path_convertor(
     py: Python<'_>,
     param: &mut ParsedParameter,
-    convertors: &[(String, String)],
+    path_params: &PathParams,
 ) -> PyResult<()> {
     if param.source != ParameterSource::Path {
         return Ok(());
     }
-    let Some((_, kind)) = convertors
+    let Some((_, kind)) = path_params
+        .convertors
         .iter()
         .find(|(name, _)| *name == param.external_name)
     else {

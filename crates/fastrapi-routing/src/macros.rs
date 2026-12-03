@@ -5,12 +5,13 @@
 ///
 /// Each class must be a frozen pyclass that wraps `Settings<$settings>`. The macro adds a
 /// `__new__` that accepts and ignores all arguments, so a Python subclass can give its own
-/// arguments and call `super().__init__(...)` later. It also adds one Python getter for each
+/// arguments and call `super().__init__(...)` later. `$signature` is the class signature that
+/// `inspect.signature` shows, the FastAPI one. It also adds one Python getter for each
 /// setting and a `settings` function that the Rust code uses to read them.
 macro_rules! security_settings {
-    ($($class:ident),+ => $(#[$meta:meta])* $settings:ident $fields:tt) => {
+    ($($class:ident),+ ($signature:literal) => $(#[$meta:meta])* $settings:ident $fields:tt) => {
         $crate::macros::security_settings!(@struct $(#[$meta])* $settings $fields);
-        $($crate::macros::security_settings!(@accessors $class, $settings $fields);)+
+        $($crate::macros::security_settings!(@accessors $class, $signature, $settings $fields);)+
     };
     (@struct $(#[$meta:meta])* $settings:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
         $(#[$meta])*
@@ -18,7 +19,7 @@ macro_rules! security_settings {
             $(pub $field: $ty,)+
         }
     };
-    (@accessors $class:ident, $settings:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
+    (@accessors $class:ident, $signature:literal, $settings:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
         impl $class {
             /// Returns the settings, or an `AttributeError` for `attribute` when `__init__` did not run.
             fn settings<'a>(
@@ -32,7 +33,7 @@ macro_rules! security_settings {
         #[pyo3::pymethods]
         impl $class {
             #[new]
-            #[pyo3(signature = (*_args, **_kwargs))]
+            #[pyo3(signature = (*_args, **_kwargs), text_signature = $signature)]
             fn new(
                 _args: &pyo3::Bound<'_, pyo3::types::PyTuple>,
                 _kwargs: Option<&pyo3::Bound<'_, pyo3::types::PyDict>>,
@@ -71,7 +72,7 @@ macro_rules! define_api_key_security {
             frozen,
             subclass,
             name = $py_name,
-            module = "fastrapi.security",
+            module = "fastrapi.security.api_key",
             from_py_object,
             eq
         )]

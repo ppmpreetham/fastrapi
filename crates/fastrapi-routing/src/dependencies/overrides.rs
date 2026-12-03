@@ -3,6 +3,7 @@
 
 use super::node::{DependencyNode, InjectionType};
 use super::plan::parse_external_dependencies;
+use crate::params::PathParams;
 use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -18,12 +19,25 @@ pub struct OverridePlan {
 
 type OverrideSnapshot = Vec<(Py<PyAny>, Py<PyAny>)>;
 
-#[derive(Default)]
-pub struct OverrideCache(Mutex<Option<(OverrideSnapshot, Arc<OverridePlan>)>>);
+/// The override plan of one route, kept with the path parameters the replacements are parsed for.
+pub struct OverrideCache {
+    paths: PathParams,
+    plan: Mutex<Option<(OverrideSnapshot, Arc<OverridePlan>)>>,
+}
+
+impl OverrideCache {
+    #[must_use]
+    pub fn new(paths: PathParams) -> Self {
+        Self {
+            paths,
+            plan: Mutex::default(),
+        }
+    }
+}
 
 impl Clone for OverrideCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self::new(self.paths.clone())
     }
 }
 
@@ -46,7 +60,6 @@ pub fn request_plan<'a>(
     py: Python<'_>,
     plan: &'a [DependencyNode],
     overrides: Option<&Py<PyAny>>,
-    path_names: &[Arc<str>],
     cache: &OverrideCache,
 ) -> PyResult<RequestPlan<'a>> {
     let Some(overrides) = overrides else {
@@ -56,12 +69,12 @@ pub fn request_plan<'a>(
     if overrides.is_empty() {
         return Ok(RequestPlan::Static(plan));
     }
-    if let Some((snapshot, cached)) = cache.0.lock().as_ref()
+    if let Some((snapshot, cached)) = cache.plan.lock().as_ref()
         && snapshot_matches(snapshot, overrides)
     {
         return Ok(RequestPlan::Overridden(Arc::clone(cached)));
     }
-    let nodes = override_nodes(py, plan, overrides, path_names)?;
+    let nodes = override_nodes(py, plan, overrides, &cache.paths)?;
     let computed = Arc::new(OverridePlan {
         needs_request: nodes.iter().any(|node| node.needs_request_object),
         needs_response: nodes.iter().any(|node| {
@@ -75,7 +88,7 @@ pub fn request_plan<'a>(
         .iter()
         .map(|(key, value)| (key.unbind(), value.unbind()))
         .collect();
-    *cache.0.lock() = Some((snapshot, Arc::clone(&computed)));
+    *cache.plan.lock() = Some((snapshot, Arc::clone(&computed)));
     Ok(RequestPlan::Overridden(computed))
 }
 
@@ -92,12 +105,8 @@ fn override_nodes(
     py: Python<'_>,
     plan: &[DependencyNode],
     overrides: &Bound<'_, PyDict>,
-    path_names: &[Arc<str>],
+    paths: &PathParams,
 ) -> PyResult<Vec<DependencyNode>> {
-    let paths = path_names
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
     let mut output = Vec::new();
     let mut visited = HashMap::new();
     for node in plan.iter().filter(|node| node.is_top_level) {
@@ -106,7 +115,7 @@ fn override_nodes(
             node.index,
             plan,
             overrides,
-            &paths,
+            paths,
             &mut output,
             &mut visited,
         )?;
@@ -119,7 +128,7 @@ fn visit(
     index: usize,
     source: &[DependencyNode],
     overrides: &Bound<'_, PyDict>,
-    paths: &[String],
+    paths: &PathParams,
     output: &mut Vec<DependencyNode>,
     visited: &mut HashMap<usize, usize>,
 ) -> PyResult<usize> {

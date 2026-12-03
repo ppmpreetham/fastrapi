@@ -9,7 +9,7 @@ use crate::dependencies::{
 use crate::params::{self, ParsedParameter, PydanticValidator, embeds_body_fields};
 use crate::request_data::{Errors, Rejection, apply_body, received_body, request_param_value};
 use fastrapi_core::body::{BodyPayload, BodyRules};
-use fastrapi_core::method::HttpMethod;
+use fastrapi_core::method::{DeclaredMethods, HttpMethod};
 use fastrapi_core::security::RouteSecurityRequirement;
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_http::request::py_request::create_py_request;
@@ -18,7 +18,7 @@ use fastrapi_http::response::model::ResponseFormatter;
 use fastrapi_pyutil::call::{ArgName, CallArgs, CallLayout};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
@@ -144,10 +144,10 @@ pub struct StarletteRoute {
 #[derive(Clone)]
 pub struct RouteEntry {
     pub method: HttpMethod,
-    /// The methods of the declaration this entry comes from, as [`HttpMethod::bit`] flags.
+    /// The methods of the declaration this entry comes from, in the declared order.
     /// fastrapi keeps one entry for each method, and the entries of one declaration share
     /// one `route_object`, as FastAPI makes one `APIRoute` for them.
-    pub methods: u8,
+    pub methods: DeclaredMethods,
     pub path: String,
     pub name: String,
     pub generate_unique_id_function: Option<Py<PyAny>>,
@@ -162,8 +162,11 @@ pub struct RouteEntry {
     pub operation_id: Option<String>,
     pub openapi_extra: Option<simd_json::OwnedValue>,
     pub responses: Option<Py<PyAny>>,
-    pub callbacks: Option<simd_json::OwnedValue>,
+    /// The callback routes of the route declaration: the route object shows them.
     pub callback_routes: Option<Py<PyAny>>,
+    /// The callback routes of the includes above the route. The documentation puts them
+    /// before `callback_routes`, as FastAPI joins them when it includes a router.
+    pub include_callbacks: Option<Py<PyAny>>,
     pub dependency_markers: Option<Py<PyAny>>,
     pub deprecated: Option<bool>,
     pub include_in_schema: bool,
@@ -171,6 +174,38 @@ pub struct RouteEntry {
     pub host: Option<String>,
     /// Set for a route that `add_route` adds: see [`StarletteRoute`].
     pub starlette_route: Option<StarletteRoute>,
+}
+
+/// The `methods` list that the route object of a declaration gets, in the declared order.
+pub fn method_names<'py>(
+    py: Python<'py>,
+    methods: &DeclaredMethods,
+) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(
+        py,
+        methods
+            .iter()
+            .map(|method| PyString::new(py, method.as_ref())),
+    )
+}
+
+/// The callback routes of `base` and then the ones of `extra`, as FastAPI joins them.
+pub fn merge_callbacks(
+    py: Python<'_>,
+    base: Option<&Py<PyAny>>,
+    extra: Option<&Py<PyAny>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    match (base, extra) {
+        (None, None) => Ok(None),
+        (Some(only), None) | (None, Some(only)) => Ok(Some(only.clone_ref(py))),
+        (Some(base), Some(extra)) => {
+            let merged = PyList::empty(py);
+            for callback in base.bind(py).try_iter()?.chain(extra.bind(py).try_iter()?) {
+                merged.append(callback?)?;
+            }
+            Ok(Some(merged.into_any().unbind()))
+        }
+    }
 }
 
 /// The parameters of a WebSocket endpoint that FastAPI fills with an injected value.

@@ -50,7 +50,7 @@ impl CacheKey {
         scopes: Option<&[String]>,
         scope: Option<DependencyScope>,
     ) -> Self {
-        let mut scopes = scopes.map(<[String]>::to_vec).unwrap_or_default();
+        let mut scopes = scopes.map_or_default(<[String]>::to_vec);
         scopes.sort_unstable();
         scopes.dedup();
         Self {

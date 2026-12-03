@@ -7,7 +7,7 @@ use crate::annotations::{ConnectionKind, connection_kind};
 use crate::dependencies::{self, DependencyNode};
 use crate::kernel_validation::ModelKernel;
 use crate::params;
-use crate::params::{ParsedParameter, PydanticValidator};
+use crate::params::{ParsedParameter, PathParams, PydanticValidator};
 use crate::route::WebSocketInjections;
 use fastrapi_core::params::ParameterSource;
 use fastrapi_http::response::classes::{
@@ -183,9 +183,8 @@ pub fn parse_route_metadata(
     let is_async = params::CallableKind::Coroutine.matches(func)?;
     let inline_async = is_async && never_suspends(py, func);
 
-    let path_param_names = fastrapi_core::path::extract_path_param_names(path);
-    let convertors = params::typed_path_convertors(path);
-    let dependencies = dependencies::parse_dependencies(py, func, &path_param_names)?;
+    let path_params = PathParams::new(path);
+    let dependencies = dependencies::parse_dependencies(py, func, &path_params)?;
 
     let dep_param_names: HashSet<String> = dependencies
         .iter()
@@ -238,8 +237,7 @@ pub fn parse_route_metadata(
             }
 
             let mut parsed_param =
-                params::parse_parameter_spec(py, &param_name, &param_obj, &path_param_names)?;
-            params::apply_path_convertor(py, &mut parsed_param, &convertors)?;
+                params::parse_parameter_spec(py, &param_name, &param_obj, &path_params)?;
 
             if parsed_param.source == ParameterSource::Body {
                 body_param_names.push(parsed_param.name.clone());
@@ -332,7 +330,7 @@ pub fn parse_websocket_signature(
     path: &str,
     dependencies: &[DependencyNode],
 ) -> PyResult<WebSocketSignature> {
-    let path_param_names = fastrapi_core::path::extract_path_param_names(path);
+    let path_params = PathParams::new(path);
     let dep_param_names: HashSet<String> = dependencies
         .iter()
         .flat_map(|d| d.bindings.iter().map(|n| n.bind(py).to_string()))
@@ -365,12 +363,7 @@ pub fn parse_websocket_signature(
         {
             continue;
         }
-        parsed.push(params::parse_parameter_spec(
-            py,
-            name,
-            param,
-            &path_param_names,
-        )?);
+        parsed.push(params::parse_parameter_spec(py, name, param, &path_params)?);
     }
     Ok(WebSocketSignature {
         websocket_arg: keyword.map(|name| PyString::new(py, &name).unbind()),
