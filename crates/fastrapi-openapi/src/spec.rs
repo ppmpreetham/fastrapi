@@ -106,8 +106,10 @@ pub fn build_openapi_spec<'py>(
             &mut schemas,
             &mut security_schemes,
             &mut operation_ids,
+            // like FastAPI's `app.webhooks`, a plain router, the routes keep their own ids.
             PathSettings {
                 app_responses: None,
+                generate_unique_id_function: None,
                 ..settings
             },
         )?;

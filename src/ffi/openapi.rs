@@ -122,6 +122,10 @@ pub(crate) fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
         "generate_operation_summary",
         "get_openapi_operation_metadata",
         "get_openapi_path",
+        "_OpenAPIDependencyData",
+        "_get_openapi_dependency_data",
+        "_get_openapi_security_definitions",
+        "_get_openapi_operation_parameters",
     ] {
         utils.add(name, helpers.getattr(name)?)?;
     }

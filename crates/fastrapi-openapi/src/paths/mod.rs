@@ -12,19 +12,19 @@ use super::registry::{SchemaRegistry, substitute};
 use super::responses::{ResponseClass, add_validation_error, success_content};
 use super::schema::{native_operation_id, schema_title};
 use body::{build_request_body, password_form_body};
-use callbacks::{callbacks_document, operation_callbacks};
+use callbacks::operation_callbacks;
 use extra_responses::{additional_responses, combined_responses};
 use fastrapi_core::params::ParameterSource;
 use fastrapi_core::path::strip_path_convertors;
 use fastrapi_http::status::body_allowed;
-use fastrapi_routing::route::{RouteEntry, RouteHandler};
+use fastrapi_routing::route::{RouteEntry, RouteHandler, method_names};
 use fastrapi_routing::security::{OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict};
 use indexmap::IndexMap;
 use parameters::{operation_parameters, sorted_parameters};
 use pyo3::exceptions::PyUserWarning;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PySet};
 use security::security_requirements;
 use simd_json::json;
 use simd_json::owned::Value as JsonValue;
@@ -33,6 +33,7 @@ use simd_json::serde::to_owned_value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::CString;
+use std::sync::Arc;
 
 /// Collects the routes of a router or an app, or `None` for an object that has no routes.
 pub type RouteCollector = fn(Python<'_>, &Bound<'_, PyAny>) -> Option<Vec<RouteEntry>>;
@@ -44,7 +45,7 @@ fn route_object<'py>(
 ) -> Option<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(py);
     kwargs
-        .set_item("methods", vec![route.method.as_ref()])
+        .set_item("methods", method_names(py, &route.methods).ok()?)
         .ok()?;
     kwargs.set_item("name", &route.name).ok()?;
     kwargs.set_item("tags", &route.tags).ok()?;
@@ -67,6 +68,20 @@ fn route_object<'py>(
             Some(&kwargs),
         )
         .ok()
+}
+
+/// The method that FastAPI's `generate_unique_id` puts in the id: the first one of the
+/// `methods` set of the `APIRoute`, so the methods of one declaration share one id.
+fn id_method<'a>(py: Python<'_>, route: &'a RouteEntry) -> PyResult<Cow<'a, str>> {
+    if route.methods.bits() == route.method.bit() {
+        return Ok(Cow::Borrowed(route.method.as_ref()));
+    }
+    PySet::new(py, method_names(py, &route.methods)?)?
+        .iter()
+        .next()
+        .map_or(Ok(Cow::Borrowed(route.method.as_ref())), |method| {
+            method.extract::<String>().map(Cow::Owned)
+        })
 }
 
 /// The operation id that a `generate_unique_id_function` gives. Like FastAPI, an error of the
@@ -194,21 +209,34 @@ pub fn build_paths_from_routes(
 ) -> PyResult<IndexMap<String, PathItem>> {
     let mut paths: IndexMap<String, PathItem> = IndexMap::new();
     let mut registry = SchemaRegistry::default();
+    // like FastAPI, which makes one `APIRoute` for the methods of one declaration, they share one id.
+    let mut declaration_id: Option<(&RouteEntry, String)> = None;
 
-    for route in collected {
-        let route = effective_route(py, route);
+    for entry in collected {
+        let route = effective_route(py, entry);
         if !route.include_in_schema {
             continue;
         }
+        let operation_id = match declaration_id.take() {
+            Some((previous, id))
+                if Arc::ptr_eq(&previous.route_object, &entry.route_object)
+                    && previous.path == entry.path =>
+            {
+                id
+            }
+            _ => operation_id(py, &route, settings)?,
+        };
+        operation_ids.record(py, &operation_id, &route.handler.execution.func);
         let operation = build_operation(
             py,
             &route,
+            &operation_id,
             schemas,
             security_schemes,
-            operation_ids,
             settings,
             &mut registry,
         )?;
+        declaration_id = Some((entry, operation_id));
         paths
             .entry(strip_path_convertors(&route.path))
             .or_default()
@@ -259,13 +287,14 @@ fn operation_id(
         (None, Some(function)) => custom_operation_id(py, route, &route.handler, function)?,
         _ => None,
     };
-    Ok(route.operation_id.clone().or(custom_id).unwrap_or_else(|| {
-        native_operation_id(
+    match route.operation_id.clone().or(custom_id) {
+        Some(id) => Ok(id),
+        None => Ok(native_operation_id(
             &route.name,
             &strip_path_convertors(&route.path),
-            route.method.as_ref(),
-        )
-    }))
+            &id_method(py, route)?,
+        )),
+    }
 }
 
 /// `Some(strict)` when a dependency of the route is an OAuth2 password form.
@@ -309,16 +338,14 @@ fn success_response(
 fn build_operation(
     py: Python<'_>,
     route: &RouteEntry,
+    operation_id: &str,
     schemas: &mut IndexMap<String, JsonValue>,
     security_schemes: &mut IndexMap<String, JsonValue>,
-    operation_ids: &mut OperationIds,
     settings: PathSettings<'_>,
     registry: &mut SchemaRegistry,
 ) -> PyResult<JsonValue> {
     let handler = route.handler.as_ref();
     let description = endpoint_description(py, None, handler.execution.func.bind(py));
-    let operation_id = operation_id(py, route, settings)?;
-    operation_ids.record(py, &operation_id, &handler.execution.func);
     let security = security_requirements(route, security_schemes);
 
     let all_params = sorted_parameters(handler);
@@ -333,12 +360,10 @@ fn build_operation(
         });
     let parameters = operation_parameters(py, &all_params, registry);
     let body_params = handler.payload.flat_body_params();
-    let request_body =
-        build_request_body(py, route, &body_params, &operation_id, schemas, registry).or_else(
-            || password_form.map(|strict| password_form_body(&operation_id, strict, schemas)),
-        );
+    let request_body = build_request_body(py, route, &body_params, operation_id, schemas, registry)
+        .or_else(|| password_form.map(|strict| password_form_body(operation_id, strict, schemas)));
     let response_class = ResponseClass::of(py, handler.response.response_class.as_ref());
-    let success = success_response(py, route, &response_class, &operation_id, registry);
+    let success = success_response(py, route, &response_class, operation_id, registry);
     let callbacks = operation_callbacks(
         py,
         route,
@@ -357,7 +382,7 @@ fn build_operation(
             .clone()
             .filter(|text| !text.is_empty())
             .or(description),
-        operation_id: Some(operation_id.clone()),
+        operation_id: Some(operation_id.to_owned()),
         tags: (!route.tags.is_empty()).then(|| route.tags.clone()),
         deprecated: route.deprecated,
         parameters,
@@ -379,7 +404,7 @@ fn build_operation(
                 .media_type
                 .as_deref()
                 .unwrap_or("application/json"),
-            &operation_id,
+            operation_id,
             registry,
         )
         && let Some(op_obj) = operation_val.as_object_mut()
@@ -399,21 +424,6 @@ fn build_operation(
         deep_merge_json(&mut operation_val, extra.clone());
     }
     Ok(operation_val)
-}
-
-/// The `callbacks` object of a route's `callbacks` argument.
-pub fn parse_callbacks_to_json(
-    py: Python<'_>,
-    callbacks: &Bound<'_, PyAny>,
-    collect: RouteCollector,
-) -> PyResult<Option<JsonValue>> {
-    callbacks_document(
-        py,
-        callbacks,
-        collect,
-        &mut IndexMap::new(),
-        &mut |routes, schemas| callback_paths(py, routes, collect, schemas),
-    )
 }
 
 /// The paths of callback routes. Like FastAPI, the security schemes of callbacks are not documented.

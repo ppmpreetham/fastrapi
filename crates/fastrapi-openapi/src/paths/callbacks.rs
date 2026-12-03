@@ -3,9 +3,9 @@
 //! callback routes, as a callback route is documented like any other route.
 
 use super::RouteCollector;
-use crate::document::{PathItem, deep_merge_json};
+use crate::document::PathItem;
 use crate::responses::VALIDATION_ERROR_SCHEMAS;
-use fastrapi_routing::route::RouteEntry;
+use fastrapi_routing::route::{RouteEntry, merge_callbacks};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -29,7 +29,8 @@ impl<F> PathBuilder for F where
 {
 }
 
-/// The `callbacks` of an operation: the callbacks of the routers and then the callbacks of the route.
+/// The `callbacks` of an operation: the callback routes of its includes first, then its own,
+/// as FastAPI joins them.
 pub(super) fn operation_callbacks(
     py: Python<'_>,
     route: &RouteEntry,
@@ -37,38 +38,34 @@ pub(super) fn operation_callbacks(
     schemas: &mut IndexMap<String, JsonValue>,
     paths: &mut impl PathBuilder,
 ) -> PyResult<Option<JsonValue>> {
-    let own_callbacks = match &route.callback_routes {
-        Some(callbacks) => {
-            let mut callback_schemas = IndexMap::new();
-            let document = callbacks_document(
-                py,
-                callbacks.bind(py),
-                collect,
-                &mut callback_schemas,
-                paths,
-            )?;
-            // Like FastAPI, a callback's own 422 adds no components.
-            for (name, schema) in callback_schemas
-                .into_iter()
-                .filter(|(name, _)| !VALIDATION_ERROR_SCHEMAS.contains(&name.as_str()))
-            {
-                schemas.entry(name).or_insert(schema);
-            }
-            document
-        }
-        None => None,
+    let Some(callbacks) = merge_callbacks(
+        py,
+        route.include_callbacks.as_ref(),
+        route.callback_routes.as_ref(),
+    )?
+    else {
+        return Ok(None);
     };
-    Ok(match (route.callbacks.clone(), own_callbacks) {
-        (Some(mut inherited), Some(own)) => {
-            deep_merge_json(&mut inherited, own);
-            Some(inherited)
-        }
-        (inherited, own) => inherited.or(own),
-    })
+    let mut callback_schemas = IndexMap::new();
+    let document = callbacks_document(
+        py,
+        callbacks.bind(py),
+        collect,
+        &mut callback_schemas,
+        paths,
+    )?;
+    // Like FastAPI, a callback's own 422 adds no components.
+    for (name, schema) in callback_schemas
+        .into_iter()
+        .filter(|(name, _)| !VALIDATION_ERROR_SCHEMAS.contains(&name.as_str()))
+    {
+        schemas.entry(name).or_insert(schema);
+    }
+    Ok(document)
 }
 
 /// The `callbacks` object of an operation. The schemas of the callback models go into `schemas`.
-pub(super) fn callbacks_document(
+fn callbacks_document(
     py: Python<'_>,
     callbacks_bound: &Bound<'_, PyAny>,
     collect: RouteCollector,

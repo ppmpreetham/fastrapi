@@ -10,6 +10,7 @@ use fastrapi_http::response::classes::PyJSONResponse;
 use fastrapi_http::response::classes::PyPlainTextResponse;
 use fastrapi_http::response::sse::PyEventSourceResponse;
 use fastrapi_http::response::sse::PyServerSentEvent;
+use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::TYPING;
 use fastrapi_routing::params::params_module;
 use fastrapi_routing::route::RouteHandler;
@@ -24,6 +25,12 @@ use simd_json::owned::Value as JsonValue;
 
 const JSON_MEDIA_TYPE: &str = "application/json";
 
+cached_py_import!(
+    STARLETTE_JSON_RESPONSE,
+    "starlette.responses",
+    "JSONResponse"
+);
+
 /// The components that FastAPI's 422 response refers to.
 pub(crate) const VALIDATION_ERROR_SCHEMAS: [&str; 2] = ["HTTPValidationError", "ValidationError"];
 
@@ -34,7 +41,8 @@ const VALIDATION_ERROR_COVERED_BY: [&str; 3] = ["422", "4XX", "default"];
 pub(crate) struct ResponseClass {
     /// The class's `media_type`. Without one, the success response has no content.
     pub(crate) media_type: Option<String>,
-    /// A `JSONResponse` subclass documents the response model, other classes a string.
+    /// A `JSONResponse` subclass, of fastrapi or Starlette, documents the response model,
+    /// other classes a string.
     json: bool,
     /// The default of the class's `status_code` argument, used when the route sets none.
     pub(crate) status: u16,
@@ -51,7 +59,7 @@ impl ResponseClass {
         };
         Self {
             media_type: class_media_type(class),
-            json: is_subclass::<PyJSONResponse>(class),
+            json: is_subclass::<PyJSONResponse>(class) || is_starlette_json(class),
             status: default_status(class).unwrap_or(200),
         }
     }
@@ -101,10 +109,22 @@ fn default_status(class: &Bound<'_, PyAny>) -> Option<u16> {
         .ok()
 }
 
+/// Like FastAPI, which checks Starlette's `JSONResponse`, its subclasses are JSON classes too.
+fn is_starlette_json(class: &Bound<'_, PyAny>) -> bool {
+    STARLETTE_JSON_RESPONSE
+        .get(class.py())
+        .is_ok_and(|json| inherits(class, json))
+}
+
 fn is_subclass<T: PyTypeInfo>(class: &Bound<'_, PyAny>) -> bool {
+    inherits(class, &T::type_object(class.py()))
+}
+
+/// `class` is a class that is `base` or a subclass of it.
+fn inherits(class: &Bound<'_, PyAny>, base: &Bound<'_, PyAny>) -> bool {
     class
         .cast::<PyType>()
-        .is_ok_and(|class| class.is_subclass_of::<T>().unwrap_or(false))
+        .is_ok_and(|class| class.is_subclass(base).unwrap_or(false))
 }
 
 #[derive(Clone, Copy)]
