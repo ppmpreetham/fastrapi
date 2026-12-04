@@ -89,6 +89,7 @@ fn param_model(spec: &Bound<'_, PyAny>) -> PyResult<Option<Arc<ParamModel>>> {
                 lookup: key.getattr(intern!(py, "lookup"))?.extract()?,
                 alias: PyString::intern(py, key.getattr(intern!(py, "alias"))?.extract()?).unbind(),
                 sequence: key.getattr(intern!(py, "sequence"))?.extract()?,
+                primary: key.getattr(intern!(py, "primary"))?.extract()?,
             })
         })
         .collect::<PyResult<Box<[ModelKey]>>>()?;

@@ -29,6 +29,8 @@ pub struct ModelKey {
     pub lookup: String,
     pub alias: Py<PyString>,
     pub sequence: bool,
+    /// The first key of its field, which names the field in `OpenAPI`.
+    pub primary: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

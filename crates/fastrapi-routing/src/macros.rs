@@ -170,7 +170,7 @@ macro_rules! http_challenge {
 }
 
 /// Adds the pydantic-like methods of FastAPI's credential models to a credential class with two string fields:
-/// `model_dump`, `model_dump_json`, `model_validate`, and `model_copy`.
+/// `model_dump`, `model_dump_json`, `model_validate`, `model_copy`, and `__iter__`.
 macro_rules! credentials_model {
     ($ty:ident, $first:ident, $second:ident) => {
         impl $ty {
@@ -216,6 +216,18 @@ macro_rules! credentials_model {
 
             fn model_copy(&self) -> Self {
                 self.clone()
+            }
+
+            fn __repr__(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<String> {
+                $crate::security::credentials::credentials_repr(py, stringify!($ty), self.fields())
+            }
+
+            /// gives the `(name, value)` pairs like a pydantic model, so `dict()` and `jsonable_encoder` work.
+            fn __iter__<'py>(
+                &self,
+                py: pyo3::Python<'py>,
+            ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyIterator>> {
+                pyo3::types::PyTuple::new(py, self.fields())?.try_iter()
             }
         }
     };

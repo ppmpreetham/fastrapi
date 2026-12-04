@@ -314,14 +314,19 @@ def is_type_sequence(annotation: Any, types: tuple) -> bool:
     return is_sequence(annotation) and all(is_type(arg, types) for arg in get_args(annotation))
 
 
-def param_model(field_info: FieldInfo) -> type[BaseModel] | None:
+def model_type(field_info: FieldInfo) -> type[BaseModel] | None:
+    """The model of the annotation, also when it is `Json`: FastAPI's `_get_model_type`."""
     annotation = field_info.annotation
     unwraps = isinstance(field_info, Param) or (isinstance(field_info, Form) and not field_info.embed)
     if unwraps and _is_union(get_origin(annotation)):
         args = get_args(annotation)
         if len(args) == 2 and NoneType in args:
             annotation = next(arg for arg in args if arg is not NoneType)
-    return annotation if lenient_issubclass(annotation, BaseModel) and not _is_json(field_info) else None
+    return annotation if lenient_issubclass(annotation, BaseModel) else None
+
+
+def param_model(field_info: FieldInfo) -> type[BaseModel] | None:
+    return None if _is_json(field_info) else model_type(field_info)
 
 
 def form_union_models(field_info: FieldInfo) -> list[type[BaseModel]]:
@@ -540,12 +545,14 @@ def constraints(field_info: FieldInfo) -> dict[str, Any]:
 
 
 class ModelKey:
-    __slots__ = ("lookup", "alias", "sequence")
+    __slots__ = ("lookup", "alias", "sequence", "primary")
 
-    def __init__(self, lookup: str, alias: str, info: FieldInfo) -> None:
+    def __init__(self, lookup: str, alias: str, info: FieldInfo, primary: bool) -> None:
         self.lookup = lookup
         self.alias = alias
         self.sequence = is_sequence(info.annotation) and not _is_json(info)
+        # the first key of its field, which names the field in OpenAPI.
+        self.primary = primary
 
 
 class FieldSpec:
@@ -586,13 +593,15 @@ class FieldSpec:
 
 def _model_keys(model: type[BaseModel], source: str, convert_underscores: bool) -> list[ModelKey]:
     return [
-        ModelKey(lookup, alias, info)
+        ModelKey(lookup, alias, info, index == 0)
         for name, info in model.model_fields.items()
-        for alias, lookup in param_aliases(
-            info,
-            name,
-            model.model_config,
-            source == "header" and getattr(info, "convert_underscores", convert_underscores),
+        for index, (alias, lookup) in enumerate(
+            param_aliases(
+                info,
+                name,
+                model.model_config,
+                source == "header" and getattr(info, "convert_underscores", convert_underscores),
+            )
         )
     ]
 
@@ -661,6 +670,11 @@ def analyze(
                 field_info.default = value
             else:
                 field_info.default = RequiredParam
+    if _is_depends(value):
+        assert field_info is None, (
+            "Cannot specify a FastAPI annotation in `Annotated` and `Depends` as a"
+            f" default value together for {param_name!r}"
+        )
     if isinstance(value, FieldInfo):
         assert field_info is None, (
             "Cannot specify FastAPI annotations in `Annotated` and default value"
@@ -700,7 +714,7 @@ def analyze(
         assert (
             is_scalar(field_info.annotation, upload)
             or is_scalar_sequence(field_info.annotation, upload)
-            or param_model(field_info) is not None
+            or model_type(field_info) is not None
         ), f"Query parameter {param_name!r} must be one of the supported types"
     spec = FieldSpec()
     spec.name = param_name

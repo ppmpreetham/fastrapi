@@ -13,6 +13,7 @@ use fastrapi_http::exceptions::PyDependencyScopeError;
 use fastrapi_http::response::classes::PyResponse;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::ArgName;
+use fastrapi_pyutil::imports::STARLETTE_RESPONSE;
 use pyo3::exceptions::PyAssertionError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -21,7 +22,6 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-cached_py_import!(STARLETTE_RESPONSE, "starlette.responses", "Response");
 cached_py_import!(TYPING_ANY, "typing", "Any");
 
 struct ParserKeys<'py> {
@@ -460,8 +460,12 @@ fn dependency_marker<'py>(
     let Ok(default) = param_obj.getattr(keys.default) else {
         return Ok(None);
     };
-    let annotated = params::find_annotated_dependency_marker(param_obj);
-    if annotated.is_some() && params::is_dependency_marker(&default) {
+    let annotated = params::find_annotated_fastapi_marker(param_obj);
+    // a parameter marker in `Annotated` with a `Depends` default is a parameter: its checks run in `analyze`.
+    if let Some(annotated) = &annotated
+        && params::is_dependency_marker(annotated)
+        && params::is_dependency_marker(&default)
+    {
         return Err(PyAssertionError::new_err(format!(
             "Cannot specify `Depends` in `Annotated` and default value together for {}",
             param_name.repr()?

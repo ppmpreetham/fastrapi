@@ -175,21 +175,21 @@ impl PyServerSentEvent {
         comment: Option<String>,
         _given: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        if data.is_some() && raw_data.is_some() {
+        // like pydantic, the field checks run in field order before the model check.
+        check_single_line(event.as_deref(), "event")?;
+        if id.as_deref().is_some_and(|value| value.contains('\0')) {
             return Err(PyValueError::new_err(
-                "data and raw_data are mutually exclusive",
+                "SSE 'id' must not contain null characters",
             ));
         }
-        if event.as_deref().is_some_and(single_line_invalid)
-            || id.as_deref().is_some_and(single_line_invalid)
-            || id.as_deref().is_some_and(|value| value.contains('\0'))
-        {
-            return Err(PyValueError::new_err(
-                "event and id must be valid single-line values",
-            ));
-        }
+        check_single_line(id.as_deref(), "id")?;
         if retry.is_some_and(|value| value < 0) {
             return Err(PyValueError::new_err("retry must be non-negative"));
+        }
+        if data.is_some() && raw_data.is_some() {
+            return Err(PyValueError::new_err(
+                "Cannot set both 'data' and 'raw_data' on the same ServerSentEvent. Use 'data' for JSON-serialized payloads or 'raw_data' for pre-formatted strings.",
+            ));
         }
         let fields_set = [
             data.is_some(),
@@ -416,8 +416,13 @@ fn sse_lines(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn single_line_invalid(value: &str) -> bool {
-    value.contains('\r') || value.contains('\n')
+fn check_single_line(value: Option<&str>, field: &str) -> PyResult<()> {
+    match value {
+        Some(value) if value.contains(['\r', '\n']) => Err(PyValueError::new_err(format!(
+            "SSE '{field}' must be a single line"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 cached_py_import!(pub(crate) JSONABLE_ENCODER, "fastrapi.encoders", "jsonable_encoder");

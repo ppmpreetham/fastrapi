@@ -22,5 +22,5 @@ pub use parsed::{
 };
 pub(crate) use utils::{assert_no_field_info, is_dependency_marker};
 pub use utils::{
-    find_annotated_dependency_marker, injected_source, is_inspect_empty, list_element_annotation,
+    find_annotated_fastapi_marker, injected_source, is_inspect_empty, list_element_annotation,
 };

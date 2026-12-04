@@ -96,9 +96,9 @@ pub(crate) fn is_dependency_marker(marker: &Bound<'_, PyAny>) -> bool {
             && marker.hasattr(intern!(py, "use_cache")).unwrap_or(false))
 }
 
-/// The `Depends` that wins in `Annotated`: like FastAPI, the last of its `Depends`, `Param` and `Body` markers.
+/// The marker that wins in `Annotated`: like FastAPI, the last of its `Depends`, `Param` and `Body` markers.
 #[must_use]
-pub fn find_annotated_dependency_marker<'py>(
+pub fn find_annotated_fastapi_marker<'py>(
     param_obj: &Bound<'py, PyAny>,
 ) -> Option<Bound<'py, PyAny>> {
     let py = param_obj.py();
@@ -113,13 +113,12 @@ pub fn find_annotated_dependency_marker<'py>(
         [params.getattr("Param").ok()?, params.getattr("Body").ok()?],
     )
     .ok()?;
-    let winner = metadata
+    metadata
         .try_iter()
         .ok()?
         .flatten()
         .filter(|item| {
             is_dependency_marker(item) || item.is_instance(&field_markers).unwrap_or(false)
         })
-        .last()?;
-    is_dependency_marker(&winner).then_some(winner)
+        .last()
 }
