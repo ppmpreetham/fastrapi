@@ -759,6 +759,8 @@ pub fn plain_server_error() -> Response {
         .into_response()
 }
 
+/// The 500 response of an unhandled error. With `debug`, it is the plain text traceback of
+/// Starlette's `ServerErrorMiddleware`; the debug layer changes it to the HTML page.
 #[must_use]
 pub fn server_error_response(py: Python<'_>, err: &PyErr, server: Option<EventLoop>) -> Response {
     let traceback = is_debug(server)

@@ -21,7 +21,8 @@ pub struct PyFormData {
 }
 
 impl PyFormData {
-    pub(crate) fn from_pairs(py: Python<'_>, items: Vec<(String, Py<PyAny>)>) -> PyResult<Self> {
+    /// A form of the `(key, value)` pairs, in this order.
+    pub fn from_pairs(py: Python<'_>, items: Vec<(String, Py<PyAny>)>) -> PyResult<Self> {
         let dict = PyDict::new(py);
         for (key, value) in &items {
             dict.set_item(key, value)?;

@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub mod asgi;
 pub mod call_next;
 pub mod cors;
+pub mod debug;
 pub mod gzip;
 pub mod httpsredirect;
 mod python;

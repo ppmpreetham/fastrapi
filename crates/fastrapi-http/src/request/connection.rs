@@ -9,7 +9,7 @@ use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::{SIMPLE_COOKIE, STARLETTE_HEADERS, STARLETTE_STATE, TYPES};
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyGenericAlias, PySequence, PyString, PyTuple, PyType};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyGenericAlias, PySequence, PyTuple, PyType};
 use pyo3::{Py, intern};
 use std::net::SocketAddr;
 use std::str::from_utf8;
@@ -36,32 +36,6 @@ cached_py_import!(STARLETTE_REQUEST, "starlette.requests", "Request");
 pub struct PyClientInfo {
     pub host: String,
     pub port: u16,
-}
-
-#[pyclass(name = "AppInfo", module = "fastrapi.request", skip_from_py_object)]
-#[derive(Clone)]
-pub struct PyAppInfo {
-    pub scope: Py<PyAny>,
-}
-
-#[pymethods]
-impl PyAppInfo {
-    #[new]
-    const fn new(scope: Py<PyAny>) -> Self {
-        Self { scope }
-    }
-
-    #[getter]
-    fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
-        if !scope.contains("state")? {
-            let namespace = TYPES
-                .get(py)?
-                .call_method0(intern!(py, "SimpleNamespace"))?;
-            scope.set_item(intern!(py, "state"), namespace)?;
-        }
-        Ok(scope.get_item(intern!(py, "state"))?.into())
-    }
 }
 
 /// A base class for incoming HTTP connections, that is used to provide
@@ -138,15 +112,6 @@ impl PyHTTPConnection {
     /// The `content-type` header of the request, which tells how its form is encoded.
     pub(crate) fn content_type(&self, py: Python<'_>) -> String {
         content_type_of(py, self.scope.bind(py))
-    }
-
-    /// The text of the scope key `key`, or an empty text when the scope has no such text.
-    pub(crate) fn scope_text(&self, py: Python<'_>, key: &Bound<'_, PyString>) -> String {
-        self.scope
-            .bind(py)
-            .get_item(key)
-            .and_then(|value| value.extract())
-            .unwrap_or_default()
     }
 
     /// A Starlette `Request` on the scope of this connection. It reads from `receive`, or from
@@ -240,17 +205,8 @@ impl PyHTTPConnection {
     }
 
     #[getter]
-    pub fn app(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
-        if let Ok(app) = scope.get_item(intern!(py, "app"))
-            && !app.is_none()
-        {
-            return Ok(app.into());
-        }
-        Ok(PyAppInfo::new(self.scope.clone_ref(py))
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+    pub fn app<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.scope.bind(py).get_item(intern!(py, "app"))
     }
 
     #[getter]
@@ -454,7 +410,7 @@ impl PyHTTPConnection {
         Ok(scope.get_item(intern!(py, "state"))?.into())
     }
 
-    #[pyo3(signature = (name, **path_params))]
+    #[pyo3(signature = (name, /, **path_params))]
     pub fn url_for(
         &self,
         py: Python<'_>,
@@ -547,18 +503,6 @@ impl PyHTTPConnection {
     fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let scope = self.scope.bind(py);
         Ok(scope.call_method0(intern!(py, "items"))?.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> String {
-        let type_str = self.scope_text(py, intern!(py, "type"));
-        let path_str = self.scope_text(py, intern!(py, "path"));
-        let method_str = self.scope_text(py, intern!(py, "method"));
-
-        if method_str.is_empty() {
-            format!("HTTPConnection(type={type_str:?}, path={path_str:?})")
-        } else {
-            format!("HTTPConnection(type={type_str:?}, method={method_str:?}, path={path_str:?})")
-        }
     }
 
     const fn __bool__(&self) -> bool {

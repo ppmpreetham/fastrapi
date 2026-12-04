@@ -1,12 +1,13 @@
 //! This module contains the `StaticFiles` class.
 //! The class sends files from a directory or from Python packages.
-//! Some methods send the call to the starlette `StaticFiles` class.
+//! The methods are the starlette `StaticFiles` methods, which read the attributes that
+//! `__init__` sets on the instance.
 
+use fastrapi_pyutil::arguments::ensure_positional_count;
 use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString, PyTuple};
 use std::path::{Path, PathBuf};
 
@@ -16,80 +17,49 @@ cached_py_import!(
     "StaticFiles"
 );
 
-#[pyclass(frozen, subclass, name = "StaticFiles", from_py_object, eq)]
-pub struct PyStaticFiles {
-    #[pyo3(get)]
-    pub directory: Option<String>,
-    #[pyo3(get)]
+/// The `StaticFiles` class. Like Starlette's, the instance keeps its settings in the attributes
+/// that `__init__` sets, and the native file server reads them when the server starts.
+#[pyclass(frozen, subclass, dict, name = "StaticFiles")]
+pub struct PyStaticFiles;
+
+/// The settings of a native static file mount, read from a `StaticFiles` instance.
+pub struct StaticSettings {
     pub directories: Vec<String>,
-    #[pyo3(get)]
     pub html: bool,
-    #[pyo3(get)]
-    pub check_dir: bool,
-    #[pyo3(get)]
     pub follow_symlink: bool,
-    /// The Starlette `StaticFiles` the methods are sent to, built on first use.
-    delegate: PyOnceLock<Py<PyAny>>,
 }
-
-impl Clone for PyStaticFiles {
-    fn clone(&self) -> Self {
-        Self {
-            directory: self.directory.clone(),
-            directories: self.directories.clone(),
-            html: self.html,
-            check_dir: self.check_dir,
-            follow_symlink: self.follow_symlink,
-            delegate: PyOnceLock::new(),
-        }
-    }
-}
-
-impl PartialEq for PyStaticFiles {
-    fn eq(&self, other: &Self) -> bool {
-        self.directory == other.directory
-            && self.directories == other.directories
-            && self.html == other.html
-            && self.check_dir == other.check_dir
-            && self.follow_symlink == other.follow_symlink
-    }
-}
-
-impl Eq for PyStaticFiles {}
 
 impl PyStaticFiles {
-    fn delegate<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
-        self.delegate
-            .get_or_try_init(py, || {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item(intern!(py, "directory"), &self.directory)?;
-                kwargs.set_item(intern!(py, "html"), self.html)?;
-                kwargs.set_item(intern!(py, "check_dir"), self.check_dir)?;
-                kwargs.set_item(intern!(py, "follow_symlink"), self.follow_symlink)?;
-                let delegate = STARLETTE_STATIC_FILES.get(py)?.call((), Some(&kwargs))?;
-                delegate.setattr(intern!(py, "all_directories"), &self.directories)?;
-                Ok(delegate.unbind())
-            })
-            .map(|delegate| delegate.bind(py))
+    /// Reads the settings from the instance attributes, so that the changes made to them before
+    /// the server starts are used. A later change has no effect. It gives `None` for an instance
+    /// without a directory, which then runs Starlette's code.
+    pub fn settings(slf: &Bound<'_, Self>) -> PyResult<Option<StaticSettings>> {
+        let py = slf.py();
+        if slf.getattr(intern!(py, "directory"))?.is_none() {
+            return Ok(None);
+        }
+        let directories = slf
+            .getattr(intern!(py, "all_directories"))?
+            .extract::<Vec<PathBuf>>()?
+            .into_iter()
+            .map(|directory| directory.to_string_lossy().into_owned())
+            .collect();
+        Ok(Some(StaticSettings {
+            directories,
+            html: slf.getattr(intern!(py, "html"))?.is_truthy()?,
+            follow_symlink: slf.getattr(intern!(py, "follow_symlink"))?.is_truthy()?,
+        }))
     }
 }
 
-/// Runs Starlette's `StaticFiles` method `name`: on the delegate for a `StaticFiles`, and on
-/// the instance itself for a subclass, so that the methods it overrides are called.
+/// Runs Starlette's `StaticFiles` method `name` on the instance, so that the methods a
+/// subclass overrides are called.
 fn call_starlette<'py>(
     slf: &Bound<'py, PyStaticFiles>,
     name: &Bound<'py, PyString>,
     args: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = slf.py();
-    if slf.is_exact_instance_of::<PyStaticFiles>() {
-        return slf.get().delegate(py)?.call_method1(name, args);
-    }
-    // like Starlette's `__init__`, the instance gets the attributes that its methods read.
-    if !slf.hasattr(intern!(py, "all_directories"))? {
-        slf.setattr(intern!(py, "all_directories"), &slf.get().directories)?;
-        slf.setattr(intern!(py, "config_checked"), false)?;
-    }
     STARLETTE_STATIC_FILES
         .get(py)?
         .getattr(name)?
@@ -99,34 +69,63 @@ fn call_starlette<'py>(
 
 #[pymethods]
 impl PyStaticFiles {
+    // `__new__` takes any arguments, so that `__init__` rejects them with Starlette's message
+    // and a subclass `__init__` can take its own.
     #[new]
-    #[pyo3(signature = (*, directory=None, packages=None, html=false, check_dir=true, follow_symlink=false))]
-    fn new(
+    #[pyo3(
+        signature = (*_args, **_kwargs),
+        text_signature = "(*, directory=None, packages=None, html=False, check_dir=True, follow_symlink=False)"
+    )]
+    const fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
+        Self
+    }
+
+    /// Like Starlette's `__init__`, sets the attributes that the methods read.
+    #[pyo3(signature = (*args, directory=None, packages=None, html=None, check_dir=None, follow_symlink=None))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        args: &Bound<'_, PyTuple>,
         directory: Option<PathBuf>,
-        packages: Option<Py<PyAny>>,
-        html: bool,
-        check_dir: bool,
-        follow_symlink: bool,
-    ) -> PyResult<Self> {
+        packages: Option<Bound<'_, PyAny>>,
+        html: Option<bool>,
+        check_dir: Option<bool>,
+        follow_symlink: Option<bool>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let keywords = [
+            directory.is_some(),
+            packages.is_some(),
+            html.is_some(),
+            check_dir.is_some(),
+            follow_symlink.is_some(),
+        ]
+        .into_iter()
+        .filter(|given| *given)
+        .count();
+        ensure_positional_count("StaticFiles.__init__", (1, 1), 1 + args.len(), keywords)?;
         // like Starlette, the directory is any `os.PathLike` or `str`, and it is optional.
         let directory = directory.map(|directory| directory.to_string_lossy().into_owned());
-        let directories = resolve_directories(directory.clone(), packages)?;
-        if check_dir
-            && let Some(directory) = &directory
-            && !Path::new(directory).is_dir()
+        slf.setattr(intern!(py, "directory"), &directory)?;
+        slf.setattr(intern!(py, "packages"), &packages)?;
+        slf.setattr(
+            intern!(py, "all_directories"),
+            slf.call_method1(intern!(py, "get_directories"), (&directory, packages))?,
+        )?;
+        slf.setattr(intern!(py, "html"), html.unwrap_or_default())?;
+        slf.setattr(intern!(py, "config_checked"), false)?;
+        slf.setattr(
+            intern!(py, "follow_symlink"),
+            follow_symlink.unwrap_or_default(),
+        )?;
+        if check_dir.unwrap_or(true)
+            && let Some(directory) = directory
+            && !Path::new(&directory).is_dir()
         {
             return Err(PyRuntimeError::new_err(format!(
                 "Directory '{directory}' does not exist"
             )));
         }
-        Ok(Self {
-            directory,
-            directories,
-            html,
-            check_dir,
-            follow_symlink,
-            delegate: PyOnceLock::new(),
-        })
+        Ok(())
     }
 
     fn __call__<'py>(

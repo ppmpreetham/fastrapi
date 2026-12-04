@@ -57,6 +57,11 @@ cached_py_import!(
     "starlette.middleware.sessions",
     "SessionMiddleware"
 );
+cached_py_import!(
+    STARLETTE_BASE_HTTP,
+    "starlette.middleware.base",
+    "BaseHTTPMiddleware"
+);
 
 /// The configuration of a built-in middleware: its class is called with the keyword arguments.
 fn configured<'py, T>(kwargs: &Bound<'py, PyDict>) -> PyResult<T>
@@ -124,7 +129,7 @@ impl DeclaredLayer {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MiddlewareContainer {
     pub order: Vec<DeclaredLayer>,
 }
@@ -138,6 +143,8 @@ impl MiddlewareContainer {
     ) -> PyResult<()> {
         let layer = if let Some(layer) = DeclaredLayer::native(class, kwargs)? {
             layer
+        } else if let Some(dispatch) = http_dispatch(class, args, kwargs)? {
+            DeclaredLayer::Decorator(Arc::new(PyMiddleware::new(class.py(), dispatch.unbind())))
         } else {
             let middleware = PyMiddleware::from_custom(class.py(), class, args, Some(kwargs))?;
             tracing::info!("Enabled custom {:?} middleware", middleware.kind);
@@ -146,32 +153,22 @@ impl MiddlewareContainer {
         self.order.push(layer);
         Ok(())
     }
+}
 
-    /// The Python objects of the Python middleware that only this container refers to.
-    /// The garbage collector reads them to find the reference cycles through an app. A
-    /// middleware that a copy or a built server shares is left out, so the collector does
-    /// not count its one reference more than once.
-    pub fn owned_python_objects(&self) -> impl Iterator<Item = &Py<PyAny>> {
-        self.order
-            .iter()
-            .filter_map(|layer| match layer {
-                DeclaredLayer::Custom(middleware) | DeclaredLayer::Decorator(middleware)
-                    if Arc::strong_count(middleware) == 1 =>
-                {
-                    Some(middleware)
-                }
-                _ => None,
-            })
-            .flat_map(|middleware| {
-                [
-                    Some(&middleware.func),
-                    Some(middleware.init_args.as_any()),
-                    middleware.init_kwargs.as_ref().map(Py::as_any),
-                ]
-                .into_iter()
-                .flatten()
-            })
+/// The `dispatch` function of `Middleware(BaseHTTPMiddleware, dispatch=f)`, which FastAPI's
+/// `middleware("http")` decorator adds. fastrapi runs it natively, as the decorator.
+fn http_dispatch<'py>(
+    class: &Bound<'py, PyAny>,
+    args: &Bound<'py, PyTuple>,
+    kwargs: &Bound<'py, PyDict>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = class.py();
+    if !class.is(STARLETTE_BASE_HTTP.get(py)?) || !args.is_empty() || kwargs.len() != 1 {
+        return Ok(None);
     }
+    Ok(kwargs
+        .get_item(intern!(py, "dispatch"))?
+        .filter(|dispatch| !dispatch.is_none()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -5,6 +5,7 @@ use super::data::PyFormData;
 use super::upload_file::PyUploadFile;
 use bytes::Bytes;
 use fastrapi_runtime::py_bridge;
+use futures_util::FutureExt;
 use futures_util::stream::once;
 use multer::Multipart;
 use pyo3::Py;
@@ -47,6 +48,13 @@ impl Default for FormLimits {
 }
 
 impl FormLimits {
+    /// No limits, for a body that the server already read and checked.
+    const NONE: Self = Self {
+        files: f64::INFINITY,
+        fields: f64::INFINITY,
+        part_size: usize::MAX,
+    };
+
     fn count(limit: f64, count: &mut usize, kind: &str) -> Result<(), String> {
         *count += 1;
         if *count as f64 > limit {
@@ -89,6 +97,19 @@ pub(crate) async fn parse_form(
         return parse_urlencoded(&raw, limits);
     }
     Ok(Vec::new())
+}
+
+/// The `FormData` of a form body that the server already read, with the fields in request order.
+/// It is for rare paths only, such as the body of a validation error. It gives `None` when the body does not parse.
+pub fn read_form_data(
+    py: Python<'_>,
+    content_type: &str,
+    raw: Bytes,
+) -> PyResult<Option<Py<PyAny>>> {
+    let Some(Ok(entries)) = parse_form(content_type, raw, FormLimits::NONE).now_or_never() else {
+        return Ok(None);
+    };
+    to_form_data(py, entries).map(Some)
 }
 
 /// Only the media type is case-insensitive: the boundary keeps its case.

@@ -465,12 +465,4 @@ impl PyRequest {
                 .starlette_request(py, None, &self_.borrow().send)?;
         starlette.call_method1(intern!(py, "send_push_promise"), (path,))
     }
-
-    fn __repr__(self_: &Bound<'_, Self>) -> String {
-        let py = self_.py();
-        let conn = self_.as_super().borrow();
-        let method = conn.scope_text(py, intern!(py, "method"));
-        let path = conn.scope_text(py, intern!(py, "path"));
-        format!("Request(method={method:?}, path={path:?})")
-    }
 }
