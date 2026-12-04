@@ -11,7 +11,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use simd_json::json;
 use simd_json::owned::{Object, Value as JsonValue};
-use simd_json::prelude::ValueAsMutObject;
 use simd_json::serde::to_owned_value;
 use std::slice::from_ref;
 
@@ -114,12 +113,8 @@ fn insert_listed_callback(
             let value = path_item_json(&path_item);
             if is_router {
                 callbacks_map.insert(path, value);
-            } else if let Some(named) = callbacks_map
-                .get_mut(entry.name.as_str())
-                .and_then(JsonValue::as_object_mut)
-            {
-                named.insert(path, value);
             } else {
+                // like FastAPI, a later callback with the same name replaces the earlier one.
                 let mut named = Object::new();
                 named.insert(path, value);
                 callbacks_map.insert(entry.name.clone(), JsonValue::Object(Box::new(named)));

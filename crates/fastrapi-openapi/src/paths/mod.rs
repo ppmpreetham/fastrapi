@@ -406,7 +406,7 @@ fn build_operation(
                 .unwrap_or("application/json"),
             operation_id,
             registry,
-        )
+        )?
         && let Some(op_obj) = operation_val.as_object_mut()
         && let Some(op_resp) = op_obj.get_mut("responses")
     {

@@ -50,7 +50,8 @@ struct Field {
     mode: &'static str,
     title: Option<String>,
     title_rule: TitleRule,
-    default: Option<JsonValue>,
+    /// keys that pydantic sets on the schema of a model field, such as `description` and `default`.
+    updates: Object,
     form_aliases: Option<SchemaAliases>,
 }
 
@@ -71,25 +72,25 @@ impl SchemaRegistry {
             mode,
             title,
             title_rule: TitleRule::Field,
-            default: None,
+            updates: Object::new(),
             form_aliases: None,
         })
     }
 
-    /// A body field, with its default, titled by `title_rule`.
+    /// A body field, with its schema `updates`, titled by `title_rule`.
     pub(crate) fn body_field(
         &mut self,
         annotation: &Bound<'_, PyAny>,
         title: String,
         title_rule: TitleRule,
-        default: Option<JsonValue>,
+        updates: Object,
     ) -> JsonValue {
         self.push(Field {
             annotation: annotation.clone().unbind(),
             mode: "validation",
             title: Some(title),
             title_rule,
-            default,
+            updates,
             form_aliases: None,
         })
     }
@@ -106,7 +107,7 @@ impl SchemaRegistry {
             mode: "validation",
             title,
             title_rule: TitleRule::Field,
-            default: None,
+            updates: Object::new(),
             form_aliases: aliases.cloned(),
         })
     }
@@ -200,8 +201,8 @@ impl SchemaRegistry {
                 {
                     object.insert("title".to_string(), json!(title.as_str()));
                 }
-                if let Some(default) = &field.default {
-                    object.insert("default".to_string(), default.clone());
+                for (key, value) in &field.updates {
+                    object.insert(key.clone(), value.clone());
                 }
             }
             if let Some(aliases) = &field.form_aliases {

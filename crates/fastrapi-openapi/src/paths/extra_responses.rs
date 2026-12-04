@@ -6,7 +6,7 @@ use crate::schema::schema_title;
 use fastrapi_pyutil::json::py_any_to_json;
 use indexmap::IndexMap;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyInt};
 use simd_json::json;
 use simd_json::owned::{Object, Value as JsonValue};
 use simd_json::prelude::{ValueAsMutObject, ValueAsScalar};
@@ -34,8 +34,9 @@ pub(super) fn combined_responses<'py>(
     }
 }
 
-fn status_text(py: Python<'_>, code: &str) -> Option<String> {
-    let range = match code {
+/// The status text of a `responses` key. Like FastAPI, a key that is not a range must be an integer.
+fn status_text(py: Python<'_>, upper: &str, code: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let range = match upper {
         "1XX" => Some("Information"),
         "2XX" => Some("Success"),
         "3XX" => Some("Redirection"),
@@ -45,17 +46,15 @@ fn status_text(py: Python<'_>, code: &str) -> Option<String> {
         _ => None,
     };
     if let Some(range) = range {
-        return Some(range.to_string());
+        return Ok(Some(range.to_string()));
     }
-    let status = code.parse::<u16>().ok()?;
-    py.import("http.client")
-        .ok()?
-        .getattr("responses")
-        .ok()?
+    let status = py.get_type::<PyInt>().call1((code,))?;
+    Ok(py
+        .import("http.client")?
+        .getattr("responses")?
         .get_item(status)
-        .ok()?
-        .extract::<String>()
         .ok()
+        .and_then(|text| text.extract::<String>().ok()))
 }
 
 pub(super) fn additional_responses(
@@ -65,29 +64,32 @@ pub(super) fn additional_responses(
     media_type: &str,
     unique_id: &str,
     registry: &mut SchemaRegistry,
-) -> Option<JsonValue> {
-    let dict = responses.cast::<PyDict>().ok()?;
+) -> PyResult<Option<JsonValue>> {
+    let Ok(dict) = responses.cast::<PyDict>() else {
+        return Ok(None);
+    };
     let mut merged = Object::new();
     for (code, response) in dict.iter() {
-        let upper = code.str().ok()?.to_string().to_uppercase();
+        let upper = code.str()?.to_string().to_uppercase();
+        let status_text = status_text(py, &upper, &code)?;
         let key = if upper == "DEFAULT" {
             "default".to_string()
         } else {
             upper.clone()
         };
-        let mut processed = json!({});
+        let mut object = Object::new();
         let mut model = None;
         if let Ok(response) = response.cast::<PyDict>() {
             for (name, value) in response.iter() {
-                let name = name.extract::<String>().ok()?;
+                // like the JSON output of FastAPI, a key that is not a string becomes its `str()`.
+                let name = name.str()?.to_string();
                 if name == "model" {
                     model = Some(value).filter(|value| !value.is_none());
-                } else if let Some(object) = processed.as_object_mut() {
+                } else {
                     object.insert(name, py_any_to_json(py, &value));
                 }
             }
         }
-        let object = processed.as_object_mut()?;
         if let Some(model) = model {
             let schema = registry.field(
                 &model,
@@ -115,11 +117,11 @@ pub(super) fn additional_responses(
             let description = existing
                 .get(&key)
                 .map(|response| response.description.clone())
-                .or_else(|| status_text(py, &upper))
+                .or(status_text)
                 .unwrap_or_else(|| "Additional Response".to_string());
             object.insert("description".to_string(), json!(description));
         }
-        merged.insert(key, processed);
+        merged.insert(key, JsonValue::Object(Box::new(object)));
     }
-    Some(JsonValue::Object(Box::new(merged)))
+    Ok(Some(JsonValue::Object(Box::new(merged))))
 }

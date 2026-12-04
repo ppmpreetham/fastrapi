@@ -7,6 +7,8 @@ use crate::document::{MediaType, RequestBody};
 use crate::registry::{SchemaRegistry, TitleRule};
 use crate::schema::schema_title;
 use fastrapi_core::method::HttpMethod;
+use fastrapi_pyutil::cached_py_import;
+use fastrapi_pyutil::imports::PYDANTIC_UNDEFINED_TYPE;
 use fastrapi_pyutil::json::py_any_to_json;
 use fastrapi_routing::params::{ModelPresence, ParamModel, ParsedParameter, embeds_body_fields};
 use fastrapi_routing::route::RouteEntry;
@@ -18,12 +20,14 @@ use simd_json::json;
 use simd_json::owned::{Object, Value as JsonValue};
 use simd_json::prelude::{ValueAsMutObject, ValueAsScalar};
 
+cached_py_import!(TO_JSONABLE_PYTHON, "pydantic_core", "to_jsonable_python");
+
 fn body_field_schema(
     py: Python<'_>,
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
 ) -> JsonValue {
-    field_schema(py, param, registry, TitleRule::Field, None)
+    field_schema(py, param, registry, TitleRule::Field, Object::new())
 }
 
 /// A field of a `Body_*` schema, which FastAPI makes from a pydantic model of the fields.
@@ -32,8 +36,15 @@ fn embedded_field_schema(
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
 ) -> JsonValue {
-    let default = jsonable_default(py, param);
-    field_schema(py, param, registry, TitleRule::ModelField, default)
+    // like pydantic for a model field, the schema gets the description and the default.
+    let mut updates = Object::new();
+    if let Some(description) = &param.description {
+        updates.insert("description".to_owned(), json!(description.as_str()));
+    }
+    if let Some(default) = jsonable_default(py, param) {
+        updates.insert("default".to_owned(), default);
+    }
+    field_schema(py, param, registry, TitleRule::ModelField, updates)
 }
 
 fn field_schema(
@@ -41,7 +52,7 @@ fn field_schema(
     param: &ParsedParameter,
     registry: &mut SchemaRegistry,
     title_rule: TitleRule,
-    default: Option<JsonValue>,
+    updates: Object,
 ) -> JsonValue {
     // like FastAPI, a file field gets its schema from its type too: `bytes` and `UploadFile`
     // are binary strings, and any other type (such as a `NamedTuple`) keeps its own schema.
@@ -61,7 +72,7 @@ fn field_schema(
             .and_then(|marker| annotated_field(marker.bind(py)))
             .unwrap_or_else(|| annotation.bind(py).clone()),
     };
-    registry.body_field(&annotation, title, title_rule, default)
+    registry.body_field(&annotation, title, title_rule, updates)
 }
 
 fn jsonable_default(py: Python<'_>, param: &ParsedParameter) -> Option<JsonValue> {
@@ -70,12 +81,13 @@ fn jsonable_default(py: Python<'_>, param: &ParsedParameter) -> Option<JsonValue
         .as_ref()
         .filter(|_| param.has_default)?
         .bind(py);
-    if default.is_none() {
+    // like pydantic, the schema has no default for a `default_factory`, whose default is undefined.
+    if default.is_none() || PYDANTIC_UNDEFINED_TYPE.is_instance(py, default) {
         return None;
     }
-    let default = py
-        .import(intern!(py, "pydantic_core"))
-        .and_then(|core| core.call_method1(intern!(py, "to_jsonable_python"), (default,)))
+    let default = TO_JSONABLE_PYTHON
+        .get(py)
+        .and_then(|encode| encode.call1((default,)))
         .unwrap_or_else(|_| default.clone());
     Some(py_any_to_json(py, &default))
 }

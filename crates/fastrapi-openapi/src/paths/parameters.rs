@@ -10,12 +10,12 @@ use fastrapi_routing::dependencies::DependencyNode;
 use fastrapi_routing::params::ParsedParameter;
 use fastrapi_routing::params::is_unset;
 use fastrapi_routing::route::RouteHandler;
+use indexmap::IndexMap;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use simd_json::json;
 use simd_json::owned::Value as JsonValue;
-use std::collections::HashSet;
 
 /// The parameters of the endpoint, and then the parameters of its dependencies.
 pub(super) fn request_parameters(handler: &RouteHandler) -> impl Iterator<Item = &ParsedParameter> {
@@ -28,12 +28,9 @@ pub(super) fn request_parameters(handler: &RouteHandler) -> impl Iterator<Item =
     )
 }
 
-/// The parameters of a route without duplicates, in the order path, query, header, cookie, other.
+/// The parameters of a route, in the order path, query, header, cookie, other.
 pub(super) fn sorted_parameters(handler: &RouteHandler) -> Vec<&ParsedParameter> {
-    let mut seen_params = HashSet::new();
-    let mut all_params: Vec<&ParsedParameter> = request_parameters(handler)
-        .filter(|param| seen_params.insert((param.source.clone(), param.external_name.clone())))
-        .collect();
+    let mut all_params: Vec<&ParsedParameter> = request_parameters(handler).collect();
     all_params.sort_by_key(|param| match param.source {
         ParameterSource::Path => 0,
         ParameterSource::Query => 1,
@@ -52,11 +49,22 @@ pub(super) fn operation_parameters(
     params: &[&ParsedParameter],
     registry: &mut SchemaRegistry,
 ) -> Option<Vec<Parameter>> {
-    let parameters: Vec<Parameter> = params
+    // like FastAPI, one parameter for each location and name: the last required one, else the last one.
+    let mut unique: IndexMap<(String, String), Parameter> = IndexMap::new();
+    for parameter in params
         .iter()
         .flat_map(|param| parameter_entries(py, param, registry))
-        .collect();
-    (!parameters.is_empty()).then_some(parameters)
+    {
+        let key = (parameter.location.clone(), parameter.name.clone());
+        if parameter.required == Some(true)
+            || unique
+                .get(&key)
+                .is_none_or(|kept| kept.required != Some(true))
+        {
+            unique.insert(key, parameter);
+        }
+    }
+    (!unique.is_empty()).then(|| unique.into_values().collect())
 }
 
 /// The documented parameters of one parsed parameter: a parameter model gives one for each field.
@@ -136,7 +144,7 @@ fn model_parameters(
     fields
         .values()
         .iter()
-        .zip(model.keys.iter())
+        .zip(model.keys.iter().filter(|key| key.primary))
         .filter_map(|(info, key)| {
             let text = |name| {
                 info.getattr(name)
