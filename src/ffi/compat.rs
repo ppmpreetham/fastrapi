@@ -18,6 +18,10 @@ pub(crate) fn register_security(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = parent.py();
     let base = PyModule::new(py, "base")?;
     let helpers = py_helpers(py)?;
+    helpers.setattr(
+        "HTTPAuthorizationCredentials",
+        parent.getattr("HTTPAuthorizationCredentials")?,
+    )?;
     for name in ["SecurityBase", "APIKeyBase", "HTTPBase"] {
         let class = helpers.getattr(name)?;
         class.setattr("__module__", "fastrapi.security.base")?;

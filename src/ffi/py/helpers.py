@@ -27,6 +27,7 @@ from pydantic.fields import FieldInfo
 from pydantic.main import IncEx
 from pydantic_core import PydanticUndefined, Url
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import HTTPConnection
 
 from fastrapi._compat.shared import annotation_is_pydantic_v1, is_pydantic_v1_model_instance
 from fastrapi._compat.v2 import ModelField
@@ -56,6 +57,14 @@ def install_lazy_attributes(module, sources):
 
 
 try:
+    from pydantic.color import Color
+except ImportError:
+
+    class Color:
+        pass
+
+
+try:
     from pydantic_extra_types.color import Color as PyExtraColor
 except ImportError:
 
@@ -80,6 +89,8 @@ def decimal_encoder(dec_value: Decimal) -> int | float:
 
 ENCODERS_BY_TYPE = {
     bytes: lambda o: o.decode(),
+    Color: str,
+    PyExtraColor: str,
     datetime.date: isoformat,
     datetime.datetime: isoformat,
     datetime.time: isoformat,
@@ -275,9 +286,8 @@ class HTTPBase(SecurityBase):
     def make_not_authenticated_error(self):
         return _not_authenticated(self.make_authenticate_headers())
 
-    async def __call__(self, request):
-        from fastrapi.security import HTTPAuthorizationCredentials
-
+    # the credentials class is native: `register_security` adds it to this module.
+    async def __call__(self, request: HTTPConnection) -> "HTTPAuthorizationCredentials | None":
         scheme, _, credentials = (request.headers.get("Authorization") or "").partition(" ")
         if not (scheme and credentials.strip()):
             if self.auto_error:

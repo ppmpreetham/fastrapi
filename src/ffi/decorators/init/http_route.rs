@@ -19,6 +19,7 @@ use fastrapi_http::status::body_allowed;
 use fastrapi_openapi::paths::endpoint_description;
 use fastrapi_openapi::schema::BARE_BUILTIN_RETURNS;
 use fastrapi_pyutil::call::CallLayout;
+use fastrapi_pyutil::imports::STARLETTE_RESPONSE;
 use fastrapi_pyutil::json::{SerializationHint, json_to_py_object, py_any_to_json};
 use fastrapi_routing::analysis::{
     ParsedRouteMetadata, get_response_type_from_class, parse_route_metadata,
@@ -152,29 +153,13 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
             return None;
         }
     }
-    let is_response_class = |candidate: &Bound<'_, PyAny>| {
-        candidate.cast::<PyType>().is_ok_and(|class| {
-            class.is_subclass_of::<PyResponse>().unwrap_or(false)
-                || py
-                    .import("starlette.responses")
-                    .and_then(|module| module.getattr("Response"))
-                    .is_ok_and(|base| class.is_subclass(&base).unwrap_or(false))
-        })
-    };
-    if is_response_class(&annotation) {
-        return None;
-    }
-    let args = typing
-        .getattr("get_args")
-        .ok()?
-        .call1((&annotation,))
-        .ok()?;
-    if args
-        .try_iter()
-        .ok()?
-        .filter_map(Result::ok)
-        .any(|arg| is_response_class(&arg))
-    {
+    // like FastAPI, only a response class itself turns the model off: a union with one raises.
+    if annotation.cast::<PyType>().is_ok_and(|class| {
+        class.is_subclass_of::<PyResponse>().unwrap_or(false)
+            || STARLETTE_RESPONSE
+                .get(py)
+                .is_ok_and(|base| class.is_subclass(base).unwrap_or(false))
+    }) {
         return None;
     }
     let origin = typing
