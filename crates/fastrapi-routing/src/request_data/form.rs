@@ -6,6 +6,8 @@ use super::params::{choose, is_model_key, model_dict, resolve};
 use crate::params::{ModelPresence, ParamModel, ParsedParameter};
 use ahash::AHashMap;
 use fastrapi_core::body::{BodyField, BodyPayload, FormText};
+use fastrapi_http::form::data::PyFormData;
+use fastrapi_http::form::parse::read_form_data;
 use fastrapi_http::form::upload_file::PyUploadFile;
 use fastrapi_pyutil::call::CallArgs;
 use pyo3::prelude::*;
@@ -73,7 +75,7 @@ fn is_blank(values: &[BodyField]) -> bool {
     matches!(values.last(), Some(BodyField::Text(text)) if text.is_empty())
 }
 
-pub(super) fn form_dict<'py>(
+fn form_dict<'py>(
     py: Python<'py>,
     fields: Option<&FormFields>,
     skip: impl Fn(&str) -> bool,
@@ -88,6 +90,32 @@ pub(super) fn form_dict<'py>(
         }
     }
     Ok(())
+}
+
+/// The form as the `FormData` multidict that FastAPI gives in a validation error.
+/// The body is parsed again to keep the request order of the fields; the field table is the fallback.
+pub(super) fn form_data<'py>(
+    py: Python<'py>,
+    payload: Option<&BodyPayload>,
+    content_type: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(payload) = payload
+        && let Some(form) = read_form_data(py, content_type, payload.raw().clone())?
+    {
+        return Ok(form.into_bound(py));
+    }
+    let pairs = form_fields(payload)
+        .into_iter()
+        .flatten()
+        .flat_map(|(name, values)| values.iter().map(move |value| (name, value)))
+        .map(|(name, value)| {
+            Ok((
+                name.to_string(),
+                form_field_to_py(py, value, false)?.unbind(),
+            ))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Bound::new(py, PyFormData::from_pairs(py, pairs)?)?.into_any())
 }
 
 fn form_model<'py>(

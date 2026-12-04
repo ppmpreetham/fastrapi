@@ -2,7 +2,7 @@
 
 use super::errors::{Errors, Loc};
 use super::fast::fast_json;
-use super::form::{apply_form_body, form_dict, form_fields};
+use super::form::{apply_form_body, form_data, form_fields};
 use super::params::{choose, resolve};
 use crate::kernel_validation::KernelOutcome;
 use crate::params::{ParsedParameter, PydanticValidator, embeds_body_fields, json_error};
@@ -217,9 +217,11 @@ pub fn received_body<'py>(
     headers: &HeaderMap,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     if rules.form {
-        let dict = PyDict::new(py);
-        form_dict(py, form_fields(payload), |_| false, &dict)?;
-        return Ok(Some(dict.into_any()));
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        return form_data(py, payload, content_type).map(Some);
     }
     Ok(match json_body(rules, payload, headers) {
         JsonBody::Absent => None,
