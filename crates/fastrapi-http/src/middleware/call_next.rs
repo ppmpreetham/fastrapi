@@ -6,7 +6,7 @@ use fastrapi_runtime::server_state::EventLoop;
 use std::sync::Arc;
 
 use super::registry::PyMiddleware;
-use crate::exceptions::{UnhandledError, plain_server_error, server_error_response};
+use crate::exceptions::{ErrorRequest, UnhandledError, plain_server_error, server_error_response};
 use crate::render::{CookieValue, headers, set_cookie};
 use crate::request::input::RequestInput;
 use crate::request::py_request::create_middleware_request;
@@ -345,7 +345,21 @@ fn py_to_response(py: Python<'_>, value: &Bound<'_, PyAny>) -> Response {
 
 enum Outcome {
     Respond(Response),
-    Await(py_bridge::PyTaskFuture),
+    /// The running middleware and its `Request`, which an error response keeps.
+    Await(py_bridge::PyTaskFuture, Py<PyAny>),
+}
+
+/// The 500 response of an error that the middleware of `request` raised.
+fn middleware_error(
+    py: Python<'_>,
+    err: &PyErr,
+    event_loop: EventLoop,
+    request: Py<PyAny>,
+) -> Response {
+    err.print(py);
+    let mut response = server_error_response(py, err, Some(event_loop));
+    response.extensions_mut().insert(ErrorRequest(request));
+    response
 }
 
 pub(crate) async fn run_call_next_stack(
@@ -389,15 +403,16 @@ fn drive(
         };
 
         match outcome {
-            Ok(Ok(Outcome::Respond(response))) => response,
-            Ok(Ok(Outcome::Await(fut))) => {
+            Ok(Ok(Outcome::Respond(response)) | Err(response)) => response,
+            Ok(Ok(Outcome::Await(fut, request))) => {
                 let awaited = fut.await;
                 Python::attach(|py| match awaited {
-                    Ok(value) => py_to_response(py, value.bind(py)),
-                    Err(err) => {
-                        err.print(py);
-                        server_error_response(py, &err, Some(event_loop))
+                    Ok(value) => {
+                        // drop the request while the thread is attached.
+                        drop(request);
+                        py_to_response(py, value.bind(py))
                     }
+                    Err(err) => middleware_error(py, &err, event_loop, request),
                 })
             }
             _ => {
@@ -458,16 +473,25 @@ fn invoke(
     .into_any()
     .unbind();
 
-    let result = mw.func.bind(py).call1((req_obj, call_next)).map_err(fail)?;
+    let request_error = |err: PyErr| middleware_error(py, &err, event_loop, req_obj.clone_ref(py));
+    let result = mw
+        .func
+        .bind(py)
+        .call1((&req_obj, call_next))
+        .map_err(request_error)?;
 
     if result.is_none() {
         tracing::error!("call_next middleware returned None without awaiting call_next");
         return Err(plain_server_error());
     }
     // A plain `def` middleware may return `call_next(request)` un-awaited, which Starlette still awaits.
-    if mw.is_async || result.hasattr(intern!(py, "__await__")).map_err(fail)? {
-        let fut = py_bridge::schedule_task(py, event_loop, result).map_err(fail)?;
-        return Ok(Outcome::Await(fut));
+    if mw.is_async
+        || result
+            .hasattr(intern!(py, "__await__"))
+            .map_err(request_error)?
+    {
+        let fut = py_bridge::schedule_task(py, event_loop, result).map_err(request_error)?;
+        return Ok(Outcome::Await(fut, req_obj));
     }
 
     Ok(Outcome::Respond(py_to_response(py, &result)))

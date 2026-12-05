@@ -2,6 +2,7 @@
 //! It gives Python access to the body of a request, its form, and its JSON.
 
 use super::connection::PyHTTPConnection;
+use super::cookies::cookie_dict;
 use super::input::RequestInput;
 use super::scope::{PyScopeHeaders, http_scope, path_params};
 use crate::exceptions::http_exception;
@@ -9,7 +10,6 @@ use crate::form::parse::{FormLimits, PyFormCall, parse_form, to_form_data};
 use axum::http::HeaderMap;
 use axum::http::header::COOKIE;
 use bytes::Bytes;
-use cookie::Cookie;
 use fastrapi_pyutil::body::bytes_body;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::STARLETTE_HEADERS;
@@ -99,8 +99,29 @@ pub fn create_py_request(
 pub fn create_stub_request(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let scope = PyDict::new(py);
     scope.set_item(intern!(py, "type"), intern!(py, "http"))?;
+    scope.set_item(intern!(py, "headers"), PyList::empty(py))?;
     let bound_req = PyRequest::create_bound(py, scope.into_any().unbind(), None, None, None)?;
     Ok(bound_req.into_any().unbind())
+}
+
+/// The Starlette `Headers` of `headers`, made once per connection.
+fn starlette_headers<'py>(
+    py: Python<'py>,
+    conn: &PyHTTPConnection,
+    headers: &HeaderMap,
+) -> PyResult<Bound<'py, PyAny>> {
+    conn.cached_headers(py, || {
+        let raw_list = PyList::empty(py);
+        for (key, value) in headers {
+            raw_list.append((
+                PyBytes::new(py, key.as_str().as_bytes()),
+                PyBytes::new(py, value.as_bytes()),
+            ))?;
+        }
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "raw"), &raw_list)?;
+        STARLETTE_HEADERS.get(py)?.call((), Some(&kwargs))
+    })
 }
 
 /// A base class for incoming HTTP connections, that is used to provide
@@ -141,27 +162,6 @@ impl PyRequest {
 
         let initializer = PyClassInitializer::from(conn).add_subclass(req);
         Bound::new(py, initializer)
-    }
-
-    fn starlette_headers<'py>(
-        &self,
-        py: Python<'py>,
-        conn: &PyHTTPConnection,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        conn.cached_headers(py, || {
-            let raw_list = PyList::empty(py);
-            if let Some(headers) = &self.raw_headers {
-                for (key, value) in headers.iter() {
-                    raw_list.append((
-                        PyBytes::new(py, key.as_str().as_bytes()),
-                        PyBytes::new(py, value.as_bytes()),
-                    ))?;
-                }
-            }
-            let kwargs = PyDict::new(py);
-            kwargs.set_item(intern!(py, "raw"), &raw_list)?;
-            STARLETTE_HEADERS.get(py)?.call((), Some(&kwargs))
-        })
     }
 
     fn read_body<'py>(
@@ -319,28 +319,29 @@ impl PyRequest {
 
     #[getter]
     pub fn headers<'py>(self_: &Bound<'_, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let conn: &Bound<'_, PyHTTPConnection> = self_.as_super();
-        self_.borrow().starlette_headers(py, &conn.borrow())
+        let conn = self_.as_super().borrow();
+        // a `Request` that user code makes from a scope reads the headers of the scope.
+        match &self_.borrow().raw_headers {
+            Some(headers) => starlette_headers(py, &conn, headers),
+            None => conn.headers(py).map(|headers| headers.into_bound(py)),
+        }
     }
 
     #[getter]
     pub fn cookies<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        self_.as_super().borrow().cached_cookies(py, || {
-            let dict = PyDict::new(py);
-            if let Some(headers) = &self_.borrow().raw_headers {
-                for header_value in headers.get_all(COOKIE) {
-                    let Ok(raw) = header_value.to_str() else {
-                        continue;
-                    };
-                    for parsed in Cookie::split_parse(raw) {
-                        let Ok(cookie) = parsed else { continue };
-                        if let (Some(name), Some(value)) = (cookie.name_raw(), cookie.value_raw()) {
-                            dict.set_item(name, value)?;
-                        }
-                    }
-                }
-            }
-            Ok(dict)
+        let conn = self_.as_super().borrow();
+        let request = self_.borrow();
+        let Some(headers) = &request.raw_headers else {
+            return conn.cookies(py);
+        };
+        conn.cached_cookies(py, || {
+            cookie_dict(
+                py,
+                headers
+                    .get_all(COOKIE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            )
         })
     }
 

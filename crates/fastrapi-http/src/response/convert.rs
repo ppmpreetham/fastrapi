@@ -3,7 +3,7 @@
 
 use super::classes::{
     PyFileResponse, PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyRedirectResponse,
-    PyStreamingResponse,
+    PyStreamingResponse, quoted_location,
 };
 use super::file::convert_file_response;
 use super::model::{
@@ -149,7 +149,10 @@ fn convert_response_value(
             ResponseType::Json | ResponseType::Auto if body_allowed(status) => {
                 return Ok(null_json_response(status));
             }
-            ResponseType::Custom | ResponseType::PlainText | ResponseType::Html => {}
+            ResponseType::Custom
+            | ResponseType::PlainText
+            | ResponseType::Html
+            | ResponseType::Redirect => {}
             _ => return Ok(status.into_response()),
         }
     }
@@ -205,16 +208,12 @@ fn convert_response_value(
 
         ResponseType::Html => (default_status, Html(text_body(py, final_result)?)).into_response(),
 
-        ResponseType::Redirect if final_result.is_instance_of::<PyString>() => {
-            let location = HeaderValue::from_str(final_result.extract::<&str>()?)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            (
-                formatter
-                    .default_status
-                    .unwrap_or(StatusCode::TEMPORARY_REDIRECT),
-                [(header::LOCATION, location)],
-            )
-                .into_response()
+        // a value that is not a response is the url, like FastAPI's `RedirectResponse(content)`.
+        ResponseType::Redirect
+            if final_result.is_instance_of::<PyString>()
+                || response_kind(final_result) == ResponseKind::Unknown =>
+        {
+            url_redirect(py, final_result, formatter.default_status)?
         }
 
         ResponseType::Redirect => convert_redirect_response(py, final_result),
@@ -401,6 +400,27 @@ pub fn convert_text_response(py: Python, result: &Bound<PyAny>) -> Response {
         error!("Expected PlainTextResponse, but got another type.");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     }
+}
+
+/// The redirect of a route that returns the url. Like FastAPI, a value that is not a string
+/// goes through `jsonable_encoder`, and Starlette's `RedirectResponse` quotes its `str()`.
+fn url_redirect(
+    py: Python<'_>,
+    url: &Bound<'_, PyAny>,
+    status: Option<StatusCode>,
+) -> PyResult<Response> {
+    let url = if url.is_instance_of::<PyString>() || url.is_none() {
+        url.str()?
+    } else {
+        JSONABLE_ENCODER.get(py)?.call1((url,))?.str()?
+    };
+    let location = HeaderValue::from_str(&quoted_location(&url.to_cow()?))
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok((
+        status.unwrap_or(StatusCode::TEMPORARY_REDIRECT),
+        [(header::LOCATION, location)],
+    )
+        .into_response())
 }
 
 fn redirect_response(status: u16, url: &str) -> Response {

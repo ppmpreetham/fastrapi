@@ -746,6 +746,11 @@ impl PyWebSocketDisconnect {
 #[derive(Clone)]
 pub struct UnhandledError(pub Arc<PyErr>);
 
+/// The Python `Request` of the middleware that raised an [`UnhandledError`]. Like the
+/// `Request(scope)` of Starlette's `ServerErrorMiddleware`, the server error handler gets it.
+#[derive(Clone)]
+pub struct ErrorRequest(pub Py<PyAny>);
+
 #[must_use]
 pub fn plain_server_error() -> Response {
     (

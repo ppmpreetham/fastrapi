@@ -1,14 +1,16 @@
 //! This module contains the Python response classes, for example `JSONResponse`, `RedirectResponse`, and `FileResponse`.
 
 use super::file::{guess_media_type, set_stat_headers};
-use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
+use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES, LOCATION_ENCODE};
 use crate::macros::{define_response_class, response_api_methods};
 use crate::render::{
     HeadersArg, RenderOverrides, headers as response_headers, init_headers, response_parts,
 };
+use percent_encoding::utf8_percent_encode;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyType};
 use pyo3::{Bound, Py, PyAny, intern, pyclass, pymethods};
+use std::borrow::Cow;
 
 define_response_class!(@base PyResponse, "Response", 200);
 
@@ -254,6 +256,11 @@ impl PyFileResponse {
     }
 }
 
+/// The `location` header of a redirect to `url`, quoted like Starlette's `RedirectResponse`.
+pub(crate) fn quoted_location(url: &str) -> Cow<'_, str> {
+    utf8_percent_encode(url, LOCATION_ENCODE).into()
+}
+
 #[pymethods]
 impl PyRedirectResponse {
     #[new]
@@ -276,11 +283,8 @@ impl PyRedirectResponse {
             None,
             "utf-8",
         )?;
-        let location = py
-            .import("urllib.parse")?
-            .getattr(intern!(py, "quote"))?
-            .call1((&url, ":/%#?=@[]!$&'()*+,;"))?;
-        response_headers(py, &raw_headers)?.set_item(intern!(py, "location"), location)?;
+        response_headers(py, &raw_headers)?
+            .set_item(intern!(py, "location"), quoted_location(&url))?;
         Ok(
             PyClassInitializer::from(PyResponse::empty(py)?).add_subclass(Self {
                 url,

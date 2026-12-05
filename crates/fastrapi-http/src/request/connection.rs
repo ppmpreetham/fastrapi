@@ -2,11 +2,12 @@
 //! It gives Python access to the URL, headers, cookies, and parameters of a connection, and gives
 //! `Request` the parts of the connection that it reads the body and the headers from.
 
+use super::cookies::cookie_dict;
 use super::scope::complete_scope;
 use super::url::PyURL;
 use crate::form::parse::content_type_of;
 use fastrapi_pyutil::cached_py_import;
-use fastrapi_pyutil::imports::{SIMPLE_COOKIE, STARLETTE_HEADERS, STARLETTE_STATE, TYPES};
+use fastrapi_pyutil::imports::{STARLETTE_HEADERS, STARLETTE_STATE, TYPES};
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyGenericAlias, PySequence, PyTuple, PyType};
@@ -244,9 +245,12 @@ impl PyHTTPConnection {
         if let Ok(headers_cls) = STARLETTE_HEADERS.get(py) {
             let kwargs = PyDict::new(py);
             kwargs.set_item(intern!(py, "scope"), &self.scope)?;
-            if let Ok(h) = headers_cls.call((), Some(&kwargs)) {
-                return Ok(self.headers_cache.get_or_init(|| h.unbind()).clone_ref(py));
-            }
+            // like Starlette, a scope without `headers` raises `KeyError`.
+            let headers = headers_cls.call((), Some(&kwargs))?;
+            return Ok(self
+                .headers_cache
+                .get_or_init(|| headers.unbind())
+                .clone_ref(py));
         }
         match scope.get_item(intern!(py, "headers")) {
             Ok(h) => Ok(h.into()),
@@ -297,30 +301,13 @@ impl PyHTTPConnection {
             return Ok(cookies.cast_into()?);
         }
 
-        if let Ok(headers) = self.headers(py)
-            && let Ok(cookie_val) = headers
-                .bind(py)
-                .call_method1(intern!(py, "get"), ("cookie",))
-            && let Ok(cookie_str) = cookie_val.extract::<&str>()
-        {
-            let simple_cookie = SIMPLE_COOKIE.get(py)?;
-            let cookie_obj = simple_cookie.call1((cookie_str,))?;
-
-            let dict = PyDict::new(py);
-
-            let items = cookie_obj.call_method0(intern!(py, "items"))?;
-            for item in items.try_iter()? {
-                let item = item?;
-                let (k, v) = item.extract::<(&str, Bound<'_, PyAny>)>()?;
-                let val = v.getattr(intern!(py, "value"))?;
-                dict.set_item(k, val)?;
-            }
-
-            _ = self.cookies_cache.set(dict.clone().into_any().unbind());
-            return Ok(dict);
-        }
-
-        Ok(PyDict::new(py))
+        let cookie = self
+            .headers(py)?
+            .bind(py)
+            .call_method1(intern!(py, "get"), (intern!(py, "cookie"),))?;
+        let dict = cookie_dict(py, cookie.extract::<Option<&str>>()?)?;
+        _ = self.cookies_cache.set(dict.clone().into_any().unbind());
+        Ok(dict)
     }
 
     #[getter]
