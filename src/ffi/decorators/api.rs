@@ -316,6 +316,14 @@ impl PyAPIRouter {
         self.dependency_overrides_provider = None;
     }
 
+    /// Like FastAPI's `_mark_routes_changed`, after a direct change of `_low_priority_routes`.
+    /// The server reads the routes when it is built, so the mark only checks that the router
+    /// can still change.
+    #[pyo3(name = "_mark_routes_changed")]
+    fn mark_routes_changed(&self) -> PyResult<()> {
+        self.ensure_mutable()
+    }
+
     #[setter]
     fn set_lifespan_context(&self, lifespan: Option<Py<PyAny>>) {
         *self.lifespan.lock() = lifespan;

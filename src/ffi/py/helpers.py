@@ -378,6 +378,10 @@ def docs_routes(app, openapi_path, docs_path, oauth2_redirect_path, redoc_path):
 
 
 async def asgi_call(self, scope, receive, send):
+    # like FastAPI's and Starlette's `__call__`, the scope gets the app and its `root_path`.
+    if self.root_path:
+        scope["root_path"] = self.root_path
+    scope["app"] = self
     stack = self._middleware_stack_override
     await (self._asgi if stack is None else stack)(scope, receive, send)
 
