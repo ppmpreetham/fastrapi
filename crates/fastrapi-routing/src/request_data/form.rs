@@ -139,7 +139,12 @@ fn form_model<'py>(
             }
         })?;
     }
-    form_dict(py, fields, |name| is_model_key(py, keys, name), &dict)?;
+    form_dict(
+        py,
+        fields,
+        |name| is_model_key(py, keys, name, <str as PartialEq>::eq),
+        &dict,
+    )?;
     Ok(dict.into_any())
 }
 

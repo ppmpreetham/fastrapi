@@ -5,6 +5,7 @@ use super::fast::{fast_value, fast_values};
 use crate::params::{EmptyDefault, ModelKey, ModelPresence, ParamModel, ParsedParameter};
 use crate::security::PySecurityScopes;
 use fastrapi_core::params::ParameterSource;
+use fastrapi_http::request::cookies::unquote_cookie;
 use fastrapi_http::request::input::{RequestInput, header_text};
 use percent_encoding::percent_decode_str;
 use pyo3::prelude::*;
@@ -62,41 +63,6 @@ pub(super) fn resolve<'py>(
         Ok(value) => Ok(Some(value)),
         Err(err) => errors.rejected(err, loc).map(|()| None),
     }
-}
-
-fn unquote_cookie(value: &str) -> Cow<'_, str> {
-    let Some(inner) = value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    else {
-        return Cow::Borrowed(value);
-    };
-    if !inner.contains('\\') {
-        return Cow::Borrowed(inner);
-    }
-    let bytes = inner.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        let Some(&next) = bytes.get(index + 1).filter(|_| byte == b'\\') else {
-            decoded.push(byte);
-            index += 1;
-            continue;
-        };
-        let octal = bytes
-            .get(index + 1..index + 4)
-            .filter(|digits| digits.iter().all(|digit| (b'0'..=b'7').contains(digit)));
-        if let Some(digits) = octal {
-            decoded.push(digits.iter().fold(0u8, |acc, digit| {
-                acc.wrapping_mul(8).wrapping_add(digit - b'0')
-            }));
-            index += 4;
-        } else {
-            decoded.push(next);
-            index += 2;
-        }
-    }
-    Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 fn source_value<'a>(
@@ -180,9 +146,21 @@ pub(super) fn model_dict<'py>(
     Ok(found_any)
 }
 
-pub(super) fn is_model_key(py: Python<'_>, keys: &[ModelKey], name: &str) -> bool {
+/// Whether `name` is a key of the model, with the names compared by `same`: like FastAPI,
+/// a header model compares its keys to the header names without case.
+pub(super) fn is_model_key(
+    py: Python<'_>,
+    keys: &[ModelKey],
+    name: &str,
+    same: impl Fn(&str, &str) -> bool,
+) -> bool {
     keys.iter().any(|key| {
-        key.lookup == name || key.alias.bind(py).to_str().is_ok_and(|alias| alias == name)
+        same(&key.lookup, name)
+            || key
+                .alias
+                .bind(py)
+                .to_str()
+                .is_ok_and(|alias| same(alias, name))
     })
 }
 
@@ -207,21 +185,21 @@ fn model_param<'py>(
     match source {
         ParameterSource::Query => {
             for (name, value) in input.get_all_query_params() {
-                if !is_model_key(py, keys, name) {
+                if !is_model_key(py, keys, name, <str as PartialEq>::eq) {
                     add_received(&dict, name, value, true)?;
                 }
             }
         }
         ParameterSource::Header => {
             for (name, value) in input.headers {
-                if !is_model_key(py, keys, name.as_str()) {
+                if !is_model_key(py, keys, name.as_str(), str::eq_ignore_ascii_case) {
                     add_received(&dict, name.as_str(), &header_text(value), true)?;
                 }
             }
         }
         ParameterSource::Cookie => {
             for (name, value) in input.get_all_cookies() {
-                if !is_model_key(py, keys, name) {
+                if !is_model_key(py, keys, name, <str as PartialEq>::eq) {
                     add_received(&dict, name, &unquote_cookie(value), false)?;
                 }
             }
