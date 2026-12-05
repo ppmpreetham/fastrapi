@@ -67,8 +67,7 @@ pub(super) fn build_router(
     blueprint: &AppBlueprint,
     operation_spans: bool,
 ) -> PyResult<Router> {
-    let mut middlewares = blueprint.middleware.registered.clone();
-    merge_declared_middlewares(py, blueprint.middleware.declared.as_ref(), &mut middlewares)?;
+    let middlewares = user_middleware_layers(py, blueprint.middleware.user_middleware.bind(py))?;
 
     let base_router = blueprint.router.bind(py);
     if let Some(handlers) = &blueprint.exception_handlers
@@ -265,7 +264,7 @@ fn root_mount(
             has_custom_handlers(py, app_state.event_loop).then_some(app_state.event_loop);
         return Ok(Some(add_static_mount(
             Router::new(),
-            mount.clone(),
+            mount,
             handlers,
             app_state,
         )));
@@ -450,7 +449,12 @@ fn register_routes(
 ) -> PyResult<Router> {
     let frontend_mounts = Arc::new(blueprint.mounts.frontends.clone());
     let root_mount = root_mount(py, app_state, blueprint)?;
-    let reserved = reserved_paths(app_state, blueprint, ws_routes);
+    let docs_paths = Arc::new(served_docs_paths(app_state, blueprint));
+    let reserved = docs_paths
+        .iter()
+        .cloned()
+        .chain(ws_routes.iter().map(|ws| ws.path.clone()))
+        .collect();
 
     // A route registered directly in axum answers only its own methods, so a
     // request for another method on its path goes through the frozen router too.
@@ -469,7 +473,7 @@ fn register_routes(
                 Err(never) => match never {},
             };
         }
-        if let Some(redirect) = slash_redirect(frozen_router, app_state, &req) {
+        if let Some(redirect) = slash_redirect(frozen_router, app_state, &docs_paths, &req) {
             return redirect;
         }
         if !frontend_mounts.is_empty() {
@@ -492,17 +496,13 @@ fn register_routes(
         .fallback(unmatched))
 }
 
-/// The paths that have an axum route of their own: the docs pages, the metrics page and
-/// the WebSocket routes. A route of the app on such a path goes through the frozen
-/// router, since two axum routes for one path and method panic.
-fn reserved_paths(
-    state: &AppState,
-    blueprint: &AppBlueprint,
-    ws_routes: &[WebSocketEntry],
-) -> AHashSet<String> {
+/// The paths of the docs pages and the metrics page, also under the app's `root_path`.
+/// Each has an axum route of its own, as have the WebSocket routes. A route of the app on
+/// such a path goes through the frozen router, since two axum routes for one path and
+/// method panic.
+fn served_docs_paths(state: &AppState, blueprint: &AppBlueprint) -> AHashSet<String> {
     docs_route_paths(blueprint)
         .flat_map(|path| root_paths(state, path))
-        .chain(ws_routes.iter().map(|ws| ws.path.clone()))
         .collect()
 }
 
@@ -689,7 +689,6 @@ fn register_mounts(
         .static_files
         .iter()
         .filter(|mount| !is_root_mount(&mount.path))
-        .cloned()
         .fold(app, |current_app, mount| {
             add_static_mount(current_app, mount, handlers, app_state)
         });
@@ -723,9 +722,12 @@ fn add_asgi_mount(app: Router, app_state: &'static AppState, mount: &MountedAsgi
     )
 }
 
+/// Starlette's `redirect_slashes`: a path that no route matches is redirected to the same
+/// path with the end slash added or removed when a route, or a docs page, matches that one.
 fn slash_redirect(
     router: &FrozenRouter<RouteHandler>,
     state: &AppState,
+    docs_paths: &AHashSet<String>,
     request: &Request,
 ) -> Option<Response> {
     let path = request.uri().path();
@@ -741,7 +743,7 @@ fn slash_redirect(
         .and_then(|value| value.to_str().ok());
     let lookup = strip_root_path(&state.root_path, &toggled).unwrap_or(&toggled);
     let host_name = host.map(host_without_port);
-    if router.allowed_methods(lookup, host_name) == 0 {
+    if router.allowed_methods(lookup, host_name) == 0 && !docs_paths.contains(&toggled) {
         return None;
     }
     let mount_prefix = request
@@ -751,26 +753,19 @@ fn slash_redirect(
     temporary_redirect(request, &format!("{mount_prefix}{toggled}"))
 }
 
-/// Registers the `middleware=[...]` list of the app. Like Starlette's
-/// `build_middleware_stack`, a malformed entry raises instead of being skipped.
-fn merge_declared_middlewares(
+/// The layers of the app's `user_middleware` list, innermost first. Like Starlette's
+/// `build_middleware_stack`, the live list is read when the stack is built, and a
+/// malformed entry raises instead of being skipped.
+fn user_middleware_layers(
     py: Python<'_>,
-    declared: Option<&Py<PyAny>>,
-    container: &mut MiddlewareContainer,
-) -> PyResult<()> {
-    let Some(middlewares) = declared else {
-        return Ok(());
-    };
-
-    let registered = container.order.len();
-    for item in middlewares.bind(py).try_iter()? {
-        apply_declared_middleware(py, &item?, container)?;
+    user_middleware: &Bound<'_, PyAny>,
+) -> PyResult<MiddlewareContainer> {
+    let mut container = MiddlewareContainer::default();
+    let items = user_middleware.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+    for item in items.iter().rev() {
+        apply_declared_middleware(py, item, &mut container)?;
     }
-    let mut declared = container.order.split_off(registered);
-    declared.reverse();
-    declared.append(&mut container.order);
-    container.order = declared;
-    Ok(())
+    Ok(container)
 }
 
 fn apply_declared_middleware(

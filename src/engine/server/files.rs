@@ -31,7 +31,6 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
 pub struct StaticMount {
     pub path: String,
-    pub directory: String,
     pub directories: Vec<String>,
     #[default(false)]
     pub html: bool,
@@ -180,7 +179,7 @@ impl StaticOrigin {
 
 pub(crate) fn add_static_mount(
     app: Router,
-    mount: StaticMount,
+    mount: &StaticMount,
     handlers: Option<EventLoop>,
     state: &'static AppState,
 ) -> Router {
@@ -190,39 +189,10 @@ pub(crate) fn add_static_mount(
         mount.path.trim_end_matches('/').to_string()
     };
 
-    if mount.directories.len() > 1 {
-        let services = Arc::new(
-            mount
-                .directories
-                .iter()
-                .map(|directory| {
-                    ServeDir::new(directory).append_index_html_on_directories(mount.html)
-                })
-                .collect::<Vec<_>>(),
-        );
-        let service = service_fn(move |req: Request| {
-            let services = services.clone();
-            let origin = StaticOrigin::of(&req, handlers);
-            async move {
-                let (parts, _) = req.into_parts();
-                for service in services.iter() {
-                    let candidate = Request::from_parts(parts.clone(), Body::empty());
-                    let response = service
-                        .clone()
-                        .oneshot(candidate)
-                        .await
-                        .map(IntoResponse::into_response)?;
-                    if response.status() != StatusCode::NOT_FOUND {
-                        return Ok::<_, Infallible>(origin.finish(response).await);
-                    }
-                }
-                Ok(origin.finish(StatusCode::NOT_FOUND.into_response()).await)
-            }
-        });
-        return mount_service(app, &mount_path, service, state);
-    }
-
-    let serve_dir = ServeDir::new(&mount.directory).append_index_html_on_directories(mount.html);
+    let [directory] = mount.directories.as_slice() else {
+        return add_directories_mount(app, &mount_path, mount, handlers, state);
+    };
+    let serve_dir = ServeDir::new(directory).append_index_html_on_directories(mount.html);
     if mount.follow_symlink {
         let service = service_fn(move |req: Request| {
             let serve_dir = serve_dir.clone();
@@ -235,7 +205,7 @@ pub(crate) fn add_static_mount(
         return mount_service(app, &mount_path, service, state);
     }
 
-    let root = Arc::new(StaticRoot::new(PathBuf::from(mount.directory)));
+    let root = Arc::new(StaticRoot::new(PathBuf::from(directory)));
     let index = if mount.html {
         DirectoryIndex::IndexHtml
     } else {
@@ -256,6 +226,44 @@ pub(crate) fn add_static_mount(
     });
 
     mount_service(app, &mount_path, service, state)
+}
+
+/// A mount with no directory or more than one: like Starlette's `lookup_path`, the first
+/// directory that has the file sends it.
+fn add_directories_mount(
+    app: Router,
+    mount_path: &str,
+    mount: &StaticMount,
+    handlers: Option<EventLoop>,
+    state: &'static AppState,
+) -> Router {
+    let services = Arc::new(
+        mount
+            .directories
+            .iter()
+            .map(|directory| ServeDir::new(directory).append_index_html_on_directories(mount.html))
+            .collect::<Vec<_>>(),
+    );
+    let service = service_fn(move |req: Request| {
+        let services = services.clone();
+        let origin = StaticOrigin::of(&req, handlers);
+        async move {
+            let (parts, _) = req.into_parts();
+            for service in services.iter() {
+                let candidate = Request::from_parts(parts.clone(), Body::empty());
+                let response = service
+                    .clone()
+                    .oneshot(candidate)
+                    .await
+                    .map(IntoResponse::into_response)?;
+                if response.status() != StatusCode::NOT_FOUND {
+                    return Ok::<_, Infallible>(origin.finish(response).await);
+                }
+            }
+            Ok(origin.finish(StatusCode::NOT_FOUND.into_response()).await)
+        }
+    });
+    mount_service(app, mount_path, service, state)
 }
 
 fn frontend_safe_path(directory: &Path, request_path: &str) -> Option<PathBuf> {

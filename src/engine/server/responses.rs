@@ -4,7 +4,7 @@
 use super::state::AppState;
 use crate::engine::exception_dispatch::{dispatch_status_handler, resolve_pending_handler};
 use axum::extract::{ConnectInfo, Request};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -79,7 +79,7 @@ pub(crate) fn status_handler(
 
 /// Returns the 405 response for a path whose first matching route has the methods in `allow`.
 /// Like Starlette, a custom handler gets the `Allow` header on its `HTTPException`
-/// and answers in place of the default response. The caller adds `Allow` to the final response.
+/// and answers in place of the default response, which has the `Allow` header.
 pub(crate) fn method_not_allowed_response(
     state: &AppState,
     request: &Request,
@@ -90,7 +90,10 @@ pub(crate) fn method_not_allowed_response(
         || {
             (
                 StatusCode::METHOD_NOT_ALLOWED,
-                [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                [
+                    (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                    (ALLOW, allow),
+                ],
                 Bytes::from_static(br#"{"detail":"Method Not Allowed"}"#),
             )
                 .into_response()

@@ -5,7 +5,7 @@
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use fastrapi_pyutil::cached_py_import;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::types::PyType;
@@ -24,7 +24,8 @@ use fastrapi_runtime::server_state::EventLoop;
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
 
-type HandlerSlot = (Py<PyAny>, usize, Option<Py<PyAny>>);
+/// The exception type, the registry size, and the registry key and handler that the type found.
+type HandlerSlot = (Py<PyAny>, usize, Option<(Py<PyAny>, Py<PyAny>)>);
 
 static HANDLER_CACHE: LazyLock<Mutex<AHashMap<(usize, usize), HandlerSlot>>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
@@ -97,16 +98,23 @@ pub(crate) fn dispatch_exception_handler(
     let registry = server.exception_handlers()?.bind(py);
     let exc_value = err.value(py);
     let http_error = is_http_exception(exc_value);
-    let handler = http_error
+    let status_handler = http_error
         .then(|| http_status_code(exc_value))
         .flatten()
-        .and_then(|status| registry.get_item(status).ok().flatten())
-        .or_else(|| find_handler(py, registry, err))
-        .or_else(|| {
-            (!http_error)
-                .then(|| registry.get_item(500).ok().flatten())
-                .flatten()
-        })?;
+        .and_then(|status| registry.get_item(status).ok().flatten());
+    // the handler of `Exception`, or else of `500`, is the one that FastAPI gives to its
+    // `ServerErrorMiddleware`, where `debug` shows the traceback in its place.
+    let (handler, server_error) = match status_handler {
+        Some(handler) => (handler, false),
+        None => match find_handler(py, registry, err) {
+            Some((key, handler)) => (handler, !http_error && key.is(py.get_type::<PyException>())),
+            None if !http_error => (registry.get_item(500).ok().flatten()?, true),
+            None => return None,
+        },
+    };
+    if server_error && server.debug() {
+        return None;
+    }
     let request = build_request_arg(py, request_input);
     match handler.call1((request, exc_value)) {
         Ok(result) => handler_response(py, server, result)
@@ -169,32 +177,38 @@ pub(crate) fn find_handler<'py>(
     py: Python<'py>,
     registry: &Bound<'py, PyDict>,
     err: &PyErr,
-) -> Option<Bound<'py, PyAny>> {
+) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let ty = err.get_type(py);
     let key = (registry.as_ptr() as usize, ty.as_ptr() as usize);
     let len = registry.len();
-    if let Some((_, cached_len, handler)) = HANDLER_CACHE.lock().get(&key)
+    if let Some((_, cached_len, found)) = HANDLER_CACHE.lock().get(&key)
         && *cached_len == len
     {
-        return handler.as_ref().map(|handler| handler.bind(py).clone());
+        return found
+            .as_ref()
+            .map(|(entry, handler)| (entry.bind(py).clone(), handler.bind(py).clone()));
     }
-    let handler = lookup_handler(py, registry, &ty);
+    let found = lookup_handler(py, registry, &ty);
     HANDLER_CACHE.lock().insert(
         key,
         (
             ty.into_any().unbind(),
             len,
-            handler.as_ref().map(|handler| handler.clone().unbind()),
+            found
+                .as_ref()
+                .map(|(entry, handler)| (entry.clone().unbind(), handler.clone().unbind())),
         ),
     );
-    handler
+    found
 }
 
+/// The first registry key on the MRO of `ty` and its handler. A default handler on the way
+/// stops the search, as the default response answers.
 fn lookup_handler<'py>(
     py: Python<'py>,
     registry: &Bound<'py, PyDict>,
     ty: &Bound<'py, PyType>,
-) -> Option<Bound<'py, PyAny>> {
+) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let Ok(mro) = ty.getattr(intern!(py, "__mro__")) else {
         return None;
     };
@@ -203,7 +217,7 @@ fn lookup_handler<'py>(
     mro.try_iter().ok()?.find_map(|entry| {
         let entry = entry.ok()?;
         if let Ok(Some(handler)) = registry.get_item(&entry) {
-            return Some((!is_default_handler(&handler)).then_some(handler));
+            return Some((!is_default_handler(&handler)).then_some((entry, handler)));
         }
         let has_default = STARLETTE_HTTP_EXCEPTION.is(py, &entry)
             || entry.is(validation_error)
@@ -240,7 +254,7 @@ impl RoutingErrorHandlers {
         let handler = |status: StatusCode| -> PyResult<Option<Py<PyAny>>> {
             let handler = match registry.get_item(status.as_u16())? {
                 Some(handler) => (!is_default_handler(&handler)).then_some(handler),
-                None => lookup_handler(py, registry, exception),
+                None => lookup_handler(py, registry, exception).map(|(_, handler)| handler),
             };
             Ok(handler.map(Bound::unbind))
         };

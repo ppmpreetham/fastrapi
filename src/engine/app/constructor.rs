@@ -5,7 +5,7 @@ use crate::engine::build::blueprint::DocsPaths;
 use crate::ffi::decorators::{PyAPIRouter, ensure_routed_path, new_api_router};
 use crate::ffi::routing::route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
-use fastrapi_http::middleware::MiddlewareContainer;
+use fastrapi_pyutil::arguments::ensure_positional_count;
 use fastrapi_pyutil::imports::STARLETTE_STATE;
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyAssertionError, PyTypeError, PyUserWarning};
@@ -97,15 +97,15 @@ fn new_state(py: Python<'_>) -> Py<PyAny> {
 }
 
 /// A new list with the items of the `middleware` argument.
-fn user_middleware(py: Python<'_>, middleware: Option<&Py<PyAny>>) -> PyResult<Py<PyList>> {
+fn user_middleware(py: Python<'_>, middleware: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let Some(middleware) = middleware else {
-        return Ok(PyList::empty(py).unbind());
+        return Ok(PyList::empty(py).into_any().unbind());
     };
     let items = middleware
         .bind(py)
         .try_iter()?
         .collect::<PyResult<Vec<_>>>()?;
-    PyList::new(py, items).map(Bound::unbind)
+    PyList::new(py, items).map(|list| list.into_any().unbind())
 }
 
 /// The keyword arguments of the app that, like in FastAPI, the app gives to its router.
@@ -161,9 +161,11 @@ fn exception_registry(py: Python<'_>, handlers: Option<Py<PyAny>>) -> PyResult<P
 
 #[pymethods]
 impl FastrAPI {
+    // `__new__` takes the positional arguments too, so that `__init__` rejects them with
+    // FastAPI's message and a subclass `__init__` can take its own.
     #[new]
     #[pyo3(signature = (
-        *,
+        *_args,
         debug=false,
         routes=None,
         title="FastAPI".to_string(),
@@ -214,13 +216,14 @@ impl FastrAPI {
         request_id_header=None,
         powered_by_header=None,
         telemetry=None,
-    ))]
+    ), text_signature = "(*, telemetry=None, debug=False, routes=None, title='FastAPI', summary=None, description='', version='0.1.0', openapi_url='/openapi.json', openapi_tags=None, servers=None, dependencies=None, default_response_class=None, redirect_slashes=True, docs_url='/docs', redoc_url='/redoc', swagger_ui_oauth2_redirect_url='/docs/oauth2-redirect', swagger_ui_init_oauth=None, middleware=None, exception_handlers=None, on_startup=None, on_shutdown=None, lifespan=None, terms_of_service=None, contact=None, license_info=None, root_path='', root_path_in_servers=True, responses=None, callbacks=None, webhooks=None, deprecated=None, include_in_schema=True, swagger_ui_parameters=None, generate_unique_id_function=None, separate_input_output_schemas=True, openapi_external_docs=None, strict_content_type=True, scalar_url=None, elements_url=None, dependency_overrides=None, sync_to_threadpool=True, max_body_size=16777216, max_field_size=1048576, max_file_size=16777216, reject_unknown_multipart_fields=False, trace_requests=False, catch_panics=False, request_timeout=None, request_id_header=None, powered_by_header=None)")]
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "FastAPI constructor signature requires multiple configuration flags"
     )]
     fn new(
         py: Python<'_>,
+        _args: &Bound<'_, PyTuple>,
         debug: bool,
         routes: Option<Py<PyAny>>,
         title: String,
@@ -322,8 +325,7 @@ impl FastrAPI {
             elements_url,
             swagger_ui_oauth2_redirect_url,
             swagger_ui_init_oauth,
-            user_middleware: user_middleware(py, middleware.as_ref())?,
-            middleware,
+            user_middleware: user_middleware(py, middleware)?,
             dependency_overrides: dependency_overrides.or_else(|| Some(PyDict::new(py).into())),
             exception_handlers: Some(exception_registry(py, exception_handlers)?),
             on_startup,
@@ -362,7 +364,6 @@ impl FastrAPI {
             asgi_mounts: Vec::new(),
             host_mounts: Vec::new(),
             metrics_path: None,
-            middlewares: MiddlewareContainer::default(),
             openapi_schema: Mutex::new(None),
             openapi_routes_version: Mutex::new(None),
             asgi: new_asgi_cell(),
@@ -381,12 +382,18 @@ impl FastrAPI {
 
     /// Like `FastAPI.__init__`, makes the router of the app with the app as its dependency
     /// overrides provider, and adds the routes of the `routes` argument to it.
-    #[pyo3(signature = (*_args, **kwargs))]
+    #[pyo3(signature = (*args, **kwargs))]
     fn __init__(
         slf: &Bound<'_, Self>,
-        _args: &Bound<'_, PyTuple>,
+        args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
+        ensure_positional_count(
+            "FastAPI.__init__",
+            (1, 1),
+            1 + args.len(),
+            kwargs.map_or(0, PyDictMethods::len),
+        )?;
         let py = slf.py();
         let router = app_router(slf.as_any(), kwargs)?;
         let routes = kwargs

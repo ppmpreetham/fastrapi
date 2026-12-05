@@ -17,10 +17,9 @@ mod url_path;
 
 use super::build::blueprint::DocsPaths;
 use super::server::asgi_app::AsgiApp;
-use super::server::files::StaticMount;
 use crate::ffi::decorators::PyAPIRouter;
 use crate::ffi::frontend::FrontendMount;
-use fastrapi_http::middleware::MiddlewareContainer;
+use fastrapi_http::staticfiles::PyStaticFiles;
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -116,9 +115,7 @@ pub struct FastrAPI {
     #[pyo3(get, set)]
     pub swagger_ui_init_oauth: Option<Py<PyAny>>,
     #[pyo3(get, set)]
-    pub middleware: Option<Py<PyAny>>,
-    #[pyo3(get)]
-    pub user_middleware: Py<PyList>,
+    pub user_middleware: Py<PyAny>,
     #[pyo3(get, set)]
     pub dependency_overrides: Option<Py<PyAny>>,
     #[pyo3(get, set)]
@@ -184,14 +181,13 @@ pub struct FastrAPI {
     #[pyo3(get, set)]
     pub router: Py<PyAPIRouter>,
 
-    static_mounts: Vec<StaticMount>,
+    static_mounts: Vec<Mount<Py<PyStaticFiles>>>,
     frontend_mounts: Vec<FrontendMount>,
     app_mounts: Vec<Mount<Py<Self>>>,
     asgi_mounts: Vec<Mount<Arc<Py<PyAny>>>>,
     host_mounts: Vec<HostMount<Py<PyAny>>>,
     /// The path of the Prometheus metrics page, which `Instrumentator.expose()` sets.
     metrics_path: Option<String>,
-    middlewares: MiddlewareContainer,
     openapi_schema: Mutex<Option<Py<PyAny>>>,
     /// The routes version that `openapi_schema` was made for, like FastAPI's `_openapi_routes_version`.
     openapi_routes_version: Mutex<Option<usize>>,

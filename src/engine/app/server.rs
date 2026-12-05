@@ -48,7 +48,7 @@ impl FastrAPI {
             router: app.router.clone_ref(py),
             settings: app.server_settings(),
             docs: app.docs_settings(openapi),
-            middleware: app.middleware_settings(),
+            middleware: app.middleware_settings(py),
             mounts,
             events: AppEvents {
                 lifespan: app.lifespan.clone(),
@@ -118,10 +118,9 @@ impl FastrAPI {
         }
     }
 
-    fn middleware_settings(&self) -> MiddlewareSettings {
+    fn middleware_settings(&self, py: Python<'_>) -> MiddlewareSettings {
         MiddlewareSettings {
-            registered: self.middlewares.clone(),
-            declared: self.middleware.clone(),
+            user_middleware: self.user_middleware.clone_ref(py),
             trace_requests: self.trace_requests,
             request_id_header: self.request_id_header.clone(),
             powered_by_header: self.powered_by_header.clone(),
@@ -165,8 +164,9 @@ impl FastrAPI {
             })
             .collect::<PyResult<_>>()?;
         let app = slf.borrow();
+        let (static_files, static_asgi_apps) = app.static_blueprints(py)?;
         Ok(Mounts {
-            static_files: app.static_mounts.clone(),
+            static_files,
             frontends: app.frontend_mounts.clone(),
             asgi_apps: app
                 .asgi_mounts
@@ -175,6 +175,7 @@ impl FastrAPI {
                     path: mount.path.clone(),
                     app: Arc::clone(&mount.app),
                 })
+                .chain(static_asgi_apps)
                 .collect(),
             apps,
             hosts,

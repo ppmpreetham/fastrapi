@@ -2,10 +2,11 @@
 //! frontend builds and hosts, also the ones of its included routers.
 
 use super::{FastrAPI, HostMount, Mount};
+use crate::engine::build::blueprint::MountedAsgi;
 use crate::engine::server::files::StaticMount;
 use crate::ffi::decorators::{ensure_host_pattern, mount_path};
 use crate::ffi::frontend::{CheckDir, FrontendMount};
-use fastrapi_http::staticfiles::PyStaticFiles;
+use fastrapi_http::staticfiles::{PyStaticFiles, StaticSettings};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +30,38 @@ impl FastrAPI {
             self.host(py, host, app.bind(py), name)?;
         }
         Ok(())
+    }
+
+    /// The native file servers of the `StaticFiles` mounts, built from the attributes the
+    /// instances have now. A `StaticFiles` without a directory is an ASGI mount, which runs
+    /// Starlette's code.
+    pub(super) fn static_blueprints(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(Vec<StaticMount>, Vec<MountedAsgi>)> {
+        let mut files = Vec::new();
+        let mut asgi_apps = Vec::new();
+        for Mount { path, app, name } in &self.static_mounts {
+            let app = app.bind(py);
+            match PyStaticFiles::settings(app)? {
+                Some(StaticSettings {
+                    directories,
+                    html,
+                    follow_symlink,
+                }) => files.push(StaticMount {
+                    path: path.clone(),
+                    directories,
+                    html,
+                    follow_symlink,
+                    name: name.clone(),
+                }),
+                None => asgi_apps.push(MountedAsgi {
+                    path: path.clone(),
+                    app: Arc::new(app.clone().into_any().unbind()),
+                }),
+            }
+        }
+        Ok((files, asgi_apps))
     }
 }
 
@@ -64,18 +97,15 @@ impl FastrAPI {
             return Ok(());
         }
 
-        // the server sends the files of a `StaticFiles` with a directory. a subclass runs
-        // Starlette's code as an ASGI app, so that the methods it overrides are used.
+        // the server sends the files of a `StaticFiles`, with the settings it has when the
+        // server starts. a subclass runs Starlette's code as an ASGI app, so that the methods
+        // it overrides are used.
         if app.is_exact_instance_of::<PyStaticFiles>()
-            && let Ok(static_files) = app.extract::<PyRef<'_, PyStaticFiles>>()
-            && let Some(directory) = &static_files.directory
+            && let Ok(static_files) = app.cast::<PyStaticFiles>()
         {
-            self.static_mounts.push(StaticMount {
+            self.static_mounts.push(Mount {
                 path: normalized_path,
-                directory: directory.clone(),
-                directories: static_files.directories.clone(),
-                html: static_files.html,
-                follow_symlink: static_files.follow_symlink,
+                app: static_files.clone().unbind(),
                 name,
             });
             return Ok(());

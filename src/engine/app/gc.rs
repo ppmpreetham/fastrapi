@@ -21,7 +21,6 @@ impl FastrAPI {
             &self.servers,
             &self.dependencies,
             &self.swagger_ui_init_oauth,
-            &self.middleware,
             &self.dependency_overrides,
             &self.exception_handlers,
             &self.on_startup,
@@ -47,9 +46,9 @@ impl FastrAPI {
             self.router.as_any(),
         ])
         .chain(self.app_mounts.iter().map(|mount| mount.app.as_any()))
+        .chain(self.static_mounts.iter().map(|mount| mount.app.as_any()))
         .chain(self.host_mounts.iter().map(|mount| mount.app.as_any()))
         .chain(self.docs_routes.get().map(Py::as_any))
-        .chain(self.middlewares.owned_python_objects())
         .chain(
             self.asgi_mounts
                 .iter()

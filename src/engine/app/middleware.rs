@@ -2,14 +2,12 @@
 
 use super::{FastrAPI, new_asgi_cell};
 use crate::engine::build::asgi::call;
-use fastrapi_http::middleware::{DeclaredLayer, PyMiddleware};
 use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::{PyException, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyAny, PyCFunction, PyDict, PyTuple};
 use pyo3::{Bound, intern};
 use std::iter::once;
-use std::sync::Arc;
 use tracing::info;
 
 cached_py_import!(STARLETTE_MIDDLEWARE, "starlette.middleware", "Middleware");
@@ -71,22 +69,17 @@ impl FastrAPI {
             ));
         }
         let py = middleware_class.py();
-        let empty_dict;
-        let opts = if let Some(dict) = kwargs {
-            dict
-        } else {
-            empty_dict = PyDict::new(py);
-            &empty_dict
-        };
-        self.middlewares.register(middleware_class, args, opts)?;
         let positional = PyTuple::new(
             py,
             once(middleware_class.clone())
                 .chain(args)
                 .collect::<Vec<_>>(),
         )?;
-        let entry = STARLETTE_MIDDLEWARE.get(py)?.call(positional, Some(opts))?;
-        self.user_middleware.bind(py).insert(0, entry)
+        let entry = STARLETTE_MIDDLEWARE.get(py)?.call(positional, kwargs)?;
+        self.user_middleware
+            .bind(py)
+            .call_method1(intern!(py, "insert"), (0, entry))?;
+        Ok(())
     }
 
     /// Add a middleware to the application.
@@ -120,19 +113,15 @@ impl FastrAPI {
                               _kwargs: Option<&Bound<'_, PyDict>>|
               -> PyResult<Py<PyAny>> {
             let py = args.py();
-            let func: Py<PyAny> = args.get_item(0)?.unbind();
-            let py_middleware = PyMiddleware::new(py, func.clone_ref(py));
-            let entry = STARLETTE_MIDDLEWARE.get(py)?.call(
+            let func = args.get_item(0)?;
+            // like FastAPI, the decorator calls `add_middleware`, which the stack build reads back.
+            slf.bind(py).call_method(
+                intern!(py, "add_middleware"),
                 (STARLETTE_BASE_HTTP_MIDDLEWARE.get(py)?,),
-                Some(&[("dispatch", func.bind(py))].into_py_dict(py)?),
+                Some(&[("dispatch", &func)].into_py_dict(py)?),
             )?;
-            let mut app = slf.borrow_mut(py);
-            app.user_middleware.bind(py).insert(0, entry)?;
-            app.middlewares
-                .order
-                .push(DeclaredLayer::Decorator(Arc::new(py_middleware)));
             info!("🔗 Registered {} middleware", middleware_type);
-            Ok(func)
+            Ok(func.unbind())
         };
         PyCFunction::new_closure(
             py,

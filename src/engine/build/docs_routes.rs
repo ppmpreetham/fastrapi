@@ -5,10 +5,9 @@
 
 use super::blueprint::{AppBlueprint, DocsSettings, ServedOpenapi};
 use super::prometheus::prometheus_handle;
+use crate::engine::exception_dispatch::resolve_pending_handler;
 use crate::engine::handler_errors::log_python_error;
-use crate::engine::server::dispatch::{
-    dispatch_or_not_found, finish_method_not_allowed, has_method_route,
-};
+use crate::engine::server::dispatch::{dispatch_or_not_found, has_method_route};
 use crate::engine::server::responses::{
     json_body, method_not_allowed_response, not_found_response,
 };
@@ -20,7 +19,7 @@ use axum::extract::{Extension, Request};
 use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{MethodRouter, get};
+use axum::routing::{MethodRouter, any, get};
 use bytes::Bytes;
 use fastrapi_core::method::HttpMethod;
 use fastrapi_http::exceptions::server_error_response;
@@ -190,14 +189,15 @@ fn swagger_html(py: Python<'_>, docs: &DocsSettings, spec_url: &str) -> PyResult
     docs::swagger_ui_page(py, &page)
 }
 
-/// A docs route answers `GET` and `HEAD`, and any other method with FastAPI's 405.
+/// A docs route answers `GET` and `HEAD`, and any other method with FastAPI's 405. Like
+/// Starlette, a custom 405 handler's response gets no `Allow` header, so axum adds none.
 fn docs_get<H, T>(state: &'static AppState, handler: H) -> MethodRouter
 where
     H: Handler<T, ()>,
     T: 'static,
 {
     let allowed = HttpMethod::GET.bit() | HttpMethod::HEAD.bit();
-    get(handler).fallback(move |req: Request| async move {
+    any(move |req: Request| async move {
         // like Starlette, a route of the app for another method on the path still matches.
         if let Some(router) = state.router.get().copied()
             && has_method_route(router, state, &req)
@@ -206,9 +206,9 @@ where
                 .await
                 .unwrap_or_else(|_| not_found_response());
         }
-        let response = method_not_allowed_response(state, &req, allowed);
-        finish_method_not_allowed(response, allowed).await
+        resolve_pending_handler(method_not_allowed_response(state, &req, allowed)).await
     })
+    .get(handler)
 }
 
 /// A docs page. `template` has the root path slot, which the startup root path fills once.

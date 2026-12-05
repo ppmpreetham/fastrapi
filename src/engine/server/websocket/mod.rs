@@ -403,7 +403,8 @@ async fn handle_error(
         let handler = route
             .event_loop
             .exception_handlers()
-            .and_then(|registry| find_handler(py, registry.bind(py), &error));
+            .and_then(|registry| find_handler(py, registry.bind(py), &error))
+            .map(|(_, handler)| handler);
         let Some(handler) = handler else {
             if let Some(response) = fastrapi_http::exceptions::http_exception_response(value) {
                 if let Err(err) = websocket.borrow(py).deny(py, response) {

@@ -24,6 +24,7 @@ use super::blueprint::AppBlueprint;
 use super::prometheus::record_prometheus_metrics;
 use crate::engine::server::websocket::{WebSocketOutcome, with_outcome};
 use fastrapi_http::middleware::PyMiddlewareKind;
+use fastrapi_http::middleware::debug::debug_page;
 use fastrapi_http::middleware::{
     CorsPolicy, DeclaredLayer, GZipMiddleware, MiddlewareContainer, PreparedMiddlewares,
     PyMiddleware, SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
@@ -41,8 +42,10 @@ pub(super) fn build_stack(
     let settings = &blueprint.settings;
     let max_body_size = settings.max_body_size.unwrap_or(usize::MAX);
     let threadpool = settings.sync_to_threadpool;
-    let app = apply_declared(app, container, event_loop, max_body_size, threadpool)?;
-
+    let mut app = apply_declared(app, container, event_loop, max_body_size, threadpool)?;
+    if blueprint.debug {
+        app = app.layer(axum_middleware::from_fn(debug_page));
+    }
     Ok(apply_config_layers(app, blueprint))
 }
 
