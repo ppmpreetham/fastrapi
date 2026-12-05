@@ -33,10 +33,12 @@ from fastrapi._compat.shared import annotation_is_pydantic_v1, is_pydantic_v1_mo
 from fastrapi._compat.v2 import ModelField
 
 
-def install_lazy_attributes(module, sources):
+def install_lazy_attributes(module, sources, listed):
     """Imports each attribute of `module` from its source module on first use.
 
     Some Starlette modules warn when they are imported, so importing fastrapi must not import them.
+    When `listed` is false, the names stay out of `dir()` and `vars()`, like names that FastAPI
+    does not have.
     """
 
     def __getattr__(name):
@@ -45,7 +47,8 @@ def install_lazy_attributes(module, sources):
         except KeyError:
             raise AttributeError(f"module {module.__name__!r} has no attribute {name!r}") from None
         value = getattr(importlib.import_module(source), name)
-        setattr(module, name, value)
+        if listed:
+            setattr(module, name, value)
         return value
 
     def __dir__():
@@ -53,7 +56,8 @@ def install_lazy_attributes(module, sources):
         return sorted({*vars(module), *sources})
 
     module.__getattr__ = __getattr__
-    module.__dir__ = __dir__
+    if listed:
+        module.__dir__ = __dir__
 
 
 try:

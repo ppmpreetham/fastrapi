@@ -2,7 +2,7 @@
 //! Third-party code reads some of them from there, so the fastrapi modules have them too.
 //! it runs once at import time.
 
-use super::helpers::{add_lazy_attributes, py_helpers};
+use super::helpers::{Listing, add_lazy_attributes, py_helpers};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
@@ -232,7 +232,11 @@ pub(crate) fn add_module_imports(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     for &(name, helper) in ROUTING_HELPERS {
         routing.setattr(name, helpers.getattr(helper)?)?;
     }
-    add_lazy_attributes(routing.cast()?, &[("Doc", "annotated_doc")])?;
+    add_lazy_attributes(
+        routing.cast()?,
+        &[("Doc", "annotated_doc")],
+        Listing::Listed,
+    )?;
     add_imports(
         &parent.getattr("openapi")?.getattr("utils")?,
         OPENAPI_UTILS_IMPORTS,

@@ -2,6 +2,7 @@
 //! These classes read a bearer token from the `Authorization` header.
 //! They also hold the OAuth2 flows for the OpenAPI schema.
 
+use fastrapi_pyutil::arguments::ensure_positional_count;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple};
@@ -353,12 +354,7 @@ impl OpenIdConnect {
         openid_connect_url: Option<String>,
     ) -> PyResult<()> {
         // like FastAPI, all the arguments are keyword-only.
-        if !args.is_empty() {
-            return Err(PyTypeError::new_err(format!(
-                "OpenIdConnect.__init__() takes 1 positional argument but {} were given",
-                args.len() + 1
-            )));
-        }
+        ensure_positional_count("OpenIdConnect.__init__", (1, 1), 1 + args.len(), 0)?;
         let settings = OpenIdConnectSettings {
             openid_connect_url: openIdConnectUrl.or(openid_connect_url).ok_or_else(|| {
                 missing_arguments("OpenIdConnect", "keyword-only", &["openIdConnectUrl"])

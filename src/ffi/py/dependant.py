@@ -400,12 +400,12 @@ async def solve_dependencies(
         call = overrides.get(sub.call, sub.call)
         used = sub
         if call is not sub.call:
+            # like FastAPI, the override gets all the scopes of the dependency as its parent scopes.
             used = get_dependant(
                 path=sub.path,
                 call=call,
                 name=sub.name,
-                own_oauth_scopes=sub.own_oauth_scopes,
-                parent_oauth_scopes=sub.parent_oauth_scopes,
+                parent_oauth_scopes=sub.oauth_scopes,
                 scope=sub.scope,
             )
         solved = await solve_dependencies(
@@ -423,12 +423,14 @@ async def solve_dependencies(
         if solved.errors:
             errors.extend(solved.errors)
             continue
-        key = used.cache_key
+        # like FastAPI, the cache key is the key of the dependency, not of its override.
+        key = sub.cache_key
         if sub.use_cache and key in cache:
             value = cache[key]
         else:
             value = await _call_dependency(call, solved.values, async_exit_stack)
-            cache[key] = value
+            # like FastAPI, a `use_cache=False` dependency does not replace the cached value.
+            cache.setdefault(key, value)
         if sub.name is not None:
             values[sub.name] = value
     sources = (

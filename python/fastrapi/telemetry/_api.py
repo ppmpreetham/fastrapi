@@ -1,5 +1,5 @@
 import contextvars
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from time import time_ns
@@ -122,6 +122,27 @@ def _traced_operation(*, request_telemetry: _RequestTelemetry, name: str, functi
                 span.set_attribute("error.type", _exception_type(exc))
                 span.set_status(StatusCode.ERROR)
             raise
+
+
+def _run_sync_endpoint(*, function: Callable[..., Any], arguments: dict[str, Any]) -> Any:
+    with _operation(name="endpoint", function=function):
+        return function(**arguments)
+
+
+def _route_selected(*, scope: MutableMapping[str, Any], path: str | None, mount: bool = False) -> None:
+    request_telemetry = scope.get("fastapi.telemetry")
+    if not isinstance(request_telemetry, _RequestTelemetry) or path is None:
+        return
+    # Mount's path_format ends in /{path}. The child contributes its own path.
+    if mount:
+        path = path.removesuffix("/{path}")
+        request_telemetry._mount_prefix += path
+        request_telemetry.route = request_telemetry._mount_prefix + "/{path}"
+    else:
+        request_telemetry.route = request_telemetry._mount_prefix + path
+    if request_telemetry.span is not None:
+        request_telemetry.span.set_attribute("http.route", request_telemetry.route)
+        request_telemetry.span.update_name(f"{request_telemetry.span_method} {request_telemetry.route}")
 
 
 def _operation_attributes(function: Callable[..., Any] | None) -> dict[str, str]:

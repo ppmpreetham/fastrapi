@@ -217,9 +217,11 @@ def test_routes_argument_matches_fastapi():
 
 
 def test_invalid_cors_config_raises():
+    # like Starlette, the middleware is made when the stack is built, so the error is raised then.
     app = fastrapi.FastrAPI()
+    app.add_middleware(fastrapi.middleware.cors.CORSMiddleware, allow_origin_regex="(")
     with pytest.raises(ValueError):
-        app.add_middleware(fastrapi.middleware.cors.CORSMiddleware, allow_origin_regex="(")
+        TestClient(app).get("/")
 
 
 def test_error_in_context_middleware_gives_starlette_server_error():

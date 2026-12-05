@@ -47,14 +47,25 @@ pub(crate) const WSGI_MIDDLEWARE: (&str, &str) = ("WSGIMiddleware", "starlette.m
 /// Starlette's `TestClient`, whose module warns on import when only `httpx` is installed.
 pub(crate) const TEST_CLIENT: (&str, &str) = ("TestClient", "starlette.testclient");
 
+/// Whether `dir()` of a module lists its lazy attributes.
+#[derive(Clone, Copy)]
+pub(crate) enum Listing {
+    Listed,
+    /// for names that FastAPI does not have, which stay importable.
+    Hidden,
+}
+
 /// Adds the `(name, source module)` attributes to `module`, imported on first use.
 pub(crate) fn add_lazy_attributes(
     module: &Bound<'_, PyModule>,
     sources: &[(&str, &str)],
+    listing: Listing,
 ) -> PyResult<()> {
     let py = module.py();
-    py_helpers(py)?
-        .getattr("install_lazy_attributes")?
-        .call1((module, sources.iter().copied().into_py_dict(py)?))?;
+    py_helpers(py)?.getattr("install_lazy_attributes")?.call1((
+        module,
+        sources.iter().copied().into_py_dict(py)?,
+        matches!(listing, Listing::Listed),
+    ))?;
     Ok(())
 }

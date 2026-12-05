@@ -93,7 +93,7 @@ macro_rules! generate_http_methods {
             fn add_api_websocket_route(&self, py: pyo3::prelude::Python<'_>, path: String, endpoint: &pyo3::Bound<'_, pyo3::prelude::PyAny>, name: Option<String>, args: &pyo3::Bound<'_, pyo3::types::PyTuple>, dependencies: Option<pyo3::prelude::Py<pyo3::prelude::PyAny>>) -> pyo3::prelude::PyResult<()> {
                 use pyo3::prelude::PyAnyMethods;
                 use pyo3::types::PyTupleMethods;
-                $crate::ffi::decorators::ensure_positional_count(concat!($class_name, ".add_api_websocket_route"), (3, 4), 4 + args.len(), usize::from(dependencies.is_some()))?;
+                ::fastrapi_pyutil::arguments::ensure_positional_count(concat!($class_name, ".add_api_websocket_route"), (3, 4), 4 + args.len(), usize::from(dependencies.is_some()))?;
                 self.$get_router(py).create_ws_decorator(py, path, name, dependencies, ::fastrapi_routing::route::WebSocketRouteClass::Api)?.bind(py).call1((endpoint,))?;
                 Ok(())
             }

@@ -1,11 +1,5 @@
-from fastrapi.requests import AppInfo as AppInfo2, ClientInfo as ClientInfo2, HTTPConnection as HTTPConnection2, Request as Request2
+from fastrapi.requests import ClientInfo as ClientInfo2, HTTPConnection as HTTPConnection2, Request as Request2
 from typing import Any, final
-
-@final
-class AppInfo:
-    def __new__(cls, /, scope: Any) -> AppInfo2: ...
-    @property
-    def state(self, /) -> Any: ...
 
 @final
 class ClientInfo:

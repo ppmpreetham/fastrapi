@@ -12,8 +12,7 @@ pub(crate) mod tree;
 
 pub(crate) use init::{
     RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments, ensure_decorator_arguments,
-    ensure_positional_count, ensure_routed_path, ensure_websocket_arguments, keyword_count,
-    mount_path,
+    ensure_routed_path, ensure_websocket_arguments, keyword_count, mount_path,
 };
 pub(crate) use route_objects::is_plain_starlette_route;
 pub(crate) use router::{

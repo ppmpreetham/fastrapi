@@ -14,7 +14,6 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from starlette.datastructures import Headers
 
 import fastrapi
-from fastrapi.logger import logger
 from fastrapi.telemetry._api import (
     _HTTP_METHODS,
     _REQUEST_TELEMETRY_KEY,
@@ -22,9 +21,10 @@ from fastrapi.telemetry._api import (
     _exception_type,
     _normal_websocket_disconnect,
     _RequestTelemetry,
+    _route_selected,
     _unconfigured,
 )
-from fastrapi.telemetry._runtime import _configure_from_environment
+from fastrapi.telemetry._runtime import _configure_or_warn
 
 _DURATION_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0)
 _SCHEMA_URL = "https://opentelemetry.io/schemas/1.44.0"
@@ -126,10 +126,7 @@ class NativeTelemetry:
         self._tracer: trace.Tracer | None = None
 
     def configure(self) -> None:
-        try:
-            _configure_from_environment(self.config)
-        except Exception as exc:
-            logger.warning("FastAPI automatic telemetry configuration failed: %s", exc)
+        _configure_or_warn(self.config)
 
     def enabled(self) -> bool:
         config = self.config
@@ -233,11 +230,9 @@ class NativeTelemetry:
             logger=_logs.get_logger("fastapi", fastrapi.__version__, config["logger_provider"], schema_url=_SCHEMA_URL) if logging else None,
             _mount_prefix=scope.get("app_root_path", scope.get("root_path", "")).rstrip("/"),
         )
-        if route is not None:
-            request_telemetry.route = request_telemetry._mount_prefix + route
-            if span is not None:
-                span.set_attribute("http.route", request_telemetry.route)
-                span.update_name(f"{span_method} {request_telemetry.route}")
+        # like FastAPI, the scope holds the request telemetry. this scope is a copy for telemetry only.
+        scope["fastapi.telemetry"] = request_telemetry
+        _route_selected(scope=scope, path=route)
         context.run(_attach_value, _REQUEST_TELEMETRY_KEY, request_telemetry)
         if span is not None:
             context.run(_attach_span, span)
@@ -269,5 +264,6 @@ class NativeTelemetry:
                 span.end()
             request_telemetry.data = None
             request_telemetry._exceptions.clear()
+            scope.pop("fastapi.telemetry", None)
 
         return _Exchange(context, finish)

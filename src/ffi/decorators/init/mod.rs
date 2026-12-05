@@ -8,7 +8,7 @@ mod options;
 pub(crate) use http_route::response_class_type;
 pub(crate) use options::{
     RouteOptionSet, add_api_route_kwargs, ensure_api_route_arguments, ensure_decorator_arguments,
-    ensure_positional_count, ensure_websocket_arguments, keyword_count,
+    ensure_websocket_arguments, keyword_count,
 };
 
 use super::markers::chained_markers;

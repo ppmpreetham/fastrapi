@@ -5,7 +5,7 @@
 use crate::engine::app::FastrAPI;
 use crate::ffi::compat::register_types;
 use crate::ffi::decorators::api_router_type;
-use crate::ffi::helpers::{TEST_CLIENT, add_lazy_attributes, py_helpers};
+use crate::ffi::helpers::{Listing, TEST_CLIENT, add_lazy_attributes, py_helpers};
 use fastrapi_http::background::background_tasks_type;
 use fastrapi_http::exceptions::{
     PyWebSocketDisconnect, exceptions_module, websocket_exception_type,
@@ -32,13 +32,20 @@ fn register_asyncio_alias(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_module(py, "fastrapi.asyncio", &asyncio)
 }
 
+/// Adds Starlette's `Middleware` class to `m`, the one name of `fastapi.middleware`.
+fn add_middleware_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "Middleware",
+        m.py()
+            .import("starlette.middleware")?
+            .getattr("Middleware")?,
+    )
+}
+
 /// Adds Starlette's `Middleware` and `BaseHTTPMiddleware` classes to `m`.
 fn add_starlette_middleware(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
-    m.add(
-        "Middleware",
-        py.import("starlette.middleware")?.getattr("Middleware")?,
-    )?;
+    add_middleware_class(m)?;
     m.add(
         "BaseHTTPMiddleware",
         py.import("starlette.middleware.base")?
@@ -162,7 +169,7 @@ fn add_plain_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     templating.add_class::<PyJinja2Templates>()?;
     m.add_submodule(&templating)?;
     let testclient = PyModule::new(py, "testclient")?;
-    add_lazy_attributes(&testclient, &[TEST_CLIENT])?;
+    add_lazy_attributes(&testclient, &[TEST_CLIENT], Listing::Listed)?;
     m.add_submodule(&testclient)?;
 
     let applications = PyModule::new(py, "applications")?;
@@ -236,7 +243,7 @@ mod fastrapi {
         register_starlette_bases, register_submodules_in_sys_modules,
     };
     use crate::ffi::compat::add_security_imports;
-    use crate::ffi::helpers::{TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes};
+    use crate::ffi::helpers::{Listing, TEST_CLIENT, WSGI_MIDDLEWARE, add_lazy_attributes};
     use crate::ffi::namespace::add_module_imports;
     use crate::ffi::routing::register as register_routing;
     use fastrapi_http::exceptions::exception_handlers_module;
@@ -330,7 +337,7 @@ mod fastrapi {
     mod request {
         #[pymodule_export]
         use fastrapi_http::request::connection::{
-            PyAppInfo as AppInfo, PyClientInfo as ClientInfo, PyHTTPConnection as HTTPConnection,
+            PyClientInfo as ClientInfo, PyHTTPConnection as HTTPConnection,
         };
         #[pymodule_export]
         use fastrapi_http::request::py_request::PyRequest as Request;
@@ -525,20 +532,29 @@ mod fastrapi {
 
     #[pymodule]
     mod middleware {
-        use crate::ffi::helpers::{WSGI_MIDDLEWARE, add_lazy_attributes};
-        use crate::python_module::add_starlette_middleware;
+        use crate::ffi::helpers::{Listing, WSGI_MIDDLEWARE, add_lazy_attributes};
+        use crate::python_module::add_middleware_class;
         use pyo3::prelude::*;
 
-        #[pymodule_export]
-        use fastrapi_http::middleware::{
-            CORSMiddleware, GZipMiddleware, HTTPSRedirectMiddleware, SessionMiddleware,
-            TrustedHostMiddleware,
-        };
+        /// The middleware classes that FastAPI imports from their own submodules only. They
+        /// stay importable from here, as the README and the examples import them, but out of `dir()`.
+        const HIDDEN_CLASSES: &[(&str, &str)] = &[
+            ("BaseHTTPMiddleware", "starlette.middleware.base"),
+            ("CORSMiddleware", "fastrapi.middleware.cors"),
+            ("GZipMiddleware", "fastrapi.middleware.gzip"),
+            (
+                "HTTPSRedirectMiddleware",
+                "fastrapi.middleware.httpsredirect",
+            ),
+            ("SessionMiddleware", "fastrapi.middleware.sessions"),
+            ("TrustedHostMiddleware", "fastrapi.middleware.trustedhost"),
+            WSGI_MIDDLEWARE,
+        ];
 
         #[pymodule_init]
         fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-            add_starlette_middleware(m)?;
-            add_lazy_attributes(m, &[WSGI_MIDDLEWARE])
+            add_middleware_class(m)?;
+            add_lazy_attributes(m, HIDDEN_CLASSES, Listing::Hidden)
         }
 
         #[pymodule]
@@ -576,12 +592,12 @@ mod fastrapi {
 
         #[pymodule]
         mod wsgi {
-            use crate::ffi::helpers::{WSGI_MIDDLEWARE, add_lazy_attributes};
+            use crate::ffi::helpers::{Listing, WSGI_MIDDLEWARE, add_lazy_attributes};
             use pyo3::prelude::*;
 
             #[pymodule_init]
             fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-                add_lazy_attributes(m, &[WSGI_MIDDLEWARE])
+                add_lazy_attributes(m, &[WSGI_MIDDLEWARE], Listing::Listed)
             }
         }
     }
@@ -619,7 +635,7 @@ mod fastrapi {
         add_core_classes(m)?;
         register_starlette_bases(py)?;
         add_starlette_middleware(m)?;
-        add_lazy_attributes(m, &[WSGI_MIDDLEWARE, TEST_CLIENT])?;
+        add_lazy_attributes(m, &[WSGI_MIDDLEWARE, TEST_CLIENT], Listing::Listed)?;
         add_plain_submodules(m)?;
         add_asyncexitstack_module(m)?;
         add_params_and_exceptions(m)?;

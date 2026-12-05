@@ -4,7 +4,9 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit
 
+from anyio.to_thread import run_sync
 from opentelemetry import _logs, metrics, trace
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fastrapi.exceptions import FastAPIError
 from fastrapi.logger import logger
@@ -164,3 +166,26 @@ def _configure_from_environment(config: TelemetryConfig) -> None:
                 raise
             _configured.append((signal, provider))
             _owned.append(component)
+
+
+def _configure_or_warn(config: TelemetryConfig) -> None:
+    try:
+        _configure_from_environment(config)
+    except Exception as exc:
+        # Optional telemetry setup must not prevent application startup.
+        logger.warning("FastAPI automatic telemetry configuration failed: %s", exc)
+
+
+async def lifespan(*, config: TelemetryConfig, app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
+    async def wrapped_receive() -> Message:
+        message = await receive()
+        if message["type"] == "lifespan.startup":
+            _configure_or_warn(config)
+        return message
+
+    async def wrapped_send(message: Message) -> None:
+        if message["type"] in {"lifespan.shutdown.complete", "lifespan.shutdown.failed", "lifespan.startup.failed"} and _owned:
+            await run_sync(_flush)
+        await send(message)
+
+    await app(scope, wrapped_receive, wrapped_send)

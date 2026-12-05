@@ -2,7 +2,7 @@
 //! This module builds the `fastrapi` submodules for dependencies, security, exception handlers, OpenAPI and docs.
 
 use super::docs;
-use super::helpers::{add_lazy_attributes, py_dependant, py_helpers};
+use super::helpers::{Listing, add_lazy_attributes, py_dependant, py_helpers};
 use super::placeholder::get_value_or_default;
 use fastrapi_core::path::extract_path_param_names;
 use fastrapi_http::exceptions::deprecation_warning_type;
@@ -252,6 +252,7 @@ pub(crate) fn add_security_imports(parent: &Bound<'_, PyModule>) -> PyResult<()>
         add_lazy_attributes(
             security.getattr(submodule)?.cast()?,
             &[("Doc", "annotated_doc")],
+            Listing::Listed,
         )?;
     }
     Ok(())
