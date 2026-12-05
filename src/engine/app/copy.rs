@@ -73,6 +73,7 @@ impl FastrAPI {
             powered_by_header: self.powered_by_header.clone(),
             openapi_version: self.openapi_version.clone(),
             telemetry: self.telemetry.clone_ref(py),
+            native_telemetry: self.native_telemetry.clone(),
             router: self.router.clone_ref(py),
             static_mounts: self.static_mounts.clone(),
             frontend_mounts: self.frontend_mounts.clone(),

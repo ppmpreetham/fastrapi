@@ -86,7 +86,12 @@ fn build_app(
 ) -> PyResult<PreparedApp> {
     let app_state = app_state(py, event_loop, blueprint).leak();
     let hooks = lifecycle_hooks(py, blueprint)?;
-    let telemetry = Telemetry::new(py, blueprint.telemetry.bind(py).as_any(), app_state);
+    let telemetry = Telemetry::new(
+        py,
+        blueprint.app.bind(py),
+        blueprint.telemetry.bind(py).as_any(),
+        app_state,
+    );
     let router = build_router(
         py,
         app_state,

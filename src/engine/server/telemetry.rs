@@ -22,6 +22,14 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use std::sync::Arc;
 
+/// FastAPI's `NativeTelemetry` for the telemetry `config` of an app.
+pub(crate) fn native_telemetry<'py>(config: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = config.py();
+    py.import(intern!(py, "fastrapi.telemetry._asgi"))?
+        .getattr(intern!(py, "NativeTelemetry"))?
+        .call1((config,))
+}
+
 /// FastAPI's `NativeTelemetry` for one app, created at startup when OpenTelemetry is installed.
 pub(crate) struct Telemetry {
     native: Py<PyAny>,
@@ -29,9 +37,11 @@ pub(crate) struct Telemetry {
 }
 
 impl Telemetry {
-    /// Returns `None` when telemetry is switched off or OpenTelemetry is not installed.
+    /// The telemetry of `app`, which shares its `_native_telemetry`. Returns `None` when
+    /// telemetry is switched off or OpenTelemetry is not installed.
     pub(crate) fn new(
         py: Python<'_>,
+        app: &Bound<'_, PyAny>,
         config: &Bound<'_, PyAny>,
         state: &'static AppState,
     ) -> Option<&'static Self> {
@@ -46,13 +56,8 @@ impl Telemetry {
         }
         // without OpenTelemetry there is nothing to report to. the constructor warns about it.
         py.import(intern!(py, "opentelemetry")).ok()?;
-        let native = py
-            .import(intern!(py, "fastrapi.telemetry._asgi"))
-            .and_then(|module| {
-                module
-                    .getattr(intern!(py, "NativeTelemetry"))?
-                    .call1((config,))
-            })
+        let native = app
+            .getattr(intern!(py, "_native_telemetry"))
             .inspect_err(|err| err.print(py))
             .ok()?;
         Some(Box::leak(Box::new(Self {

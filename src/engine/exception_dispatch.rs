@@ -2,7 +2,9 @@
 //! The functions find the handler for an exception, a validation error or a status code.
 //! They call the handler and convert its result into an HTTP response.
 
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::Response;
 use fastrapi_pyutil::cached_py_import;
 use pyo3::exceptions::{PyException, PyValueError};
@@ -13,8 +15,8 @@ use pyo3::{Py, intern};
 
 use ahash::AHashMap;
 use fastrapi_http::exceptions::{
-    http_status_code, is_default_handler, is_http_exception, plain_server_error,
-    request_validation_error_type, websocket_validation_error_type,
+    ErrorRequest, UnhandledError, http_status_code, is_default_handler, is_http_exception,
+    plain_server_error, request_validation_error_type, websocket_validation_error_type,
 };
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_http::request::py_request::{create_py_request, create_stub_request};
@@ -116,6 +118,17 @@ pub(crate) fn dispatch_exception_handler(
         return None;
     }
     let request = build_request_arg(py, request_input);
+    call_handler(py, server, &handler, request, exc_value)
+}
+
+/// Calls `handler` with the request and the exception, and converts its result.
+fn call_handler(
+    py: Python<'_>,
+    server: EventLoop,
+    handler: &Bound<'_, PyAny>,
+    request: Py<PyAny>,
+    exc_value: &Bound<'_, PyAny>,
+) -> Option<Response> {
     match handler.call1((request, exc_value)) {
         Ok(result) => handler_response(py, server, result)
             .map(|result| result.into_response(plain_server_error())),
@@ -125,6 +138,56 @@ pub(crate) fn dispatch_exception_handler(
             Some(plain_server_error())
         }
     }
+}
+
+/// The handler that FastAPI gives its outermost `ServerErrorMiddleware`: the handler of
+/// `Exception`, else of `500`.
+fn server_error_handler(py: Python<'_>, server: EventLoop) -> Option<Bound<'_, PyAny>> {
+    let registry = server.exception_handlers()?.bind(py);
+    registry
+        .get_item(py.get_type::<PyException>())
+        .ok()
+        .flatten()
+        .or_else(|| registry.get_item(500).ok().flatten())
+        .filter(|handler| !is_default_handler(handler))
+}
+
+/// Whether the app has a handler for the errors that escape its middleware.
+pub(crate) fn has_server_error_handler(py: Python<'_>, server: EventLoop) -> bool {
+    server_error_handler(py, server).is_some()
+}
+
+/// Answers an error that a middleware raises with the server error handler, as FastAPI's
+/// `ServerErrorMiddleware` does, with the `Request` of that middleware. The error stays on the
+/// response, so the ASGI bridge raises it again like Starlette does. The server adds this layer
+/// only to an app with Python middleware and a server error handler, and only when `debug` is
+/// off. A response without an error passes through unchanged.
+pub(crate) async fn handle_server_error(
+    State(server): State<EventLoop>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let Some(UnhandledError(err)) = response.extensions().get::<UnhandledError>().cloned() else {
+        return response;
+    };
+    let handled = Python::attach(|py| {
+        let request = response
+            .extensions_mut()
+            .remove::<ErrorRequest>()
+            .map_or_else(
+                || build_request_arg(py, None),
+                |ErrorRequest(request)| request,
+            );
+        let handler = server_error_handler(py, server)?;
+        call_handler(py, server, &handler, request, err.value(py))
+    });
+    let Some(handled) = handled else {
+        return response;
+    };
+    let mut handled = resolve_pending_handler(handled).await;
+    handled.extensions_mut().insert(UnhandledError(err));
+    handled
 }
 
 pub(crate) fn has_custom_handlers(py: Python<'_>, server: EventLoop) -> bool {

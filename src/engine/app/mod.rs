@@ -181,6 +181,10 @@ pub struct FastrAPI {
     #[pyo3(get, set)]
     pub router: Py<PyAPIRouter>,
 
+    /// FastAPI's `_native_telemetry`, made on first use. A `OnceLock` and not a
+    /// `PyOnceLock`, because the garbage collector reads it without a `Python` token.
+    native_telemetry: OnceLock<Py<PyAny>>,
+
     static_mounts: Vec<Mount<Py<PyStaticFiles>>>,
     frontend_mounts: Vec<FrontendMount>,
     app_mounts: Vec<Mount<Py<Self>>>,

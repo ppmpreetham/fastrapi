@@ -189,14 +189,6 @@ pub(crate) fn render_no_request_json_response(
         Err(err) => return fail(err),
     };
 
-    if result.is_none() {
-        return handler
-            .response
-            .default_status
-            .unwrap_or(StatusCode::NO_CONTENT)
-            .into_response();
-    }
-
     if !is_plain_or_subclass_value(&result) {
         return match convert_response_by_type(
             py,

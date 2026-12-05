@@ -49,6 +49,7 @@ impl FastrAPI {
         .chain(self.static_mounts.iter().map(|mount| mount.app.as_any()))
         .chain(self.host_mounts.iter().map(|mount| mount.app.as_any()))
         .chain(self.docs_routes.get().map(Py::as_any))
+        .chain(self.native_telemetry.get())
         .chain(
             self.asgi_mounts
                 .iter()

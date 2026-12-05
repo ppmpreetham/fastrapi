@@ -2,6 +2,7 @@
 
 use super::{FastrAPI, SetupDocsRoutes, new_asgi_cell};
 use crate::engine::build::blueprint::DocsPaths;
+use crate::engine::server::telemetry::native_telemetry;
 use crate::ffi::decorators::{PyAPIRouter, ensure_routed_path, new_api_router};
 use crate::ffi::routing::route_objects;
 use fastrapi_http::exceptions::{PyFastAPIDeprecationWarning, register_default_handlers};
@@ -374,6 +375,7 @@ impl FastrAPI {
             docs_paths,
             openapi_version: "3.1.0".to_string(),
             telemetry: telemetry_config(py, telemetry)?,
+            native_telemetry: OnceLock::new(),
             // the app object does not exist yet, so `__init__` makes the router of the app.
             // `copy.copy` calls `__new__` alone and then shares the router of the original app.
             router: new_api_router(py, None)?.unbind(),
@@ -409,5 +411,20 @@ impl FastrAPI {
         app.router = router.unbind();
         app.routes_before_docs = routes_before_docs;
         Ok(())
+    }
+
+    /// FastAPI's `NativeTelemetry` of the app. It is made on first use, because
+    /// OpenTelemetry is an optional dependency of fastrapi.
+    #[getter(_native_telemetry)]
+    fn native_telemetry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(native) = self.native_telemetry.get() {
+            return Ok(native.bind(py).clone());
+        }
+        let native = native_telemetry(self.telemetry.bind(py).as_any())?;
+        Ok(self
+            .native_telemetry
+            .get_or_init(|| native.unbind())
+            .bind(py)
+            .clone())
     }
 }

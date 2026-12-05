@@ -22,6 +22,7 @@ use tracing::info;
 
 use super::blueprint::AppBlueprint;
 use super::prometheus::record_prometheus_metrics;
+use crate::engine::exception_dispatch::{handle_server_error, has_server_error_handler};
 use crate::engine::server::websocket::{WebSocketOutcome, with_outcome};
 use fastrapi_http::middleware::PyMiddlewareKind;
 use fastrapi_http::middleware::debug::debug_page;
@@ -45,8 +46,25 @@ pub(super) fn build_stack(
     let mut app = apply_declared(app, container, event_loop, max_body_size, threadpool)?;
     if blueprint.debug {
         app = app.layer(axum_middleware::from_fn(debug_page));
+    } else if has_python_middleware(container)
+        && Python::attach(|py| has_server_error_handler(py, event_loop))
+    {
+        app = app.layer(axum_middleware::from_fn_with_state(
+            event_loop,
+            handle_server_error,
+        ));
     }
     Ok(apply_config_layers(app, blueprint))
+}
+
+/// Whether a declared middleware runs Python code, which can raise an error.
+fn has_python_middleware(container: &MiddlewareContainer) -> bool {
+    container.order.iter().any(|layer| {
+        matches!(
+            layer,
+            DeclaredLayer::Custom(_) | DeclaredLayer::Decorator(_)
+        )
+    })
 }
 
 fn apply_declared(
