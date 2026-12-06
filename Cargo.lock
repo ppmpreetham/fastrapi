@@ -631,6 +631,7 @@ dependencies = [
  "fastrapi-http",
  "fastrapi-pyutil",
  "fastrapi-runtime",
+ "jiter",
  "parking_lot",
  "percent-encoding",
  "pydantic-core-kernel",
