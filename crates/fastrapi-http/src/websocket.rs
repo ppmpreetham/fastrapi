@@ -1,7 +1,7 @@
 //! This module contains the `WebSocket` Python class, which is compatible with starlette.
 //! The class accepts the connection, sends and receives text, bytes, and JSON messages, and closes the connection.
 
-use crate::render::JSON_DUMPS;
+use crate::render::{JSON_DUMPS, JSON_LOADS};
 use crate::request::connection::PyHTTPConnection;
 use crate::response::convert::convert_auto_response;
 use axum::body::Body;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::exceptions::PyWebSocketDisconnect;
-use fastrapi_pyutil::json::{json_to_py_object, write_py_json};
+use fastrapi_pyutil::json::{json_to_py_object, write_plain_json};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyStopAsyncIteration, PyValueError};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -94,29 +94,42 @@ fn binary_mode(mode: &str) -> PyResult<bool> {
     }
 }
 
-/// Starlette serialises with `json.dumps`, which writes `NaN` and `Infinity` where the native writer raises.
+/// Starlette serialises with `json.dumps`: the native writer takes the plain JSON types, and
+/// any other value goes to `json.dumps`, which writes `NaN` and raises on unknown types.
 fn json_payload(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     let mut buf = BytesMut::new();
-    match write_py_json(py, data, &mut (&mut buf).writer()) {
-        Err(err) if err.is_instance_of::<PyValueError>(py) => {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item(pyo3::intern!(py, "ensure_ascii"), false)?;
-            kwargs.set_item(pyo3::intern!(py, "separators"), (",", ":"))?;
-            let text: String = JSON_DUMPS
-                .get(py)?
-                .call((data,), Some(&kwargs))?
-                .extract()?;
-            Ok(Bytes::from(text))
-        }
-        result => result.map(|()| buf.freeze()),
+    if write_plain_json(data, &mut (&mut buf).writer())? {
+        return Ok(buf.freeze());
     }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(pyo3::intern!(py, "ensure_ascii"), false)?;
+    kwargs.set_item(pyo3::intern!(py, "separators"), (",", ":"))?;
+    let text: String = JSON_DUMPS
+        .get(py)?
+        .call((data,), Some(&kwargs))?
+        .extract()?;
+    Ok(Bytes::from(text))
 }
 
 fn parse_json_bytes(bytes: Bytes) -> PyResult<Py<PyAny>> {
     let mut json_buf = Vec::from(bytes);
-    let value = simd_json::to_owned_value(&mut json_buf)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(Python::attach(|py| json_to_py_object(py, &value)))
+    match simd_json::to_owned_value(&mut json_buf) {
+        Ok(value) => Ok(Python::attach(|py| json_to_py_object(py, &value))),
+        Err(error) => Python::attach(|py| python_json(py, &json_buf, &error)),
+    }
+}
+
+/// Starlette's `json.loads(data.decode("utf-8"))`, for a frame the native parser rejects: it
+/// takes `NaN`, `Infinity` and big numbers, and raises `UnicodeDecodeError` or `JSONDecodeError`.
+/// The native parser unescapes strings in place, so a frame with an escape before the error
+/// is no longer the original, and its native error is kept.
+#[cold]
+fn python_json(py: Python<'_>, frame: &[u8], error: &simd_json::Error) -> PyResult<Py<PyAny>> {
+    if frame[..error.index().min(frame.len())].contains(&b'\\') {
+        return Err(PyValueError::new_err(error.to_string()));
+    }
+    let text = PyBytes::new(py, frame).call_method1(pyo3::intern!(py, "decode"), ("utf-8",))?;
+    Ok(JSON_LOADS.get(py)?.call1((text,))?.unbind())
 }
 
 async fn next_message(rx_arc: SharedRx) -> PyResult<WSMessage> {

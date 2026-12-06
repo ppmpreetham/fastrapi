@@ -1,7 +1,7 @@
 //! This module builds the ASGI scope that Python sees for a request.
 //! The scope of a route, of a `call_next` middleware and of an ASGI middleware all start here.
 
-use super::input::RequestInput;
+use super::input::{AppRootPath, AsgiCaller, AsgiMount, RequestInput};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::percent_decode_str;
 use pyo3::exceptions::PyIndexError;
@@ -126,15 +126,7 @@ pub fn http_scope<'py>(
     }
     scope.set_item(intern!(py, "path"), path)?;
     if let Some(mount) = mount {
-        scope.set_item(intern!(py, "root_path"), &*mount.root_path)?;
-        let app_root_path = mount.app_root_path.as_ref().map_or_else(
-            || intern!(py, "").as_any().clone(),
-            |path| path.bind(py).clone(),
-        );
-        scope.set_item(intern!(py, "app_root_path"), app_root_path)?;
-        if let Some(router) = &mount.router {
-            scope.set_item(intern!(py, "router"), router)?;
-        }
+        set_mount_items(&scope, mount)?;
     }
     scope.set_item(intern!(py, "query_string"), input.query_string)?;
     scope.set_item(intern!(py, "headers"), headers)?;
@@ -144,13 +136,53 @@ pub fn http_scope<'py>(
             scope.set_item(intern!(py, "state"), request_state(state.bind(py))?)?;
         }
     }
-    if let Some(client) = input.client() {
-        scope.set_item(intern!(py, "client"), client)?;
+    match input.asgi_caller() {
+        Some(caller) => set_caller_items(&scope, caller)?,
+        None => {
+            if let Some(client) = input.peer_client() {
+                scope.set_item(intern!(py, "client"), client)?;
+            }
+        }
     }
     if let Some(session) = input.session(py)? {
         scope.set_item(intern!(py, "session"), session)?;
     }
     Ok(scope)
+}
+
+/// The `root_path`, `app_root_path` and `router` of an app mounted in another ASGI app.
+#[inline]
+pub(super) fn set_mount_items(scope: &Bound<'_, PyDict>, mount: &AsgiMount) -> PyResult<()> {
+    let py = scope.py();
+    scope.set_item(intern!(py, "root_path"), &*mount.root_path)?;
+    match &mount.app_root_path {
+        AppRootPath::Absent => {}
+        AppRootPath::RootPrefix(len) => scope.set_item(
+            intern!(py, "app_root_path"),
+            mount.root_path.get(..*len).unwrap_or_default(),
+        )?,
+        AppRootPath::Caller(path) => scope.set_item(intern!(py, "app_root_path"), path)?,
+    }
+    if let Some(router) = &mount.router {
+        scope.set_item(intern!(py, "router"), router)?;
+    }
+    Ok(())
+}
+
+/// The `client` of an ASGI caller's scope, and the `scheme` and `server` that differ from the
+/// ones `complete_scope` adds.
+pub(super) fn set_caller_items(scope: &Bound<'_, PyDict>, caller: &AsgiCaller) -> PyResult<()> {
+    let py = scope.py();
+    if let Some((host, port)) = &caller.client {
+        scope.set_item(intern!(py, "client"), (&**host, port))?;
+    }
+    if let Some(scheme) = &caller.scheme {
+        scope.set_item(intern!(py, "scheme"), scheme.text(py))?;
+    }
+    if let Some((host, port)) = &caller.server {
+        scope.set_item(intern!(py, "server"), (&**host, port))?;
+    }
+    Ok(())
 }
 
 /// The path parameters of a request: the ones its `app.host()` pattern captured, then the
@@ -169,14 +201,22 @@ pub(crate) fn path_params<'py>(
     Ok(params)
 }
 
-/// Builds the scope that a raw ASGI app receives. Such an app reads the dict itself, so the
-/// scope is completed at once and the headers are a list.
-pub fn asgi_scope<'py>(py: Python<'py>, input: &RequestInput<'_>) -> PyResult<Bound<'py, PyDict>> {
+/// The headers of a request as the list of `(name, value)` byte pairs of an ASGI scope.
+pub(super) fn header_list<'py>(
+    py: Python<'py>,
+    input: &RequestInput<'_>,
+) -> PyResult<Bound<'py, PyList>> {
     let headers = PyList::empty(py);
     for (name, value) in input.headers {
         headers.append(PyScopeHeaders::pair(py, name, value)?)?;
     }
-    let scope = http_scope(py, input, headers.as_any())?;
+    Ok(headers)
+}
+
+/// Builds the scope that a raw ASGI app receives. Such an app reads the dict itself, so the
+/// scope is completed at once and the headers are a list.
+pub fn asgi_scope<'py>(py: Python<'py>, input: &RequestInput<'_>) -> PyResult<Bound<'py, PyDict>> {
+    let scope = http_scope(py, input, header_list(py, input)?.as_any())?;
     complete_scope(scope.as_any(), input.server_addr())?;
     let asgi = PyDict::new(py);
     asgi.set_item(intern!(py, "version"), intern!(py, "3.0"))?;

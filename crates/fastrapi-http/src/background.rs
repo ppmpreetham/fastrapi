@@ -310,8 +310,18 @@ impl BackgroundJob {
     }
 }
 
-pub trait AfterResponse: Send + 'static {
+pub trait AfterResponse: Send + Sized + 'static {
     fn run(self) -> impl Future<Output = PyResult<()>> + Send;
+
+    /// Starts the work when the response body has ended. By default the work runs later,
+    /// on the Python runtime.
+    fn start(self) {
+        PYTHON_RUNTIME.spawn(async move {
+            if let Err(err) = self.run().await {
+                Python::attach(|py| err.print(py));
+            }
+        });
+    }
 }
 
 pub struct BackgroundRun(pub BackgroundJob, pub EventLoop);
@@ -348,11 +358,7 @@ struct RunAfterBody<J: AfterResponse> {
 impl<J: AfterResponse> RunAfterBody<J> {
     fn finish(&self) {
         if let Some(job) = self.job.lock().take() {
-            PYTHON_RUNTIME.spawn(async move {
-                if let Err(err) = job.run().await {
-                    Python::attach(|py| err.print(py));
-                }
-            });
+            job.start();
         }
     }
 }

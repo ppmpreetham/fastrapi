@@ -2,7 +2,9 @@
 //! The session lives in a signed cookie that is compatible with the starlette `SessionMiddleware`.
 
 use super::{AsgiApp, add_vary, asgi_middleware};
-use crate::request::session::SessionSlot;
+use crate::exceptions::{UnhandledError, server_error_response};
+use crate::render::JSON_DUMPS;
+use crate::request::session::{PySession, SessionSlot};
 use axum::extract::{Request, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
@@ -10,10 +12,11 @@ use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use fastrapi_pyutil::json::write_py_json;
+use fastrapi_pyutil::json::write_dumps_object;
 use hmac::{Hmac, Mac};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use sha1::{Digest, Sha1};
 use smart_default::SmartDefault;
 use std::sync::Arc;
@@ -265,9 +268,7 @@ impl SessionPolicy {
                 return Ok(());
             }
             let cookie = if session.as_super().len() > 0 {
-                let mut json = Vec::new();
-                write_py_json(py, session.as_any(), &mut json)?;
-                let signed = self.signer.sign(&STANDARD.encode(json), unix_now());
+                let signed = self.signer.sign(&session_payload(&session)?, unix_now());
                 Some(
                     HeaderValue::from_str(&format!("{}={signed}{}", self.cookie, self.attributes))
                         .map_err(|_| invalid_cookie())?,
@@ -285,6 +286,18 @@ impl SessionPolicy {
     }
 }
 
+/// The base64 of the session's JSON, as Starlette writes it with `json.dumps` and its defaults.
+/// Plain values are written natively; any other value goes to `json.dumps`, which raises on
+/// most types.
+fn session_payload(session: &Bound<'_, PySession>) -> PyResult<String> {
+    let mut json = Vec::new();
+    if write_dumps_object(session.as_super(), &mut json)? {
+        return Ok(STANDARD.encode(json));
+    }
+    let dumped: PyBackedStr = JSON_DUMPS.get(session.py())?.call1((session,))?.extract()?;
+    Ok(STANDARD.encode(&*dumped))
+}
+
 pub async fn session(
     State(policy): State<Arc<SessionPolicy>>,
     mut request: Request,
@@ -293,8 +306,12 @@ pub async fn session(
     let slot = Arc::new(SessionSlot::new(policy.read(request.headers())));
     request.extensions_mut().insert(Arc::clone(&slot));
     let mut response = next.run(request).await;
-    if let Err(err) = policy.write(&slot, response.headers_mut()) {
-        tracing::error!("session cookie could not be written: {err}");
+    // starlette's server error response comes from outside the session middleware, without a cookie.
+    if response.extensions().get::<UnhandledError>().is_some() {
+        return response;
     }
-    response
+    match policy.write(&slot, response.headers_mut()) {
+        Ok(()) => response,
+        Err(err) => Python::attach(|py| server_error_response(py, &err, None)),
+    }
 }

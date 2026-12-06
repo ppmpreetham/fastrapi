@@ -10,7 +10,7 @@ use fastrapi_runtime::py_bridge;
 use parking_lot::Mutex;
 use pyo3::Bound;
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyType};
@@ -68,6 +68,8 @@ pub struct PyUploadFile {
     pub size: Option<u64>,
     file_content: Bytes,
     cursor: usize,
+    /// whether `close()` closed the in-memory content, as it closes a Starlette upload's file.
+    closed: bool,
     file_obj: Option<Py<PyAny>>,
     headers: Option<Py<PyAny>>,
     raw_headers: Arc<[(String, String)]>,
@@ -116,6 +118,7 @@ impl PyUploadFile {
             size: Some(file_content.len() as u64),
             file_content,
             cursor: 0,
+            closed: false,
             file_obj: None,
             headers: None,
             raw_headers,
@@ -148,6 +151,13 @@ fn spooled_file(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         .get(py)?
         .getattr(pyo3::intern!(py, "SpooledTemporaryFile"))?
         .call((), Some(&kwargs))
+}
+
+/// The awaitable error of a read, write or seek on a closed in-memory file, as Python files raise it.
+fn closed_file(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py_bridge::future_into_py(py, async {
+        Err::<(), _>(PyValueError::new_err("I/O operation on closed file."))
+    })
 }
 
 /// Runs a call on a Python file object on the blocking pool, as Starlette's `run_in_threadpool` does.
@@ -212,32 +222,34 @@ impl PyUploadFile {
     }
 
     #[new]
-    #[pyo3(signature = (file, *, size=None, filename=None, headers=None, content_type=None))]
+    #[pyo3(signature = (file, *, size=None, filename=None, headers=None))]
     fn py_new(
         py: Python<'_>,
         file: Py<PyAny>,
         size: Option<u64>,
         filename: Option<String>,
         headers: Option<Py<PyAny>>,
-        content_type: Option<String>,
     ) -> PyResult<Self> {
         if let Some(upload) = ParsedUpload::take(file.bind(py)) {
             return Ok(upload);
         }
-        let content_type = match (content_type, &headers) {
-            (Some(content_type), _) => Some(content_type),
-            (None, Some(headers)) => headers
-                .bind(py)
-                .call_method1(pyo3::intern!(py, "get"), ("content-type",))?
-                .extract()?,
-            (None, None) => None,
-        };
+        let content_type = headers
+            .as_ref()
+            .map(|headers| {
+                headers
+                    .bind(py)
+                    .call_method1(pyo3::intern!(py, "get"), ("content-type",))?
+                    .extract()
+            })
+            .transpose()?
+            .flatten();
         Ok(Self {
             filename,
             content_type,
             size,
             file_content: Bytes::new(),
             cursor: 0,
+            closed: false,
             file_obj: (!file.is_none(py)).then_some(file),
             headers: headers.filter(|headers| !headers.is_none(py)),
             raw_headers: Arc::from([]),
@@ -250,13 +262,17 @@ impl PyUploadFile {
             return Ok(file.clone_ref(py));
         }
         let file = spooled_file(py)?;
-        if !self.file_content.is_empty() {
-            file.call_method1(
-                pyo3::intern!(py, "write"),
-                (PyBytes::new(py, &self.file_content),),
-            )?;
+        if self.closed {
+            file.call_method0(pyo3::intern!(py, "close"))?;
+        } else {
+            if !self.file_content.is_empty() {
+                file.call_method1(
+                    pyo3::intern!(py, "write"),
+                    (PyBytes::new(py, &self.file_content),),
+                )?;
+            }
+            file.call_method1(pyo3::intern!(py, "seek"), (self.cursor,))?;
         }
-        file.call_method1(pyo3::intern!(py, "seek"), (self.cursor,))?;
         let file = file.unbind();
         self.file_content = Bytes::new();
         self.file_obj = Some(file.clone_ref(py));
@@ -322,6 +338,9 @@ impl PyUploadFile {
             });
         }
 
+        if self.closed {
+            return closed_file(py);
+        }
         let len = self.file_content.len();
         let start = min(self.cursor, len);
         let end = usize::try_from(size).map_or(len, |size| min(start.saturating_add(size), len));
@@ -338,7 +357,19 @@ impl PyUploadFile {
     /// You normally wouldn't use this from a file you read in a request.
     ///
     /// To be awaitable, compatible with async, this is run in threadpool.
-    fn write<'py>(&mut self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
+    fn write<'py>(
+        &mut self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let data: Vec<u8> = data.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "a bytes-like object is required, not '{}'",
+                data.get_type()
+                    .name()
+                    .map_or_default(|name| name.to_string())
+            ))
+        })?;
         self.size = self.size.map(|size| size + data.len() as u64);
         if let Some(file) = &self.file_obj {
             let file = file.clone_ref(py);
@@ -349,6 +380,9 @@ impl PyUploadFile {
             });
         }
 
+        if self.closed {
+            return closed_file(py);
+        }
         if self.cursor.max(self.file_content.len()) + data.len() > SPOOL_MAX_MEM {
             let file = spooled_file(py)?.unbind();
             self.file_obj = Some(file.clone_ref(py));
@@ -381,6 +415,9 @@ impl PyUploadFile {
                     .map(|_| py.None())
             });
         }
+        if self.closed {
+            return closed_file(py);
+        }
         let Ok(cursor) = usize::try_from(offset) else {
             return py_bridge::future_into_py(py, async move {
                 Err::<(), _>(PyValueError::new_err(format!(
@@ -404,6 +441,8 @@ impl PyUploadFile {
                     .map(|_| py.None())
             });
         }
+        self.closed = true;
+        self.file_content = Bytes::new();
         py_bridge::future_into_py(py, async move { Ok(()) })
     }
 }

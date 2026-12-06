@@ -1,6 +1,7 @@
 //! This module contains the Python exception classes of fastrapi.
 //! The classes are Rust pyclasses, and `HTTPException` subclasses the starlette class with a Rust `__init__`.
 
+use crate::asgi::AsgiStatus;
 use crate::config::EXCEPTIONS_MODULE;
 use crate::render::render;
 use crate::status::body_allowed;
@@ -662,18 +663,27 @@ fn response_headers(headers: &Bound<'_, PyAny>) -> HeaderMap {
     map
 }
 
+#[must_use]
 pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
     if !is_http_exception(value) {
         return None;
     }
+    let code = http_status_code(value)?;
+    match StatusCode::from_u16(code) {
+        Ok(status) => status_response(value, status, code),
+        Err(_) => unusual_status_response(value, code),
+    }
+}
+
+/// Starlette's `http_exception_handler`: the JSON detail, or no body when `code` allows none.
+fn status_response(value: &Bound<'_, PyAny>, status: StatusCode, code: u16) -> Option<Response> {
     let py = value.py();
-    let status = StatusCode::from_u16(http_status_code(value)?).ok()?;
     let headers = value
         .getattr(intern!(py, "headers"))
         .ok()
         .filter(|headers| !headers.is_none())
         .map_or_default(|headers| response_headers(&headers));
-    if !body_allowed(status.as_u16()) {
+    if !body_allowed(code) {
         return Some((status, headers).into_response());
     }
     let detail = value.getattr(intern!(py, "detail")).ok()?;
@@ -684,6 +694,15 @@ pub fn http_exception_response(value: &Bound<'_, PyAny>) -> Option<Response> {
         None => dumped_json_response(status, content.as_any())?,
     };
     response.headers_mut().extend(headers);
+    Some(response)
+}
+
+/// The response of a status that `StatusCode` cannot hold, such as 0 or 1000. It is a 500
+/// that the ASGI messages send with the real status.
+#[cold]
+fn unusual_status_response(value: &Bound<'_, PyAny>, code: u16) -> Option<Response> {
+    let mut response = status_response(value, StatusCode::INTERNAL_SERVER_ERROR, code)?;
+    response.extensions_mut().insert(AsgiStatus(code));
     Some(response)
 }
 
@@ -728,19 +747,31 @@ pub fn validation_error_response(value: &Bound<'_, PyAny>) -> Option<Response> {
 #[derive(Clone)]
 pub struct PyWebSocketDisconnect {
     pub code: u16,
-    pub reason: Option<String>,
+    pub reason: String,
 }
 
 #[pymethods]
 impl PyWebSocketDisconnect {
+    /// Starlette keeps `reason or ""`.
     #[new]
     #[pyo3(signature = (code=1000, reason=None))]
-    const fn new(code: u16, reason: Option<String>) -> Self {
-        Self { code, reason }
+    fn new(code: u16, reason: Option<String>) -> Self {
+        Self {
+            code,
+            reason: reason.unwrap_or_default(),
+        }
     }
 
-    #[pyo3(signature = (*_args, **_kwargs))]
-    const fn __init__(&self, _args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) {}
+    /// `BaseException.__new__` keeps the positional arguments as `args`, which the native base
+    /// does not see, so they are set here.
+    #[pyo3(signature = (*args, **_kwargs))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        slf.setattr(intern!(slf.py(), "args"), args)
+    }
 }
 
 #[derive(Clone)]

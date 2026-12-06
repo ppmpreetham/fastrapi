@@ -6,14 +6,16 @@ use fastrapi_runtime::server_state::EventLoop;
 use std::sync::Arc;
 
 use super::registry::PyMiddleware;
+use crate::asgi::has_content_length;
 use crate::exceptions::{ErrorRequest, UnhandledError, plain_server_error, server_error_response};
 use crate::render::{CookieValue, headers, set_cookie};
 use crate::request::input::RequestInput;
 use crate::request::py_request::create_middleware_request;
 use crate::response::convert::convert_auto_response;
-use axum::body::{Body, BodyDataStream, to_bytes};
+use axum::body::{Body, BodyDataStream, HttpBody as _, to_bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::CONTENT_LENGTH;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use bytes::Bytes;
@@ -36,9 +38,25 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 )]
 pub struct PyDownstreamResponse {
     status_code: AtomicU16,
-    #[pyo3(get)]
-    pub raw_headers: Py<PyList>,
+    raw_headers: Py<PyList>,
+    /// the `content-length` of a body of known size. Like the headers of Starlette's response,
+    /// the headers list it, but only once Python reads them.
+    content_length: Mutex<Option<HeaderValue>>,
     stream: BodySlot,
+}
+
+impl PyDownstreamResponse {
+    /// The raw headers, with the `content-length` of a body of known size listed once.
+    fn listed_headers<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyList>> {
+        let raw_headers = self.raw_headers.bind(py);
+        if let Some(length) = self.content_length.lock().take() {
+            raw_headers.append((
+                PyBytes::new(py, CONTENT_LENGTH.as_str().as_bytes()),
+                PyBytes::new(py, length.as_bytes()),
+            ))?;
+        }
+        Ok(raw_headers)
+    }
 }
 
 type BodySlot = Arc<Mutex<Option<BodyDataStream>>>;
@@ -56,7 +74,13 @@ impl PyDownstreamResponse {
     }
 
     #[getter]
+    fn raw_headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.listed_headers(py).cloned()
+    }
+
+    #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.listed_headers(py)?;
         headers(py, &self.raw_headers)
     }
 
@@ -89,6 +113,7 @@ impl PyDownstreamResponse {
         samesite: Option<String>,
         partitioned: bool,
     ) -> PyResult<()> {
+        self.listed_headers(py)?;
         set_cookie(
             py,
             &self.raw_headers,
@@ -125,6 +150,7 @@ impl PyDownstreamResponse {
         partitioned: bool,
     ) -> PyResult<()> {
         let expires = pyo3::types::PyInt::new(py, 0);
+        self.listed_headers(py)?;
         set_cookie(
             py,
             &self.raw_headers,
@@ -309,12 +335,20 @@ fn parts_to_py<'py>(
             PyBytes::new(py, value.as_bytes()),
         ))?;
     }
+    // like the `init_headers` of the Starlette response that `call_next` gives, a body of
+    // known size declares its length.
+    let content_length = body
+        .size_hint()
+        .exact()
+        .filter(|_| has_content_length(parts.status) && !parts.headers.contains_key(CONTENT_LENGTH))
+        .map(HeaderValue::from);
 
     Bound::new(
         py,
         PyDownstreamResponse {
             status_code: AtomicU16::new(parts.status),
             raw_headers: raw_headers.unbind(),
+            content_length: Mutex::new(content_length),
             stream: Arc::new(Mutex::new(Some(body.into_data_stream()))),
         },
     )
@@ -331,6 +365,9 @@ fn py_to_response(py: Python<'_>, value: &Bound<'_, PyAny>) -> Response {
             if let Ok((name, value)) = item.extract::<(&[u8], &[u8])>() {
                 builder = builder.header(name, value);
             }
+        }
+        if let Some(length) = ds.content_length.lock().take() {
+            builder = builder.header(CONTENT_LENGTH, length);
         }
         let body = ds
             .stream

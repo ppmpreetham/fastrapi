@@ -4,6 +4,7 @@
 
 use super::session::{PySession, SessionSlot};
 use crate::background::{PyBackgroundTasks, background_tasks_type};
+use crate::form::text::latin1;
 use axum::extract::ConnectInfo;
 use axum::http::header::COOKIE;
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Uri};
@@ -13,22 +14,99 @@ use fastrapi_core::connection::PeerAddrs;
 use fastrapi_runtime::py_bridge::current_server;
 use fastrapi_runtime::server_state::EventLoop;
 use parking_lot::Mutex;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
+/// A host and port of an ASGI scope, such as its `client` or `server`.
+pub type ScopeAddress = (Box<str>, u16);
+
+/// What the scope of an ASGI caller says about the connection beyond its headers. A request
+/// of the native server has none.
 #[derive(Clone, Debug)]
-pub struct NamedClient(pub Box<str>, pub u16);
+pub struct AsgiCaller {
+    pub client: Option<ScopeAddress>,
+    /// a scheme other than the default one of the scope type, such as `https` or `wss`.
+    pub scheme: Option<CallerScheme>,
+    /// the `server` of a scope without a valid `Host` header, which Starlette's url falls back to.
+    pub server: Option<ScopeAddress>,
+}
+
+/// The `scheme` of an ASGI caller's scope.
+#[derive(Clone, Debug)]
+pub enum CallerScheme {
+    Http,
+    Https,
+    Ws,
+    Wss,
+    Other(Py<PyString>),
+}
+
+impl CallerScheme {
+    /// The scheme of the text of a scope's `scheme`.
+    #[must_use]
+    pub fn new(scheme: Bound<'_, PyString>) -> Self {
+        match scheme.to_str() {
+            Ok("http") => Self::Http,
+            Ok("https") => Self::Https,
+            Ok("ws") => Self::Ws,
+            Ok("wss") => Self::Wss,
+            _ => Self::Other(scheme.unbind()),
+        }
+    }
+
+    /// Whether the scheme is `http` or `ws`, which Starlette's `HTTPSRedirectMiddleware` redirects.
+    #[must_use]
+    pub const fn is_plain(&self) -> bool {
+        matches!(self, Self::Http | Self::Ws)
+    }
+
+    /// The scheme as the text of a scope.
+    #[must_use]
+    pub fn text<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        match self {
+            Self::Http => intern!(py, "http").clone(),
+            Self::Https => intern!(py, "https").clone(),
+            Self::Ws => intern!(py, "ws").clone(),
+            Self::Wss => intern!(py, "wss").clone(),
+            Self::Other(scheme) => scheme.bind(py).clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AsgiMount {
     pub root_path: Box<str>,
     pub path: Box<str>,
-    pub app_root_path: Option<Py<PyAny>>,
+    pub app_root_path: AppRootPath,
     pub router: Option<Py<PyAny>>,
+}
+
+/// The `app_root_path` of a mounted app's scope: the root path of the top app, which
+/// Starlette's `Mount` keeps for `url_for`.
+#[derive(Clone)]
+pub enum AppRootPath {
+    /// the scope has none, as the scope of the top app.
+    Absent,
+    /// the first bytes of the mount's `root_path`: the root path of the app that holds the mount.
+    RootPrefix(usize),
+    /// the `app_root_path` of the ASGI caller's scope.
+    Caller(Py<PyString>),
+}
+
+impl AppRootPath {
+    /// The `app_root_path` of an app that a mount at `root_path`, with this `app_root_path`, holds.
+    #[must_use]
+    pub fn inside(self, root_path: &str) -> Self {
+        match self {
+            Self::Absent => Self::RootPrefix(root_path.len()),
+            kept => kept,
+        }
+    }
 }
 
 /// The path parameters of a route, as (name, raw value) pairs.
@@ -152,11 +230,15 @@ impl<'a> RequestInput<'a> {
         self.server.or_else(current_server)
     }
 
+    /// The connection details of an ASGI caller's scope, `None` on the native server.
     #[must_use]
-    pub fn client(&self) -> Option<(Cow<'a, str>, u16)> {
-        if let Some(NamedClient(host, port)) = self.extensions.get::<NamedClient>() {
-            return Some((Cow::Borrowed(host), *port));
-        }
+    pub fn asgi_caller(&self) -> Option<&'a AsgiCaller> {
+        self.extensions.get::<AsgiCaller>()
+    }
+
+    /// The peer address of a request of the native server.
+    #[must_use]
+    pub fn peer_client(&self) -> Option<(Cow<'a, str>, u16)> {
         self.extensions
             .get::<ConnectInfo<PeerAddrs>>()
             .map(|ConnectInfo(peer)| (Cow::Owned(peer.remote.ip().to_string()), peer.remote.port()))
@@ -239,8 +321,7 @@ impl<'a> RequestInput<'a> {
 
 /// A header value as text. Only a value that is not plain ASCII allocates: it decodes as latin-1, like Starlette.
 pub fn header_text(value: &HeaderValue) -> Cow<'_, str> {
-    value.to_str().map_or_else(
-        |_| Cow::Owned(value.as_bytes().iter().copied().map(char::from).collect()),
-        Cow::Borrowed,
-    )
+    value
+        .to_str()
+        .map_or_else(|_| Cow::Owned(latin1(value.as_bytes())), Cow::Borrowed)
 }

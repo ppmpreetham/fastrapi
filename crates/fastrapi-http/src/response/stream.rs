@@ -22,7 +22,7 @@ use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyMemoryView, PyString};
+use pyo3::types::{PyBytes, PyDict, PyMemoryView, PyString};
 use pyo3::{Bound, intern};
 use pyo3_async_runtimes::TaskLocals;
 use std::io;
@@ -205,7 +205,8 @@ fn stream_chunk(py: Python<'_>, value: &Bound<'_, PyAny>, sse: bool, sep: &str) 
     if let Ok(bytes) = value.cast::<PyBytes>() {
         return Ok(bytes_body(bytes));
     }
-    if value.is_instance_of::<PyByteArray>() || value.is_instance_of::<PyMemoryView>() {
+    // like Starlette, any other chunk is `chunk.encode(...)`, so a bytearray raises.
+    if value.is_instance_of::<PyMemoryView>() {
         let bytes = py.get_type::<PyBytes>().call1((value,))?;
         return Ok(bytes_body(bytes.cast::<PyBytes>()?));
     }
@@ -407,7 +408,8 @@ pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response
                     error!("StreamingResponse failed");
                     Python::attach(|py| error.print(py));
                     guard.background = None;
-                    yield Err(io::Error::other("streaming response failed"));
+                    // the error goes to the ASGI caller, which raises it like Starlette.
+                    yield Err(io::Error::other(error));
                     break;
                 }
             }

@@ -31,23 +31,24 @@ def test_json_response_subclasses_match_fastapi():
     both(run)
 
 
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.filterwarnings("ignore:.*Response is deprecated")
 def test_json_response_subclasses_render():
+    """The bodies are the ones of orjson and ujson, as FastAPI calls them, without either library."""
     r = fastrapi.responses
     app = fastrapi.FastrAPI()
 
     @app.get("/o")
     def o():
-        return r.ORJSONResponse({"a": 1}, status_code=201, headers={"x-a": "1"})
+        return r.ORJSONResponse({"a": 1, 2: [1.0, 1e16]}, status_code=201, headers={"x-a": "1"})
 
     @app.get("/u")
     def u():
-        return r.UJSONResponse({"b": 2})
+        return r.UJSONResponse({"b": "c/d", "e": 1e16})
 
     c = client(app)
-    assert [(x.status_code, x.json(), x.headers.get("x-a")) for x in (c.get("/o"), c.get("/u"))] == [
-        (201, {"a": 1}, "1"),
-        (200, {"b": 2}, None),
+    assert [(x.status_code, x.content, x.headers.get("x-a")) for x in (c.get("/o"), c.get("/u"))] == [
+        (201, b'{"a":1,"2":[1.0,1e16]}', "1"),
+        (200, rb'{"b":"c\/d","e":1e+16}', None),
     ]
 
 

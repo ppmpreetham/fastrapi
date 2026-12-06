@@ -16,6 +16,14 @@ def test_response_api_render_and_charset():
     assert response.charset == "utf-8"
 
 
+@pytest.mark.filterwarnings("ignore:.*Response is deprecated")
+def test_orjson_and_ujson_responses_render_like_their_library():
+    responses = fastrapi.responses
+    assert responses.ORJSONResponse({"ok": True, None: "a/b"}).body == b'{"ok":true,"null":"a/b"}'
+    assert responses.UJSONResponse({"ok": True, "p": "a/b"}).body == rb'{"ok":true,"p":"a\/b"}'
+
+
+@pytest.mark.filterwarnings("ignore:.*Response is deprecated")
 @pytest.mark.parametrize("factory", [
     lambda: fastrapi.responses.HTMLResponse("ok"),
     lambda: fastrapi.responses.JSONResponse({"ok": True}),

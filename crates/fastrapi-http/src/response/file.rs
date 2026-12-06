@@ -5,6 +5,7 @@ use super::file_range::{RangeError, parse_range_header};
 use super::md5::md5_hex;
 use super::object::{RawHeaders, apply_raw_headers, response_status};
 use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES};
+use crate::form::text::latin1;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +15,7 @@ use futures_util::StreamExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyFloat};
 use pyo3::{Bound, PyAny, intern};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -161,24 +162,42 @@ fn stat_etag(mtime: &str, size: &str) -> String {
     format!("\"{}\"", md5_hex(format!("{mtime}-{size}").as_bytes()))
 }
 
+/// Python's `email.utils.formatdate(mtime, usegmt=True)`, which Starlette uses for `last-modified`.
+fn formatdate<'py>(mtime: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = mtime.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "usegmt"), true)?;
+    FORMATDATE.get(py)?.call((mtime,), Some(&kwargs))
+}
+
+/// The `last-modified` of a time before 1970, which httpdate cannot format. Like Starlette, it
+/// comes from Python's `formatdate`, which fails where the platform has no such time.
+#[cold]
+fn pre_epoch_date(py: Python<'_>, mtime: f64) -> PyResult<Option<HeaderValue>> {
+    Ok(HeaderValue::from_str(formatdate(PyFloat::new(py, mtime).as_any())?.extract()?).ok())
+}
+
 /// The headers of Starlette's `set_stat_headers` for a file that the server stats itself.
-fn stat_headers(metadata: &Metadata) -> HeaderMap {
+fn stat_headers(py: Python<'_>, metadata: &Metadata) -> PyResult<HeaderMap> {
     let size = metadata.len();
     let mut headers = HeaderMap::with_capacity(3);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     if let Ok(modified) = metadata.modified() {
-        // httpdate cannot format a time before 1970, so such a file has no `last-modified`.
-        if modified >= UNIX_EPOCH
-            && let Ok(value) = HeaderValue::try_from(httpdate::fmt_http_date(modified))
-        {
+        let mtime = stat_mtime(modified);
+        let last_modified = if modified >= UNIX_EPOCH {
+            HeaderValue::try_from(httpdate::fmt_http_date(modified)).ok()
+        } else {
+            pre_epoch_date(py, mtime)?
+        };
+        if let Some(value) = last_modified {
             headers.insert(header::LAST_MODIFIED, value);
         }
-        let etag = stat_etag(&py_float_repr(stat_mtime(modified)), &size.to_string());
+        let etag = stat_etag(&py_float_repr(mtime), &size.to_string());
         if let Ok(value) = HeaderValue::try_from(etag) {
             headers.insert(header::ETAG, value);
         }
     }
-    headers
+    Ok(headers)
 }
 
 /// Starlette's `FileResponse.set_stat_headers` for a given `stat_result`. It runs once when
@@ -190,9 +209,7 @@ pub(crate) fn set_stat_headers(
     let py = headers.py();
     let size = stat_result.getattr(intern!(py, "st_size"))?.str()?;
     let mtime = stat_result.getattr(intern!(py, "st_mtime"))?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item(intern!(py, "usegmt"), true)?;
-    let modified = FORMATDATE.get(py)?.call((&mtime,), Some(&kwargs))?;
+    let modified = formatdate(&mtime)?;
     let etag = stat_etag(mtime.str()?.to_str()?, size.to_str()?);
     let setdefault = intern!(py, "setdefault");
     headers.call_method1(setdefault, ("content-length", size))?;
@@ -212,7 +229,7 @@ fn file_stat(py: Python<'_>, result: &Bound<'_, PyAny>, path: &str) -> PyResult<
         return Ok((size, HeaderMap::new()));
     }
     match py.detach(|| fs::metadata(path)) {
-        Ok(metadata) if metadata.is_file() => Ok((metadata.len(), stat_headers(&metadata))),
+        Ok(metadata) if metadata.is_file() => Ok((metadata.len(), stat_headers(py, &metadata)?)),
         Ok(_) => Err(PyRuntimeError::new_err(format!(
             "File at path {path} is not a file."
         ))),
@@ -247,8 +264,7 @@ fn requested_ranges(
         .getattr(intern!(result.py(), "max_ranges"))
         .and_then(|value| value.extract::<i64>())
         .map_or(FILE_MAX_RANGES, |value| usize::try_from(value).unwrap_or(0));
-    let latin1: String = range.as_bytes().iter().copied().map(char::from).collect();
-    parse_range_header(&latin1, size, max_ranges)
+    parse_range_header(&latin1(range.as_bytes()), size, max_ranges)
 }
 
 /// One byte range of the body, with its multipart header when there are several ranges.
@@ -406,10 +422,19 @@ fn partial_body(
     (parts, Some(closing))
 }
 
+/// Marks the 400 or 416 answer to a bad `Range` header. Like Starlette, the background task of
+/// the `FileResponse` does not run after it.
+#[derive(Clone, Copy)]
+pub(crate) struct RangeRejected;
+
+/// Marks a whole file shorter than one chunk, which Starlette sends in one body message.
+#[derive(Clone, Copy)]
+pub(crate) struct OneMessage;
+
 /// The plain text 400 or 416 response that Starlette gives for a bad `Range` header.
 #[cold]
 fn range_error_response(err: RangeError, size: u64) -> Response {
-    match err {
+    let mut response = match err {
         RangeError::Malformed(text) => (StatusCode::BAD_REQUEST, text).into_response(),
         RangeError::NotSatisfiable => (
             StatusCode::RANGE_NOT_SATISFIABLE,
@@ -417,7 +442,9 @@ fn range_error_response(err: RangeError, size: u64) -> Response {
             "",
         )
             .into_response(),
-    }
+    };
+    response.extensions_mut().insert(RangeRejected);
+    response
 }
 
 pub fn convert_file_response(
@@ -460,6 +487,9 @@ pub fn convert_file_response(
         .and_then(|value| value.extract::<usize>())
         .unwrap_or(FILE_CHUNK_SIZE)
         .max(1);
+    if closing.is_none() && size < byte_count(chunk_size) {
+        response.extensions_mut().insert(OneMessage);
+    }
     *response.body_mut() = file_stream(path, parts, closing, chunk_size);
     Ok(response)
 }

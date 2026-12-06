@@ -3,6 +3,7 @@
 
 use super::{AsgiApp, add_vary, asgi_middleware};
 use crate::exceptions::plain_server_error;
+use crate::response::file::OneMessage;
 use axum::BoxError;
 use axum::body::{Body, Bytes, HttpBody as _, to_bytes};
 use axum::extract::{Request, State};
@@ -12,7 +13,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use pyo3::prelude::*;
 use smart_default::SmartDefault;
 use std::io::{self, Write};
@@ -181,6 +182,36 @@ fn gzip_stream(body: Body, level: Compression) -> impl Stream<Item = Result<Byte
     }
 }
 
+/// The size that Starlette's `GZipMiddleware` sees in the first body message of a stream:
+/// `Some` when that message is the whole body, `None` when more messages follow. A stream that
+/// ends at once is one empty message, and a `FileResponse` that fits one chunk is one message.
+/// Any other stream is compressed whatever its size. The response keeps all its chunks.
+async fn first_message(response: Response) -> (Response, Option<u64>) {
+    let one_message = response.extensions().get::<OneMessage>().is_some();
+    let (parts, body) = response.into_parts();
+    let mut chunks = body.into_data_stream();
+    let first = chunks.next().await;
+    let second = match first {
+        Some(Ok(_)) if one_message => chunks.next().await,
+        _ => None,
+    };
+    let body = match (first, second) {
+        // the stream stays a stream, so it declares no length, like Starlette's.
+        (None, _) => {
+            return (
+                Response::from_parts(parts, Body::from_stream(chunks)),
+                Some(0),
+            );
+        }
+        (Some(Ok(chunk)), None) if one_message => Body::from(chunk),
+        (first, second) => {
+            Body::from_stream(stream::iter(first.into_iter().chain(second)).chain(chunks))
+        }
+    };
+    let size = body.size_hint().exact();
+    (Response::from_parts(parts, body), size)
+}
+
 pub async fn compress(
     State(config): State<Arc<GZipMiddleware>>,
     request: Request,
@@ -198,7 +229,11 @@ pub async fn compress(
     {
         return response;
     }
-    match response.body().size_hint().exact() {
+    let (response, size) = match response.body().size_hint().exact() {
+        Some(size) => (response, Some(size)),
+        None => first_message(response).await,
+    };
+    match size {
         Some(size) if size < config.minimum_size as u64 => response,
         Some(_) => config.buffered(response, accepts_gzip).await,
         None => config.streamed(response, accepts_gzip),

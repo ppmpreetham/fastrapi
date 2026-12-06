@@ -12,6 +12,7 @@ use pyo3::exceptions::{PyAssertionError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyGenericAlias, PySequence, PyTuple, PyType};
 use pyo3::{Py, intern};
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::str::from_utf8;
 use std::sync::OnceLock;
@@ -50,7 +51,7 @@ pub struct PyClientInfo {
 #[derive(Clone)]
 pub struct PyHTTPConnection {
     pub scope: Py<PyAny>,
-    #[pyo3(get, set)]
+    #[pyo3(get, set, name = "_receive")]
     pub receive: Py<PyAny>,
     headers_cache: OnceLock<Py<PyAny>>,
     query_params_cache: OnceLock<Py<PyAny>>,
@@ -221,12 +222,19 @@ impl PyHTTPConnection {
         let scope = self.scope.bind(py);
 
         if let Ok(base_scope) = scope.call_method0(intern!(py, "copy")) {
-            _ = base_scope.set_item(intern!(py, "path"), "/");
-            _ = base_scope.set_item(intern!(py, "query_string"), PyBytes::new(py, b""));
             let root_path = scope
                 .get_item(intern!(py, "app_root_path"))
                 .or_else(|_| scope.get_item(intern!(py, "root_path")))
                 .unwrap_or_else(|_| intern!(py, "").clone().into_any());
+            // like Starlette, the base path is the root path with a trailing slash.
+            let root: &str = root_path.extract()?;
+            let path = if root.ends_with('/') {
+                Cow::Borrowed(root)
+            } else {
+                Cow::Owned(format!("{root}/"))
+            };
+            _ = base_scope.set_item(intern!(py, "path"), path);
+            _ = base_scope.set_item(intern!(py, "query_string"), PyBytes::new(py, b""));
             _ = base_scope.set_item(intern!(py, "root_path"), root_path);
             let url = PyURL::from_scope(&base_scope)?;
             Py::new(py, url).map(Py::into_any)
@@ -428,7 +436,7 @@ impl PyHTTPConnection {
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
+        let scope = self.get_scope(py)?;
         Ok(scope.get_item(key)?.into())
     }
 
@@ -469,7 +477,7 @@ impl PyHTTPConnection {
         key: &Bound<'_, PyAny>,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
+        let scope = self.get_scope(py)?;
         if scope.contains(key)? {
             Ok(scope.get_item(key)?.into())
         } else {
@@ -483,12 +491,12 @@ impl PyHTTPConnection {
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
+        let scope = self.get_scope(py)?;
         Ok(scope.call_method0(intern!(py, "values"))?.into())
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
+        let scope = self.get_scope(py)?;
         Ok(scope.call_method0(intern!(py, "items"))?.into())
     }
 

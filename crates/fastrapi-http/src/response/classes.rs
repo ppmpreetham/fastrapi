@@ -2,11 +2,15 @@
 
 use super::file::{guess_media_type, set_stat_headers};
 use crate::config::{FILE_CHUNK_SIZE, FILE_MAX_RANGES, LOCATION_ENCODE};
+use crate::exceptions::deprecation_warning_type;
 use crate::macros::{define_response_class, response_api_methods};
 use crate::render::{
     HeadersArg, RenderOverrides, headers as response_headers, init_headers, response_parts,
 };
+use fastrapi_pyutil::cached_py_import;
+use fastrapi_pyutil::json::{JsonLibrary, library_json_bytes};
 use percent_encoding::utf8_percent_encode;
+use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyType};
 use pyo3::{Bound, Py, PyAny, intern, pyclass, pymethods};
@@ -30,8 +34,10 @@ impl PyResponse {
 }
 define_response_class!(PyHTMLResponse, "HTMLResponse", 200);
 define_response_class!(PyJSONResponse, "JSONResponse", 200);
+/// A deprecated `JSONResponse` subclass of FastAPI that writes its JSON as `$library` does.
+/// Like FastAPI's, each instance warns that the class is deprecated.
 macro_rules! json_response_subclass {
-    ($(#[$meta:meta])* $struct_name:ident, $py_name:literal) => {
+    ($(#[$meta:meta])* $struct_name:ident, $py_name:literal, $library:expr) => {
         $(#[$meta])*
         #[pyclass(name = $py_name, module = "fastrapi.responses", extends = PyJSONResponse, subclass)]
         pub struct $struct_name;
@@ -50,11 +56,19 @@ macro_rules! json_response_subclass {
                 background: Option<Py<PyAny>>,
             ) -> PyResult<PyClassInitializer<Self>> {
                 let py = cls.py();
+                PyErr::warn(py, deprecation_warning_type(py), c_str!(concat!(
+                    $py_name,
+                    " is deprecated, FastAPI now serializes data directly to JSON bytes via Pydantic when a return type or response model is set, which is faster and doesn't need a custom response class. Read more in the FastAPI docs: https://fastapi.tiangolo.com/advanced/custom-response/#orjson-or-response-model and https://fastapi.tiangolo.com/tutorial/response-model/"
+                )), 1)?;
                 let overrides = RenderOverrides::of::<Self>(cls);
                 let parts = response_parts(py, $py_name, overrides, content, status_code, headers.map(|headers| headers.0), media_type, background)?;
                 Ok(PyClassInitializer::from(PyResponse::empty(py)?)
                     .add_subclass(PyJSONResponse::from_response_parts(parts))
                     .add_subclass(Self))
+            }
+
+            fn render<'py>(&self, content: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                library_json_bytes(content, $library).map(Bound::into_any)
             }
         }
     };
@@ -75,7 +89,8 @@ json_response_subclass!(
     /// **Note**: `orjson` is not included with FastAPI and must be installed
     /// separately, e.g. `pip install orjson`.
     PyORJSONResponse,
-    "ORJSONResponse"
+    "ORJSONResponse",
+    JsonLibrary::Orjson
 );
 json_response_subclass!(
     /// JSON response using the ujson library to serialize data to JSON.
@@ -92,10 +107,37 @@ json_response_subclass!(
     /// **Note**: `ujson` is not included with FastAPI and must be installed
     /// separately, e.g. `pip install ujson`.
     PyUJSONResponse,
-    "UJSONResponse"
+    "UJSONResponse",
+    JsonLibrary::Ujson
 );
 define_response_class!(PyPlainTextResponse, "PlainTextResponse", 200);
 define_response_class!(PyStreamingResponse, "StreamingResponse", 200);
+
+cached_py_import!(
+    ITERATE_IN_THREADPOOL,
+    "starlette.concurrency",
+    "iterate_in_threadpool"
+);
+
+#[pymethods]
+impl PyStreamingResponse {
+    /// Starlette's `body_iterator`: the content when it is an async iterable, else the
+    /// content iterated in the thread pool.
+    #[getter]
+    fn body_iterator<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let content = self.content.bind(py);
+        if content.hasattr(intern!(py, "__aiter__"))? {
+            return Ok(content.clone());
+        }
+        ITERATE_IN_THREADPOOL.get(py)?.call1((content,))
+    }
+
+    /// A new `body_iterator` is the content that the response streams.
+    #[setter]
+    fn set_body_iterator(&mut self, iterator: Py<PyAny>) {
+        self.content = iterator;
+    }
+}
 
 #[pyclass(
     name = "RedirectResponse",

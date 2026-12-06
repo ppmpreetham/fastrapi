@@ -1,16 +1,24 @@
 //! This module carries ASGI messages between Rust and the `receive` and `send` callables of Python.
 //! It reads a request body from `receive` and sends an axum response through `send`.
 
-use axum::http::StatusCode;
+use axum::Error as AxumError;
+use axum::body::{Body, to_bytes};
+use axum::http::header::CONTENT_LENGTH;
+use axum::http::response::Parts;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use fastrapi_pyutil::body::bytes_body;
 use fastrapi_runtime::py_bridge;
 use futures_util::StreamExt;
+use http_body::Body as _;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList};
+use std::error::Error;
+use std::io;
+use std::iter::successors;
 
 /// Awaits one message from an ASGI `receive` callable.
 pub async fn asgi_receive(
@@ -118,7 +126,49 @@ impl ResponseMessages {
     }
 }
 
-/// Sends `http.response.start`, then one `http.response.body` message per body frame.
+/// The status of a response that `http::StatusCode` cannot hold, such as the 0 or 1000 of an
+/// `HTTPException`. The response itself carries a 500, which only the ASGI messages replace.
+#[derive(Clone, Copy)]
+pub struct AsgiStatus(pub u16);
+
+/// The status that the ASGI messages carry.
+fn asgi_status(parts: &Parts) -> u16 {
+    match parts.status {
+        StatusCode::INTERNAL_SERVER_ERROR => parts
+            .extensions
+            .get::<AsgiStatus>()
+            .map_or(500, |&AsgiStatus(status)| status),
+        status => status.as_u16(),
+    }
+}
+
+/// Like Starlette's `init_headers` and hyper, a 1xx, 204 or 304 response has no `content-length`.
+pub(crate) const fn has_content_length(status: u16) -> bool {
+    !(status < 200 || matches!(status, 204 | 304))
+}
+
+/// The Python exception that ended a response body, or a `RuntimeError` with the error text.
+/// A stream carries its exception in an `io::Error`, which layers may wrap again.
+#[cold]
+fn body_error(err: AxumError) -> PyErr {
+    let err = err.into_inner();
+    let root: &(dyn Error + 'static) = &*err;
+    successors(Some(root), |&err| err.source())
+        .find_map(|err| {
+            err.downcast_ref::<PyErr>().or_else(|| {
+                err.downcast_ref::<io::Error>()?
+                    .get_ref()?
+                    .downcast_ref::<PyErr>()
+            })
+        })
+        .map_or_else(
+            || PyRuntimeError::new_err(err.to_string()),
+            |py_err| Python::attach(|py| py_err.clone_ref(py)),
+        )
+}
+
+/// Sends `http.response.start`, then the body: like Starlette, a body of known size goes in
+/// one `http.response.body` message, and a stream in one message per frame and a last empty one.
 pub async fn send_response(
     locals: &py_bridge::TaskLocals,
     send: &Py<PyAny>,
@@ -134,11 +184,23 @@ pub async fn send_response_as(
     resp: Response,
     messages: ResponseMessages,
 ) -> PyResult<()> {
-    let (parts, body) = resp.into_parts();
+    let (mut parts, body) = resp.into_parts();
+    let status = asgi_status(&parts);
+    let exact_size = body.size_hint().exact();
+    if !has_content_length(status) {
+        parts.headers.remove(CONTENT_LENGTH);
+    } else if let Some(size) = exact_size
+        && !parts.headers.contains_key(CONTENT_LENGTH)
+    {
+        // like hyper and Starlette's `init_headers`, a body of known size declares its length.
+        parts
+            .headers
+            .insert(CONTENT_LENGTH, HeaderValue::from(size));
+    }
     let start = Python::attach(|py| -> PyResult<Py<PyAny>> {
         let msg = PyDict::new(py);
         msg.set_item(intern!(py, "type"), messages.start())?;
-        msg.set_item(intern!(py, "status"), parts.status.as_u16())?;
+        msg.set_item(intern!(py, "status"), status)?;
         let headers = PyList::empty(py);
         for (name, value) in &parts.headers {
             headers.append((
@@ -150,23 +212,42 @@ pub async fn send_response_as(
         Ok(msg.unbind().into_any())
     })?;
     asgi_call(locals, send, start).await?;
-
-    let mut frames = body.into_data_stream();
-    while let Some(chunk) = frames.next().await {
-        let chunk = chunk.map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        if !chunk.is_empty() {
-            asgi_call(locals, send, body_message(messages, &chunk, true)?).await?;
-        }
+    if exact_size.is_some() {
+        let body = to_bytes(body, usize::MAX).await.map_err(body_error)?;
+        return asgi_call(locals, send, body_message(messages, &body, None)?).await;
     }
-    asgi_call(locals, send, body_message(messages, &[], false)?).await
+    send_frames(locals, send, body, messages).await
 }
 
-fn body_message(messages: ResponseMessages, chunk: &[u8], more_body: bool) -> PyResult<Py<PyAny>> {
+async fn send_frames(
+    locals: &py_bridge::TaskLocals,
+    send: &Py<PyAny>,
+    body: Body,
+    messages: ResponseMessages,
+) -> PyResult<()> {
+    let mut frames = body.into_data_stream();
+    while let Some(chunk) = frames.next().await {
+        let chunk = chunk.map_err(body_error)?;
+        if !chunk.is_empty() {
+            asgi_call(locals, send, body_message(messages, &chunk, Some(true))?).await?;
+        }
+    }
+    asgi_call(locals, send, body_message(messages, &[], Some(false))?).await
+}
+
+/// One body message. A body sent in one message has no `more_body` key, like Starlette's.
+fn body_message(
+    messages: ResponseMessages,
+    chunk: &[u8],
+    more_body: Option<bool>,
+) -> PyResult<Py<PyAny>> {
     Python::attach(|py| {
         let msg = PyDict::new(py);
         msg.set_item(intern!(py, "type"), messages.body())?;
         msg.set_item(intern!(py, "body"), PyBytes::new(py, chunk))?;
-        msg.set_item(intern!(py, "more_body"), more_body)?;
+        if let Some(more_body) = more_body {
+            msg.set_item(intern!(py, "more_body"), more_body)?;
+        }
         Ok(msg.unbind().into_any())
     })
 }

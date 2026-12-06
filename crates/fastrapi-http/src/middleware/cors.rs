@@ -2,6 +2,7 @@
 //! It reads the CORS configuration from Python keyword arguments and answers CORS requests like Starlette.
 
 use super::{AsgiApp, add_vary, asgi_middleware};
+use crate::exceptions::UnhandledError;
 use axum::extract::{Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
@@ -295,6 +296,9 @@ pub async fn cors(State(policy): State<Arc<CorsPolicy>>, request: Request, next:
         return policy.preflight(request.headers(), origin);
     }
     let mut response = next.run(request).await;
-    policy.simple(response.headers_mut(), origin.as_ref());
+    // starlette's server error response comes from outside the CORS middleware, without its headers.
+    if response.extensions().get::<UnhandledError>().is_none() {
+        policy.simple(response.headers_mut(), origin.as_ref());
+    }
     response
 }

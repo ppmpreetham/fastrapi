@@ -7,11 +7,11 @@ use super::input::RequestInput;
 use super::scope::{PyScopeHeaders, http_scope, path_params};
 use crate::exceptions::http_exception;
 use crate::form::parse::{FormLimits, PyFormCall, parse_form, to_form_data};
+use crate::render::JSON_LOADS;
 use axum::http::HeaderMap;
 use axum::http::header::COOKIE;
 use bytes::Bytes;
 use fastrapi_pyutil::body::bytes_body;
-use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::STARLETTE_HEADERS;
 use fastrapi_runtime::py_bridge;
 use futures_util::FutureExt;
@@ -23,8 +23,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OnceCell;
-
-cached_py_import!(JSON_MODULE, "json");
 
 /// Upper bound on the up-front body allocation; a client-supplied `Content-Length` must not size it.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
@@ -55,6 +53,38 @@ fn process_asgi_message(message: &Bound<'_, PyAny>, full_body: &mut Vec<u8>) -> 
     Ok(!more_body)
 }
 
+/// The request body that the server read before the endpoint runs.
+pub enum ReadBody {
+    /// FastAPI reads the body for the body fields, so `stream()` replays it.
+    Fields(Bytes),
+    /// the body is read ahead only for the `Request`, so its first `stream()` consumes it.
+    Ahead(Bytes),
+}
+
+/// How far user code read the body, as Starlette tracks it with `_body` and `_stream_consumed`.
+#[derive(Clone)]
+enum BodyRead {
+    Unread,
+    /// `stream()` gave the stream of this Starlette request. Once that stream ended, the body
+    /// and a new stream are gone.
+    Streaming(Py<PyAny>),
+    /// `body()` or FastAPI read the body, so `stream()` replays it.
+    Cached,
+}
+
+impl BodyRead {
+    /// Whether a stream that `stream()` gave read the last message, as Starlette's `_stream_consumed`.
+    fn stream_ended(&self, py: Python<'_>) -> PyResult<bool> {
+        match self {
+            Self::Streaming(request) => request
+                .bind(py)
+                .getattr(intern!(py, "_stream_consumed"))?
+                .is_truthy(),
+            Self::Unread | Self::Cached => Ok(false),
+        }
+    }
+}
+
 /// Creates the `Request` of a middleware, which has no path parameters and reads the body
 /// through `receive`.
 pub fn create_middleware_request<'py>(
@@ -70,6 +100,7 @@ pub fn create_middleware_request<'py>(
     let request = PyRequest {
         send: py.None(),
         body_cache: Arc::new(OnceCell::new()),
+        body_read: BodyRead::Unread,
         raw_headers: Some(headers),
     };
     Bound::new(py, PyClassInitializer::from(conn).add_subclass(request))
@@ -78,7 +109,7 @@ pub fn create_middleware_request<'py>(
 pub fn create_py_request(
     py: Python<'_>,
     input: &RequestInput<'_>,
-    raw_body: Option<Bytes>,
+    body: Option<ReadBody>,
 ) -> PyResult<Py<PyAny>> {
     let headers = Arc::new(input.headers.clone());
     let scope_headers = Bound::new(py, PyScopeHeaders::new(Arc::clone(&headers)))?;
@@ -90,7 +121,7 @@ pub fn create_py_request(
         py,
         scope.into_any().unbind(),
         Some(headers),
-        raw_body,
+        body,
         input.server_addr(),
     )?;
     Ok(bound_req.into_any().unbind())
@@ -135,79 +166,53 @@ fn starlette_headers<'py>(
 )]
 #[derive(Clone)]
 pub struct PyRequest {
-    #[pyo3(get, set)]
+    #[pyo3(get, set, name = "_send")]
     pub send: Py<PyAny>,
     pub(crate) body_cache: Arc<OnceCell<Bytes>>,
+    body_read: BodyRead,
     pub(crate) raw_headers: Option<Arc<HeaderMap>>,
 }
 
 impl PyRequest {
+    /// The form of a body that the server already read, parsed at once with the default limits.
+    pub fn read_form<'py>(self_: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = self_.py();
+        let raw = self_.borrow().body_cache.get().cloned().unwrap_or_default();
+        let content_type = self_.as_super().borrow().content_type(py);
+        let parsed = parse_form(&content_type, raw, FormLimits::default())
+            .now_or_never()
+            .ok_or_else(|| PyRuntimeError::new_err("the form parser did not finish"))?
+            .map_err(|message| http_exception(py, 400, Some(&message), None))?;
+        to_form_data(py, parsed).map(|value| value.bind(py).clone())
+    }
+
     pub fn create_bound(
         py: Python<'_>,
         scope: Py<PyAny>,
         headers: Option<Arc<HeaderMap>>,
-        raw_body: Option<Bytes>,
+        body: Option<ReadBody>,
         server: Option<SocketAddr>,
     ) -> PyResult<Bound<'_, Self>> {
         let conn = PyHTTPConnection::from_scope(scope, py.None()).with_server(server);
+        let (body_read, bytes) = match body {
+            Some(ReadBody::Fields(bytes)) => (BodyRead::Cached, Some(bytes)),
+            Some(ReadBody::Ahead(bytes)) => (BodyRead::Unread, Some(bytes)),
+            None => (BodyRead::Unread, None),
+        };
         let req = Self {
             send: py.None(),
-            body_cache: Arc::new(OnceCell::new()),
+            body_cache: Arc::new(OnceCell::new_with(bytes)),
+            body_read,
             raw_headers: headers,
         };
-
-        if let Some(bytes) = raw_body {
-            _ = req.body_cache.set(bytes);
-        }
 
         let initializer = PyClassInitializer::from(conn).add_subclass(req);
         Bound::new(py, initializer)
     }
+}
 
-    fn read_body<'py>(
-        &self,
-        py: Python<'py>,
-        conn: &PyHTTPConnection,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(bytes) = self.body_cache.get() {
-            return ready(py, PyBytes::new(py, bytes).into_any());
-        }
-        let Some((receive, content_length)) = conn.body_source(py) else {
-            return ready(py, PyBytes::new(py, &[]).into_any());
-        };
-        let body_cell = self.body_cache.clone();
-        let locals = py_bridge::get_current_locals(py)?;
-
-        py_bridge::future_into_py_with_locals(py, locals.clone(), async move {
-            let body: Bytes = body_cell
-                .get_or_try_init(|| async {
-                    let mut full_body = content_length.map_or_else(Vec::new, |len| {
-                        Vec::with_capacity(len.min(MAX_INITIAL_BODY_CAPACITY))
-                    });
-
-                    loop {
-                        let fut = Python::attach(|py| -> PyResult<_> {
-                            let awaitable = receive.bind(py).call0()?;
-                            py_bridge::into_future_with_locals(&locals, awaitable)
-                        })?;
-
-                        let message = fut.await?;
-
-                        let done = Python::attach(|py| {
-                            process_asgi_message(message.bind(py), &mut full_body)
-                        })?;
-
-                        if done {
-                            break;
-                        }
-                    }
-                    Ok::<Bytes, PyErr>(full_body.into())
-                })
-                .await?
-                .clone();
-            Python::attach(|py| Ok(PyBytes::new(py, &body).into_any().unbind()))
-        })
-    }
+fn stream_consumed() -> PyErr {
+    PyRuntimeError::new_err("Stream consumed")
 }
 
 #[pyclass(frozen, name = "_ReadyAwaitable", module = "fastrapi.requests")]
@@ -307,6 +312,7 @@ impl PyRequest {
         let req = Self {
             send: send.unwrap_or_else(|| py.None()),
             body_cache: Arc::new(OnceCell::new()),
+            body_read: BodyRead::Unread,
             raw_headers: None,
         };
         Ok(PyClassInitializer::from(conn).add_subclass(req))
@@ -345,30 +351,65 @@ impl PyRequest {
         })
     }
 
-    fn body<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let conn: &Bound<'py, PyHTTPConnection> = self_.as_super();
-        let conn_borrow = conn.borrow();
-        let req_borrow = self_.borrow();
-        req_borrow.read_body(py, &conn_borrow)
+    /// The body, read once. Like Starlette, it is gone after `stream()` consumed it.
+    fn body<'py>(self_: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = self_.py();
+        let body_cell = {
+            let mut request = self_.borrow_mut();
+            if request.body_read.stream_ended(py)? {
+                return py_bridge::future_into_py(py, async { Err::<(), _>(stream_consumed()) });
+            }
+            request.body_read = BodyRead::Cached;
+            if let Some(bytes) = request.body_cache.get() {
+                return ready(py, PyBytes::new(py, bytes).into_any());
+            }
+            Arc::clone(&request.body_cache)
+        };
+        // the base class shares the borrow flag, so the request borrow ends first.
+        let Some((receive, content_length)) = self_.as_super().borrow().body_source(py) else {
+            return ready(py, PyBytes::new(py, &[]).into_any());
+        };
+        let locals = py_bridge::get_current_locals(py)?;
+
+        py_bridge::future_into_py_with_locals(py, locals.clone(), async move {
+            let body: Bytes = body_cell
+                .get_or_try_init(|| async {
+                    let mut full_body = content_length.map_or_else(Vec::new, |len| {
+                        Vec::with_capacity(len.min(MAX_INITIAL_BODY_CAPACITY))
+                    });
+
+                    loop {
+                        let fut = Python::attach(|py| -> PyResult<_> {
+                            let awaitable = receive.bind(py).call0()?;
+                            py_bridge::into_future_with_locals(&locals, awaitable)
+                        })?;
+
+                        let message = fut.await?;
+
+                        let done = Python::attach(|py| {
+                            process_asgi_message(message.bind(py), &mut full_body)
+                        })?;
+
+                        if done {
+                            break;
+                        }
+                    }
+                    Ok::<Bytes, PyErr>(full_body.into())
+                })
+                .await?
+                .clone();
+            Python::attach(|py| Ok(PyBytes::new(py, &body).into_any().unbind()))
+        })
     }
 
     fn json<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let conn: &Bound<'py, PyHTTPConnection> = self_.as_super();
-        let conn_borrow = conn.borrow();
-        let req_borrow = self_.borrow();
-        let body_awaitable = req_borrow.read_body(py, &conn_borrow)?;
+        let body_awaitable = Self::body(self_)?;
         let locals = py_bridge::get_current_locals(py)?;
         let body_fut = py_bridge::into_future_with_locals(&locals, body_awaitable)?;
         py_bridge::future_into_py_with_locals(py, locals, async move {
             let body_bytes: Py<PyAny> = body_fut.await?;
 
-            Python::attach(|py| {
-                let bytes = body_bytes.bind(py);
-                let obj = JSON_MODULE
-                    .get(py)?
-                    .call_method1(intern!(py, "loads"), (bytes,))?;
-                Ok(obj.unbind())
-            })
+            Python::attach(|py| Ok(JSON_LOADS.get(py)?.call1((body_bytes,))?.unbind()))
         })
     }
 
@@ -381,21 +422,18 @@ impl PyRequest {
         py: Python<'py>,
         max_files: f64,
         max_fields: f64,
-        max_part_size: usize,
+        max_part_size: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let limits = FormLimits {
             files: max_files,
             fields: max_fields,
             part_size: max_part_size,
         };
-        let conn: &Bound<'py, PyHTTPConnection> = self_.as_super();
-        let conn_borrow = conn.borrow();
-        let req_borrow = self_.borrow();
-        let body_awaitable = req_borrow.read_body(py, &conn_borrow)?;
-        let content_type = conn_borrow.content_type(py);
+        let body_awaitable = Self::body(self_)?;
+        let content_type = self_.as_super().borrow().content_type(py);
         let locals = py_bridge::get_current_locals(py)?;
         let body_fut = py_bridge::into_future_with_locals(&locals, body_awaitable)?;
-        let body_cell = req_borrow.body_cache.clone();
+        let body_cell = self_.borrow().body_cache.clone();
 
         let parsed = py_bridge::future_into_py_with_locals(py, locals, async move {
             let body_bytes: Py<PyAny> = body_fut.await?;
@@ -420,18 +458,6 @@ impl PyRequest {
         Bound::new(py, PyFormCall::new(parsed)).map(Bound::into_any)
     }
 
-    fn form_sync<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let conn: &Bound<'py, PyHTTPConnection> = self_.as_super();
-        let request = self_.borrow();
-        let raw = request.body_cache.get().cloned().unwrap_or_default();
-        let content_type = conn.borrow().content_type(py);
-        let parsed = parse_form(&content_type, raw, FormLimits::default())
-            .now_or_never()
-            .ok_or_else(|| PyRuntimeError::new_err("the form parser did not finish"))?
-            .map_err(|message| http_exception(py, 400, Some(&message), None))?;
-        to_form_data(py, parsed).map(|value| value.bind(py).clone())
-    }
-
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         py_bridge::future_into_py(py, async move { Ok(()) })
     }
@@ -442,15 +468,22 @@ impl PyRequest {
 
     fn stream<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let receive = self_.getattr(intern!(py, "receive"))?;
-        let request = self_.borrow();
-        let starlette =
-            self_
-                .as_super()
-                .borrow()
-                .starlette_request(py, Some(receive), &request.send)?;
-        if let Some(body) = request.body_cache.get() {
-            starlette.setattr(intern!(py, "_body"), PyBytes::new(py, body.as_ref()))?;
+        let send = self_.borrow().send.clone_ref(py);
+        let starlette = self_
+            .as_super()
+            .borrow()
+            .starlette_request(py, Some(receive), &send)?;
+        let mut request = self_.borrow_mut();
+        if let BodyRead::Cached = request.body_read {
+            let body = request.body_cache.get().map_or(&b""[..], |body| body);
+            starlette.setattr(intern!(py, "_body"), PyBytes::new(py, body))?;
+        } else {
+            if request.body_read.stream_ended(py)? {
+                starlette.setattr(intern!(py, "_stream_consumed"), true)?;
+            }
+            request.body_read = BodyRead::Streaming(starlette.clone().unbind());
         }
+        drop(request);
         starlette.call_method0(intern!(py, "stream"))
     }
 

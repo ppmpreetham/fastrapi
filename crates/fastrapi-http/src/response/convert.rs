@@ -5,7 +5,7 @@ use super::classes::{
     PyFileResponse, PyHTMLResponse, PyJSONResponse, PyPlainTextResponse, PyRedirectResponse,
     PyStreamingResponse, quoted_location,
 };
-use super::file::convert_file_response;
+use super::file::{RangeRejected, convert_file_response};
 use super::model::{
     ResponseFormatter, ResponseType, dump_response_model, response_adapter,
     serialize_response_model,
@@ -42,6 +42,17 @@ fn null_json_response(status: StatusCode) -> Response {
         status,
         [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
         Bytes::from_static(b"null"),
+    )
+        .into_response()
+}
+
+/// The JSON response of a status without a body, such as 204: like FastAPI's `JSONResponse`,
+/// it keeps its content type.
+#[cold]
+fn empty_json_response(status: StatusCode) -> Response {
+    (
+        status,
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
     )
         .into_response()
 }
@@ -97,6 +108,7 @@ pub fn convert_response_by_type(
     };
     if let Some(background) = background {
         if !matches!(kind, ResponseKind::Streaming | ResponseKind::Sse)
+            && response.extensions().get::<RangeRejected>().is_none()
             && let Some(event_loop) = current_server()
         {
             response = run_after_body(
@@ -149,11 +161,12 @@ fn convert_response_value(
             ResponseType::Json | ResponseType::Auto if body_allowed(status) => {
                 return Ok(null_json_response(status));
             }
+            ResponseType::Json | ResponseType::Auto => return Ok(empty_json_response(status)),
             ResponseType::Custom
             | ResponseType::PlainText
             | ResponseType::Html
             | ResponseType::Redirect => {}
-            _ => return Ok(status.into_response()),
+            ResponseType::File => return Ok(status.into_response()),
         }
     }
 
@@ -178,7 +191,7 @@ fn convert_response_value(
                 )
                     .into_response()
             } else {
-                default_status.into_response()
+                empty_json_response(default_status)
             };
             return Ok(response);
         }

@@ -3,7 +3,7 @@
 
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::SIMPLE_COOKIE;
-use fastrapi_pyutil::json::plain_json_bytes;
+use fastrapi_pyutil::json::{JsonLibrary, library_json_bytes, plain_json_bytes};
 use pyo3::exceptions::{PyAssertionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyType};
@@ -44,6 +44,7 @@ impl FromPyObject<'_, '_> for CookieValue {
 }
 
 cached_py_import!(pub(crate) JSON_DUMPS, "json", "dumps");
+cached_py_import!(pub(crate) JSON_LOADS, "json", "loads");
 cached_py_import!(METHOD_DESCRIPTOR, "types", "MethodDescriptorType");
 cached_py_import!(GETSET_DESCRIPTOR, "types", "GetSetDescriptorType");
 cached_py_import!(WRAPPER_DESCRIPTOR, "types", "WrapperDescriptorType");
@@ -196,21 +197,41 @@ pub fn render<'py>(
     kind: &str,
     charset: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if matches!(kind, "JSONResponse" | "ORJSONResponse" | "UJSONResponse") {
-        if charset.eq_ignore_ascii_case("utf-8")
-            && let Some(rendered) = plain_json_bytes(content)?
-        {
-            return Ok(rendered.into_any());
-        }
-        let kwargs = PyDict::new(py);
-        kwargs.set_item(intern!(py, "ensure_ascii"), false)?;
-        kwargs.set_item(intern!(py, "allow_nan"), false)?;
-        kwargs.set_item(intern!(py, "separators"), (",", ":"))?;
-        return JSON_DUMPS
-            .get(py)?
-            .call((content,), Some(&kwargs))?
-            .call_method1(intern!(py, "encode"), (charset,));
+    match kind {
+        "JSONResponse" => render_json(py, content, charset),
+        "ORJSONResponse" => library_json_bytes(content, JsonLibrary::Orjson).map(Bound::into_any),
+        "UJSONResponse" => library_json_bytes(content, JsonLibrary::Ujson).map(Bound::into_any),
+        _ => render_text(py, content, charset),
     }
+}
+
+/// Starlette's `JSONResponse.render`.
+fn render_json<'py>(
+    py: Python<'py>,
+    content: &Bound<'py, PyAny>,
+    charset: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    if charset.eq_ignore_ascii_case("utf-8")
+        && let Some(rendered) = plain_json_bytes(content)?
+    {
+        return Ok(rendered.into_any());
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(intern!(py, "ensure_ascii"), false)?;
+    kwargs.set_item(intern!(py, "allow_nan"), false)?;
+    kwargs.set_item(intern!(py, "separators"), (",", ":"))?;
+    JSON_DUMPS
+        .get(py)?
+        .call((content,), Some(&kwargs))?
+        .call_method1(intern!(py, "encode"), (charset,))
+}
+
+/// Starlette's `Response.render`.
+fn render_text<'py>(
+    py: Python<'py>,
+    content: &Bound<'py, PyAny>,
+    charset: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     if content.is_none() {
         return Ok(PyBytes::new(py, b"").into_any());
     }

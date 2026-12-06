@@ -2,6 +2,7 @@
 //! It reads `multipart/form-data` and `application/x-www-form-urlencoded` data and makes a `FormData` object for Python.
 
 use super::data::PyFormData;
+use super::text::{urlencoded_bytes, utf8_or_latin1};
 use super::upload_file::PyUploadFile;
 use bytes::Bytes;
 use fastrapi_runtime::py_bridge;
@@ -17,6 +18,8 @@ use std::sync::{Arc, OnceLock};
 const MULTIPART: &str = "multipart/form-data";
 /// Starlette's message for a multipart request without a boundary.
 pub const MISSING_BOUNDARY: &str = "Missing boundary in multipart.";
+/// Starlette's message for a multipart body that does not parse.
+pub const INVALID_MULTIPART: &str = "Invalid multipart data.";
 const URLENCODED: &str = "application/x-www-form-urlencoded";
 
 pub(crate) enum FormEntry {
@@ -34,7 +37,8 @@ pub(crate) enum FormEntry {
 pub(crate) struct FormLimits {
     pub files: f64,
     pub fields: f64,
-    pub part_size: usize,
+    /// like Starlette, a negative size lets no part through.
+    pub part_size: i64,
 }
 
 impl Default for FormLimits {
@@ -52,7 +56,7 @@ impl FormLimits {
     const NONE: Self = Self {
         files: f64::INFINITY,
         fields: f64::INFINITY,
-        part_size: usize::MAX,
+        part_size: i64::MAX,
     };
 
     fn count(limit: f64, count: &mut usize, kind: &str) -> Result<(), String> {
@@ -75,7 +79,7 @@ impl FormLimits {
     }
 
     fn size(&self, size: usize, kind: &str) -> Result<(), String> {
-        if size > self.part_size {
+        if i64::try_from(size).unwrap_or(i64::MAX) > self.part_size {
             return Err(format!(
                 "{kind} exceeded maximum size of {}KB.",
                 self.part_size / 1024
@@ -112,6 +116,36 @@ pub fn read_form_data(
     to_form_data(py, entries).map(Some)
 }
 
+/// Where the first boundary of a multipart body starts, like python-multipart: after a leading
+/// line break it skips to the first `-`, and there the body must start with its boundary.
+/// `None` means the body does not parse.
+#[must_use]
+pub fn boundary_start(raw: &[u8], boundary: &str) -> Option<usize> {
+    let start = match raw.first() {
+        Some(b'\r' | b'\n') => raw
+            .iter()
+            .position(|byte| *byte == b'-')
+            .unwrap_or(raw.len()),
+        _ => 0,
+    };
+    let rest = &raw[start..];
+    (rest.is_empty()
+        || rest
+            .strip_prefix(b"--")
+            .is_some_and(|rest| rest.starts_with(boundary.as_bytes())))
+    .then_some(start)
+}
+
+/// The name of an uploaded file. Like python-multipart, a Windows path keeps only its last part.
+#[must_use]
+pub fn client_filename(filename: &str) -> &str {
+    if filename.get(1..3) == Some(":\\") || filename.starts_with("\\\\") {
+        filename.rsplit('\\').next().unwrap_or(filename)
+    } else {
+        filename
+    }
+}
+
 /// Only the media type is case-insensitive: the boundary keeps its case.
 fn has_media_type(content_type: &str, media_type: &str) -> bool {
     content_type
@@ -124,9 +158,11 @@ fn parse_urlencoded(raw: &[u8], limits: FormLimits) -> Result<Vec<FormEntry>, St
     raw.split(|byte| *byte == b'&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
+            // like Starlette, the size counts the raw bytes, before they become latin-1 text.
             limits.size(pair.len() - usize::from(pair.contains(&b'=')), "Field")?;
             FormLimits::count(limits.fields, &mut fields, "fields")?;
-            let (key, value) = form_urlencoded::parse(pair).next().unwrap_or_default();
+            let pair = urlencoded_bytes(pair);
+            let (key, value) = form_urlencoded::parse(&pair).next().unwrap_or_default();
             Ok(FormEntry::Text(key.into_owned(), value.into_owned()))
         })
         .collect()
@@ -138,13 +174,18 @@ async fn parse_multipart(
     limits: FormLimits,
 ) -> Result<Vec<FormEntry>, String> {
     let boundary = multer::parse_boundary(content_type).map_err(|_| MISSING_BOUNDARY.to_owned())?;
-    let stream = once(async move { Ok::<_, String>(raw) });
+    let start = boundary_start(&raw, &boundary).ok_or_else(|| INVALID_MULTIPART.to_owned())?;
+    let stream = once(async move { Ok::<_, String>(raw.slice(start..)) });
     let mut multipart = Multipart::new(stream, boundary);
     let mut entries = Vec::new();
     let (mut files, mut fields) = (0, 0);
 
     loop {
-        let Some(field) = multipart.next_field().await.map_err(|e| e.to_string())? else {
+        let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|_| INVALID_MULTIPART.to_owned())?
+        else {
             return Ok(entries);
         };
         let Some(name) = field.name().map(str::to_owned) else {
@@ -167,8 +208,13 @@ async fn parse_multipart(
                 )
             })
             .collect();
-        let filename = field.file_name().map(str::to_owned);
-        let content = field.bytes().await.map_err(|e| e.to_string())?;
+        let filename = field
+            .file_name()
+            .map(|name| client_filename(name).to_owned());
+        let content = field
+            .bytes()
+            .await
+            .map_err(|_| INVALID_MULTIPART.to_owned())?;
         if filename.is_none() {
             limits.size(content.len(), "Part")?;
         }
@@ -181,7 +227,7 @@ async fn parse_multipart(
                 headers,
                 content,
             },
-            None => FormEntry::Text(name, String::from_utf8_lossy(&content).into_owned()),
+            None => FormEntry::Text(name, utf8_or_latin1(&content).into_owned()),
         });
     }
 }
