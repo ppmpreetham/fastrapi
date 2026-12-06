@@ -44,6 +44,27 @@ pub fn write_json_float<W: Write>(writer: &mut W, value: f64) -> PyResult<()> {
     if !value.is_finite() {
         return Err(non_finite_float_error(value));
     }
+    write_float_digits(writer, value, Exponent::Python)
+}
+
+/// How a JSON library writes the exponent of a float. They all write the shortest digits
+/// and use an exponent at the same sizes.
+#[derive(Clone, Copy)]
+pub(super) enum Exponent {
+    /// Python's `float.__repr__`: `1e+16` and `1e-07`.
+    Python,
+    /// ryu, as orjson: `1e16` and `1e-7`, which is also how Rust prints a float.
+    Shortest,
+    /// double-conversion, as ujson: `1e+16` and `1e-7`.
+    Signed,
+}
+
+/// Writes a finite float with the exponent of a JSON library.
+pub(super) fn write_float_digits<W: Write>(
+    writer: &mut W,
+    value: f64,
+    exponent: Exponent,
+) -> PyResult<()> {
     let mut buf = [0u8; 40];
     let len = {
         let mut cursor = io::Cursor::new(&mut buf[..]);
@@ -54,21 +75,19 @@ pub fn write_json_float<W: Write>(writer: &mut W, value: f64) -> PyResult<()> {
     let Some(e) = text.iter().position(|&b| b == b'e') else {
         return writer.write_all(text).map_err(json_io_error);
     };
-    // Rust prints `1e16` and `1e-7`; Python prints `1e+16` and `1e-07`.
     let (sign, digits) = match text[e + 1..].split_first() {
         Some((b'-', digits)) => (b'-', digits),
         _ => (b'+', &text[e + 1..]),
     };
+    let padding: &[u8] = match exponent {
+        Exponent::Shortest => return writer.write_all(text).map_err(json_io_error),
+        Exponent::Python if digits.len() < 2 => b"0",
+        Exponent::Python | Exponent::Signed => b"",
+    };
     writer
         .write_all(&text[..=e])
         .and_then(|()| writer.write_all(&[sign]))
-        .and_then(|()| {
-            if digits.len() < 2 {
-                writer.write_all(b"0")
-            } else {
-                Ok(())
-            }
-        })
+        .and_then(|()| writer.write_all(padding))
         .and_then(|()| writer.write_all(digits))
         .map_err(json_io_error)
 }
@@ -235,8 +254,38 @@ const ESCAPE: [u8; 256] = {
     table
 };
 
+/// The escapes of `json.dumps` with `ensure_ascii`: DEL and each character past ASCII
+/// (marked `a`) become `\u` escapes.
+pub(super) const ESCAPE_ASCII: [u8; 256] = {
+    let mut table = ESCAPE;
+    table[0x7F] = b'u';
+    let mut byte = 0x80;
+    while byte < 0x100 {
+        table[byte] = b'a';
+        byte += 1;
+    }
+    table
+};
+
+/// The escapes of ujson, which also escapes `/`.
+pub(super) const ESCAPE_SLASH: [u8; 256] = {
+    let mut table = ESCAPE;
+    table[b'/' as usize] = b'/';
+    table
+};
+
 #[inline]
 pub fn write_json_string<W: Write>(writer: &mut W, value: &str) -> PyResult<()> {
+    write_escaped_string(writer, value, &ESCAPE)
+}
+
+/// Writes a JSON string with the escapes of `table`.
+#[inline]
+pub(super) fn write_escaped_string<W: Write>(
+    writer: &mut W,
+    value: &str,
+    table: &[u8; 256],
+) -> PyResult<()> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     writer.write_all(b"\"").map_err(json_io_error)?;
 
@@ -244,8 +293,12 @@ pub fn write_json_string<W: Write>(writer: &mut W, value: &str) -> PyResult<()> 
     let mut start = 0;
 
     for (i, &b) in bytes.iter().enumerate() {
-        let code = ESCAPE[b as usize];
+        let code = table[b as usize];
         if code == 0 {
+            continue;
+        }
+        if code == b'a' {
+            start = write_char_escape(writer, value, i, start)?;
             continue;
         }
         let unicode;
@@ -273,6 +326,30 @@ pub fn write_json_string<W: Write>(writer: &mut W, value: &str) -> PyResult<()> 
         .write_all(&bytes[start..])
         .and_then(|()| writer.write_all(b"\""))
         .map_err(json_io_error)
+}
+
+/// Writes the text before `index` and then the character at `index` as `\u` escapes of its
+/// UTF-16 units, like `json.dumps`. It gives where the text after the character starts. A
+/// byte inside a character that is already written writes nothing.
+#[cold]
+fn write_char_escape<W: Write>(
+    writer: &mut W,
+    value: &str,
+    index: usize,
+    start: usize,
+) -> PyResult<usize> {
+    let Some(character) = value.get(index..).and_then(|rest| rest.chars().next()) else {
+        return Ok(start);
+    };
+    writer
+        .write_all(&value.as_bytes()[start..index])
+        .map_err(json_io_error)?;
+    character
+        .encode_utf16(&mut [0; 2])
+        .iter()
+        .try_for_each(|unit| write!(writer, "\\u{unit:04x}"))
+        .map_err(json_io_error)?;
+    Ok(index + character.len_utf8())
 }
 
 #[inline]

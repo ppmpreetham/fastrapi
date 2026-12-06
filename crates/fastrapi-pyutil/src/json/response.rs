@@ -1,9 +1,8 @@
 //! The axum JSON responses.
 
 use super::classify::SerializationHint;
-use super::write::{
-    write_dataclass_json, write_plain_json, write_py_json, write_pydantic_model_json_opts,
-};
+use super::plain::write_plain_json;
+use super::write::{write_dataclass_json, write_py_json, write_pydantic_model_json_opts};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response as AxumResponse;
@@ -93,7 +92,7 @@ pub fn plain_json_response_with_status(
     status: StatusCode,
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Option<AxumResponse>> {
-    let bytes = buffered_json(|writer| write_plain_json(value, writer, 0))?;
+    let bytes = buffered_json(|writer| write_plain_json(value, writer))?;
     Ok(bytes.map(|bytes| json_body_response(status, bytes)))
 }
 

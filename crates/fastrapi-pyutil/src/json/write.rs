@@ -8,10 +8,10 @@ use super::scalars::{
     write_json_float, write_json_int, write_json_key, write_json_null, write_json_string,
     write_json_text_or_null,
 };
-use crate::config::{MAX_JSON_DEPTH, PLAIN_JSON_MAX_DEPTH};
+use crate::config::MAX_JSON_DEPTH;
 use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
 use pyo3::{Bound, intern};
 use std::io::Write;
 
@@ -126,86 +126,6 @@ fn write_json_object_at<W: Write>(
         write_py_json_at(py, &item, writer, depth + 1)?;
     }
     writer.write_all(b"}").map_err(json_io_error)
-}
-
-pub(super) fn write_plain_json<W: Write>(
-    value: &Bound<'_, PyAny>,
-    writer: &mut W,
-    depth: usize,
-) -> PyResult<bool> {
-    if depth > PLAIN_JSON_MAX_DEPTH {
-        return Ok(false);
-    }
-    if value.is_none() {
-        write_json_null(writer)?;
-    } else if let Ok(text) = value.cast_exact::<PyString>() {
-        let Ok(text) = text.to_str() else {
-            return Ok(false);
-        };
-        write_json_string(writer, text)?;
-    } else if let Ok(flag) = value.cast_exact::<PyBool>() {
-        write_json_bool(writer, flag.is_true())?;
-    } else if let Ok(number) = value.cast_exact::<PyInt>() {
-        write_json_int(writer, number)?;
-    } else if let Ok(number) = value.cast_exact::<PyFloat>() {
-        if !number.value().is_finite() {
-            return Ok(false);
-        }
-        write_json_float(writer, number.value())?;
-    } else if let Ok(dict) = value.cast_exact::<PyDict>() {
-        writer.write_all(b"{").map_err(json_io_error)?;
-        for (index, (key, item)) in dict.iter().enumerate() {
-            let Ok(key) = key.cast_exact::<PyString>() else {
-                return Ok(false);
-            };
-            let Ok(key) = key.to_str() else {
-                return Ok(false);
-            };
-            if index > 0 {
-                writer.write_all(b",").map_err(json_io_error)?;
-            }
-            write_json_string(writer, key)?;
-            writer.write_all(b":").map_err(json_io_error)?;
-            if !write_plain_json(&item, writer, depth + 1)? {
-                return Ok(false);
-            }
-        }
-        writer.write_all(b"}").map_err(json_io_error)?;
-    } else if let Ok(list) = value.cast_exact::<PyList>() {
-        return write_plain_array(list.iter(), writer, depth);
-    } else if let Ok(tuple) = value.cast_exact::<PyTuple>() {
-        return write_plain_array(tuple.iter(), writer, depth);
-    } else {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn write_plain_array<'py, W: Write>(
-    items: impl Iterator<Item = Bound<'py, PyAny>>,
-    writer: &mut W,
-    depth: usize,
-) -> PyResult<bool> {
-    writer.write_all(b"[").map_err(json_io_error)?;
-    for (index, item) in items.enumerate() {
-        if index > 0 {
-            writer.write_all(b",").map_err(json_io_error)?;
-        }
-        if !write_plain_json(&item, writer, depth + 1)? {
-            return Ok(false);
-        }
-    }
-    writer.write_all(b"]").map_err(json_io_error)?;
-    Ok(true)
-}
-
-pub fn plain_json_bytes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyBytes>>> {
-    let mut supported = false;
-    let rendered = PyBytes::new_with_writer(value.py(), 64, |mut writer| {
-        supported = write_plain_json(value, &mut writer, 0)?;
-        Ok(())
-    })?;
-    Ok(supported.then_some(rendered))
 }
 
 #[inline]

@@ -4,6 +4,8 @@
 
 mod classify;
 mod keys;
+mod library;
+mod plain;
 mod response;
 mod scalars;
 mod value;
@@ -14,6 +16,8 @@ pub use classify::{
     object_fields,
 };
 pub use keys::cached_key;
+pub use library::{JsonLibrary, library_json_bytes};
+pub use plain::{plain_json_bytes, write_dumps_object, write_plain_json};
 pub use response::{
     json_response, json_response_with_status, plain_json_response_with_status, py_json_response,
     py_json_response_with_dump_options, py_json_response_with_status,
@@ -27,8 +31,8 @@ pub use value::{
     py_dict_to_json, py_list_to_json,
 };
 pub use write::{
-    plain_json_bytes, write_dataclass_json, write_json_array, write_py_json,
-    write_pydantic_model_json, write_pydantic_model_json_opts,
+    write_dataclass_json, write_json_array, write_py_json, write_pydantic_model_json,
+    write_pydantic_model_json_opts,
 };
 
 use papaya::{HashMap, LocalGuard, OwnedGuard};
