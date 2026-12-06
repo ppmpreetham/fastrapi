@@ -145,9 +145,12 @@ const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
 /// Decodes an RFC 7617 `Basic` credential payload into a `(user, password)` pair, as FastAPI's
 /// `HTTPBasic` does: `b64decode(param).decode("ascii")` split at the first colon.
 fn decode_basic(payload: &str) -> Option<(String, String)> {
+    // `b64decode` rejects a non-ascii str, so a non-ascii byte is kept to make the decode fail.
     let filtered: Vec<u8> = payload
         .bytes()
-        .filter(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        .filter(|byte| {
+            !byte.is_ascii() || byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+        })
         .collect();
     let decoded = LENIENT_BASE64.decode(filtered).ok()?;
     if !decoded.is_ascii() {

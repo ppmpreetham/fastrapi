@@ -167,7 +167,7 @@ const GRANT_TYPE_PATTERN: &str = "^password$";
 
 fn password_form(request: &Bound<'_, PyRequest>, strict: bool) -> PyResult<PasswordForm> {
     let py = request.py();
-    let form = request.call_method0("form_sync")?;
+    let form = PyRequest::read_form(request)?;
     let field = |key: &str| -> PyResult<Option<String>> {
         Ok(form
             .call_method1("get", (key,))?
