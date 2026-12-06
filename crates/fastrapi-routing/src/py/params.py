@@ -18,7 +18,7 @@ from pydantic_core import PydanticUndefined, ValidationError
 from typing_inspection.typing_objects import is_typealiastype
 
 from fastrapi.datastructures import _Unset
-from fastrapi.exceptions import FastAPIDeprecationWarning, FastAPIError
+from fastrapi.exceptions import FastAPIDeprecationWarning, FastAPIError, HTTPException
 
 if sys.version_info >= (3, 13):
     from inspect import iscoroutinefunction
@@ -801,6 +801,8 @@ def json_error(raw: bytes) -> tuple[list[dict[str, Any]], Any]:
                 "ctx": {"error": exc.msg},
             }
         ], exc.doc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="There was an error parsing the body") from exc
 
 
 def _signature(call):

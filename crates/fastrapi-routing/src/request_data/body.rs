@@ -4,7 +4,7 @@ use super::errors::{Errors, Loc};
 use super::fast::fast_json;
 use super::form::{apply_form_body, form_data, form_fields};
 use super::params::{choose, resolve};
-use crate::kernel_validation::KernelOutcome;
+use crate::kernel_validation::{KernelOutcome, parse_document};
 use crate::params::{ParsedParameter, PydanticValidator, embeds_body_fields, json_error};
 use crate::pydantic::parse_json;
 use axum::http::HeaderMap;
@@ -102,7 +102,7 @@ fn single_json_body<'py>(
     }
     let loc = Loc::Source(&param.source);
     if let Some(kernel) = &param.kernel
-        && let Ok(parsed) = pydantic_core_kernel::json::parse_json(raw)
+        && let Some(parsed) = parse_document(raw)
         && let Some(value) = kernel.validate(py, &parsed)
     {
         return Ok(Some(value));

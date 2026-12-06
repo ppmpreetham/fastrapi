@@ -5,6 +5,7 @@
 mod constraints;
 mod convertors;
 mod depends;
+mod functions;
 mod module;
 mod parse;
 mod parsed;
@@ -12,6 +13,7 @@ mod utils;
 
 pub use convertors::PathParams;
 pub use depends::{PyDepends, PySecurity};
+pub use functions::{depends_marker, security_marker};
 pub use module::{
     CallableKind, errors_with_loc, is_unset, json_error, params_module, resolved_signature,
 };

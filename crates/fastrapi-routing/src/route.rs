@@ -12,7 +12,7 @@ use fastrapi_core::body::{BodyPayload, BodyRules};
 use fastrapi_core::method::{DeclaredMethods, HttpMethod};
 use fastrapi_core::security::RouteSecurityRequirement;
 use fastrapi_http::request::input::RequestInput;
-use fastrapi_http::request::py_request::create_py_request;
+use fastrapi_http::request::py_request::{ReadBody, create_py_request};
 use fastrapi_http::response::classes::PyResponse;
 use fastrapi_http::response::model::ResponseFormatter;
 use fastrapi_pyutil::call::{ArgName, CallArgs, CallLayout};
@@ -64,8 +64,8 @@ pub struct PayloadSpec {
     pub body_param_names: Vec<Py<PyString>>,
     pub body_param_indices: SmallVec<[usize; 4]>,
     pub body: BodyRules,
-    /// whether a dependency declares a body field, so the body is read for it.
-    pub dependency_reads_body: bool,
+    /// whether the endpoint or a dependency declares a body field, so FastAPI reads the body for it.
+    pub reads_body_fields: bool,
     pub request_param_indices: SmallVec<[usize; 8]>,
     pub needs_body: bool,
     pub override_cache: OverrideCache,
@@ -97,6 +97,17 @@ impl PayloadSpec {
         self.refresh_body_rules();
     }
 
+    /// The body that the server read, as the `Request` gets it. FastAPI reads the body itself only for body fields.
+    #[must_use]
+    pub fn request_body(&self, payload: Option<&BodyPayload>) -> Option<ReadBody> {
+        let raw = payload?.raw().clone();
+        Some(if self.reads_body_fields {
+            ReadBody::Fields(raw)
+        } else {
+            ReadBody::Ahead(raw)
+        })
+    }
+
     /// The body fields of the endpoint, then those of its dependencies, as FastAPI's `_get_flat_body_params`.
     #[must_use]
     pub fn flat_body_params(&self) -> Vec<&ParsedParameter> {
@@ -112,10 +123,10 @@ impl PayloadSpec {
         let fields = self.flat_body_params();
         let embed = embeds_body_fields(&fields);
         let form = fields.iter().any(|field| field.is_form);
-        let dependency_reads_body = fields.len() > self.body_param_indices.len();
+        let reads_body_fields = !fields.is_empty();
         self.body.embed = embed;
         self.body.form = form;
-        self.dependency_reads_body = dependency_reads_body;
+        self.reads_body_fields = reads_body_fields;
     }
 }
 
@@ -309,7 +320,7 @@ impl RouteHandler {
         }
 
         if let Some(name) = &spec.request_param {
-            let request = create_py_request(py, request_input, payload.map(|p| p.raw().clone()))?;
+            let request = create_py_request(py, request_input, spec.request_body(payload))?;
             if let Some(connection) = &spec.connection_param {
                 kwargs.set(py, connection, request.bind(py))?;
             }
@@ -352,9 +363,8 @@ impl RouteHandler {
         }
     }
 
-    pub fn assign_execution_mode(&mut self) {
-        self.payload.needs_body = !self.payload.body_param_indices.is_empty()
-            || self.payload.dependency_reads_body
+    pub const fn assign_execution_mode(&mut self) {
+        self.payload.needs_body = self.payload.reads_body_fields
             || self.payload.request_param.is_some()
             || self.payload.dependency_needs_request;
         let payload = &self.payload;

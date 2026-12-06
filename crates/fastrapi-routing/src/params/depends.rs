@@ -85,37 +85,11 @@ fn check_positional(name: &str, extra: &Bound<'_, PyTuple>) -> PyResult<()> {
 }
 
 /// `True`, the default of `use_cache`.
-fn default_use_cache() -> Py<PyAny> {
+pub(super) fn default_use_cache() -> Py<PyAny> {
     Python::attach(|py| PyBool::new(py, true).to_owned().into_any().unbind())
 }
 
-/// Declare a FastAPI dependency.
-///
-/// It takes a single "dependable" callable (like a function).
-///
-/// Don't call it directly, FastAPI will call it for you.
-///
-/// Read more about it in the
-/// [FastAPI docs for Dependencies](https://fastapi.tiangolo.com/tutorial/dependencies/).
-///
-/// **Example**
-///
-/// ```python
-/// from typing import Annotated
-///
-/// from fastrapi import Depends, FastAPI
-///
-/// app = FastAPI()
-///
-///
-/// async def common_parameters(q: str | None = None, skip: int = 0, limit: int = 100):
-///     return {"q": q, "skip": skip, "limit": limit}
-///
-///
-/// @app.get("/items/")
-/// async def read_items(commons: Annotated[dict, Depends(common_parameters)]):
-///     return commons
-/// ```
+/// FastAPI's `params.Depends` marker, which the `Depends()` function returns.
 #[pyclass(name = "Depends", subclass, get_all, from_py_object)]
 #[derive(Clone)]
 pub struct PyDepends {
@@ -272,43 +246,24 @@ impl PyDepends {
     }
 }
 
-/// Declare a FastAPI Security dependency.
-///
-/// The only difference with a regular dependency is that it can declare OAuth2
-/// scopes that will be integrated with OpenAPI and the automatic UI docs (by default
-/// at `/docs`).
-///
-/// It takes a single "dependable" callable (like a function).
-///
-/// Don't call it directly, FastAPI will call it for you.
-///
-/// Read more about it in the
-/// [FastAPI docs for Security](https://fastapi.tiangolo.com/tutorial/security/) and
-/// in the
-/// [FastAPI docs for OAuth2 scopes](https://fastapi.tiangolo.com/advanced/security/oauth2-scopes/).
-///
-/// **Example**
-///
-/// ```python
-/// from typing import Annotated
-///
-/// from fastrapi import Security, FastAPI
-///
-/// from .db import User
-/// from .security import get_current_active_user
-///
-/// app = FastAPI()
-///
-/// @app.get("/users/me/items/")
-/// async def read_own_items(
-///     current_user: Annotated[User, Security(get_current_active_user, scopes=["items"])]
-/// ):
-///     return [{"item_id": "Foo", "owner": current_user.username}]
-/// ```
+/// FastAPI's `params.Security` marker, which the `Security()` function returns.
 #[pyclass(name = "Security", extends = PyDepends, get_all, from_py_object)]
 #[derive(Clone)]
 pub struct PySecurity {
     pub scopes: Option<Py<PyAny>>,
+}
+
+impl PySecurity {
+    /// A new `Security` marker with its `Depends` fields.
+    pub(super) fn initializer(
+        dependency: Option<Py<PyAny>>,
+        scopes: Option<Py<PyAny>>,
+        use_cache: Py<PyAny>,
+        scope: Option<Py<PyAny>>,
+    ) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(PyDepends::new(dependency, use_cache, scope))
+            .add_subclass(Self { scopes })
+    }
 }
 
 #[pymethods]
@@ -326,10 +281,7 @@ impl PySecurity {
         scope: Option<Py<PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         check_positional("Security", extra)?;
-        Ok(
-            PyClassInitializer::from(PyDepends::new(dependency, use_cache, scope))
-                .add_subclass(Self { scopes }),
-        )
+        Ok(Self::initializer(dependency, scopes, use_cache, scope))
     }
 
     #[classattr]

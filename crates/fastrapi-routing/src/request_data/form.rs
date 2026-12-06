@@ -47,13 +47,14 @@ fn form_values<'py>(
             .map(|value| form_field_to_py(py, value, read_bytes))
             .transpose();
     }
-    if values.is_empty() {
-        return Ok(None);
-    }
     let items = values
         .iter()
+        .filter(|value| !is_empty_file(value))
         .map(|value| form_field_to_py(py, value, read_bytes))
         .collect::<PyResult<SmallVec<[Bound<'py, PyAny>; 4]>>>()?;
+    if items.is_empty() {
+        return Ok(None);
+    }
     PyList::new(py, items).map(|list| Some(list.into_any()))
 }
 
@@ -71,8 +72,16 @@ fn form_param_value<'py>(
     form_values(py, values, param.is_list, param.read_bytes)
 }
 
+/// Whether the last value is an empty text or file input, which FastAPI reads as missing.
 fn is_blank(values: &[BodyField]) -> bool {
-    matches!(values.last(), Some(BodyField::Text(text)) if text.is_empty())
+    values.last().is_some_and(|value| {
+        matches!(value, BodyField::Text(text) if text.is_empty()) || is_empty_file(value)
+    })
+}
+
+/// The file input that a browser sends when no file is picked, as FastAPI's `_is_empty_file_input`.
+fn is_empty_file(value: &BodyField) -> bool {
+    matches!(value, BodyField::File(file) if file.filename.as_deref() == Some("") && file.content.is_empty())
 }
 
 fn form_dict<'py>(

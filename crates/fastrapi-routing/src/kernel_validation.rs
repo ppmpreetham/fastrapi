@@ -19,7 +19,8 @@ use pyo3::types::{PyDict, PyInt, PyString, PyTuple};
 
 use crate::kernel_values::value_to_py;
 use crate::model_plan::ModelPlan;
-use pydantic_core_kernel::json::{parse_json, serde_to_value};
+use jiter::Jiter;
+use pydantic_core_kernel::json::{jiter_to_value, serde_to_value};
 use pydantic_core_kernel::{ErrorDetail, LocItem};
 use serde_json::{Map, Number, Value as SerdeJsonValue};
 use std::env::var;
@@ -419,12 +420,20 @@ fn strip_struct_level(
     }
 }
 
+/// One whole JSON document as the kernel reads it. Like `json.loads`, data after the value is an error.
+pub(crate) fn parse_document(raw: &[u8]) -> Option<Value> {
+    let mut jiter = Jiter::new(raw);
+    let value = jiter.next_value().ok()?;
+    jiter.finish().ok()?;
+    jiter_to_value(&value).ok()
+}
+
 fn validate_body(
     py: Python<'_>,
     fast: &KernelFastPath,
     raw_payload: &[u8],
 ) -> Option<KernelOutcome> {
-    let mut parsed = parse_json(raw_payload).ok()?;
+    let mut parsed = parse_document(raw_payload)?;
     if fast.aliased {
         strip_shadowed_name_keys(&fast.core, &mut parsed, AliasRules::default());
     }
