@@ -10,6 +10,7 @@ use fastwebsockets::{
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use pyo3::{Py, PyAny, PyErr, PyResult};
+use std::ops::ControlFlow;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
@@ -21,14 +22,23 @@ pub(super) enum SocketPumpError {
     Python(#[from] PyErr),
 }
 
+/// How a pump ended.
+pub(super) enum Pumped {
+    /// the handler returned, and every message taken from the queue was sent.
+    Returned(PyResult<Py<PyAny>>),
+    /// the client left, or the handler sent a close.
+    Closed,
+}
+
 /// Sends messages to a WebSocket client and pumps them between the client and the handler.
 pub(super) trait SessionIo {
-    /// Moves messages both ways until either side closes.
+    /// Moves messages both ways until either side closes or `handler` returns.
     fn pump(
         &mut self,
+        handler: &mut PyTaskFuture,
         tx_to_python: mpsc::Sender<WSMessage>,
         rx_from_python: &mut mpsc::Receiver<WSMessage>,
-    ) -> impl Future<Output = Result<(), SocketPumpError>> + Send;
+    ) -> impl Future<Output = Result<Pumped, SocketPumpError>> + Send;
 
     /// Sends one message to the client.
     fn send(
@@ -61,40 +71,45 @@ impl NativeSocket {
 impl SessionIo for NativeSocket {
     async fn pump(
         &mut self,
+        handler: &mut PyTaskFuture,
         tx_to_python: mpsc::Sender<WSMessage>,
         rx_from_python: &mut mpsc::Receiver<WSMessage>,
-    ) -> Result<(), SocketPumpError> {
-        match self.reader.take() {
-            Some(reader) => socket_pump(reader, &self.writer, tx_to_python, rx_from_python).await,
-            None => Ok(()),
+    ) -> Result<Pumped, SocketPumpError> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(Pumped::Closed);
+        };
+        let writer = &self.writer;
+        tokio::select! {
+            result = read_loop(reader, writer, tx_to_python) => result.map(|()| Pumped::Closed),
+            result = write_loop(writer, handler, rx_from_python) => result,
         }
     }
 
     async fn send(&mut self, message: WSMessage) -> Result<(), SocketPumpError> {
-        let (frame, _) = message_frame(message);
-        Ok(self.writer.lock().await.write_frame(frame).await?)
+        write_message(&self.writer, message).await
     }
 }
 
 type SocketReader = FragmentCollectorRead<ReadHalf<TokioIo<Upgraded>>>;
 type SocketWriter = tokio::sync::Mutex<WebSocketWrite<WriteHalf<TokioIo<Upgraded>>>>;
 
-/// Moves frames between the socket and the Python handler until either side closes.
-///
-/// The read loop and the write loop are separate futures. `read_frame` is not
-/// cancel safe, so it must never be one branch of a `select!` that restarts.
-async fn socket_pump(
-    reader: SocketReader,
-    writer: &SocketWriter,
-    tx_to_python: mpsc::Sender<WSMessage>,
+/// Waits for the next message to the client, or breaks with the handler's result once it
+/// returns. This wait is the only part of a write loop that races the handler, and it is
+/// cancel safe: a message taken from the queue is always sent in full, as a frame cut off
+/// halfway would be lost or break the stream. Queued messages go out before the return.
+pub(super) async fn next_outgoing(
+    handler: &mut PyTaskFuture,
     rx_from_python: &mut mpsc::Receiver<WSMessage>,
-) -> Result<(), SocketPumpError> {
+) -> ControlFlow<PyResult<Py<PyAny>>, WSMessage> {
     tokio::select! {
-        result = read_loop(reader, writer, tx_to_python) => result,
-        result = write_loop(writer, rx_from_python) => result,
+        biased;
+        Some(message) = rx_from_python.recv() => ControlFlow::Continue(message),
+        result = handler => ControlFlow::Break(result),
     }
 }
 
+/// Reads frames from the client until it closes. `read_frame` is not cancel safe, so
+/// this loop must never be one branch of a `select!` that restarts.
 async fn read_loop(
     mut reader: SocketReader,
     writer: &SocketWriter,
@@ -132,18 +147,31 @@ async fn read_loop(
     }
 }
 
+/// Sends the handler's messages to the client until it sends a close or returns.
 async fn write_loop(
     writer: &SocketWriter,
+    handler: &mut PyTaskFuture,
     rx_from_python: &mut mpsc::Receiver<WSMessage>,
-) -> Result<(), SocketPumpError> {
-    while let Some(msg) = rx_from_python.recv().await {
-        let (frame, close) = message_frame(msg);
-        writer.lock().await.write_frame(frame).await?;
+) -> Result<Pumped, SocketPumpError> {
+    loop {
+        let message = match next_outgoing(handler, rx_from_python).await {
+            ControlFlow::Continue(message) => message,
+            ControlFlow::Break(result) => return Ok(Pumped::Returned(result)),
+        };
+        let close = matches!(message, WSMessage::Close(..));
+        write_message(writer, message).await?;
         if close {
-            return Ok(());
+            return Ok(Pumped::Closed);
         }
     }
-    std::future::pending().await
+}
+
+async fn write_message(writer: &SocketWriter, message: WSMessage) -> Result<(), SocketPumpError> {
+    Ok(writer
+        .lock()
+        .await
+        .write_frame(message_frame(message))
+        .await?)
 }
 
 fn close_code(frame: &Frame<'_>) -> (u16, String) {
@@ -165,11 +193,11 @@ fn close_reason(reason: &str) -> &[u8] {
     &reason.as_bytes()[..end]
 }
 
-fn message_frame(message: WSMessage) -> (Frame<'static>, bool) {
+fn message_frame(message: WSMessage) -> Frame<'static> {
     match message {
-        WSMessage::Text(bytes) => (Frame::text(bytes_into_payload(bytes)), false),
-        WSMessage::Binary(data) => (Frame::binary(bytes_into_payload(data)), false),
-        WSMessage::Close(code, reason) => (Frame::close(code, close_reason(&reason)), true),
+        WSMessage::Text(bytes) => Frame::text(bytes_into_payload(bytes)),
+        WSMessage::Binary(data) => Frame::binary(bytes_into_payload(data)),
+        WSMessage::Close(code, reason) => Frame::close(code, close_reason(&reason)),
     }
 }
 

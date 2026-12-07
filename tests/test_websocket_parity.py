@@ -4,7 +4,7 @@ import os
 import socket
 import struct
 
-from test_websocket_smoke import _free_port, _recv_frame, _serve
+from test_websocket_smoke import _free_port, _read_response, _recv_frame, _serve
 
 from fastrapi import FastrAPI
 
@@ -24,13 +24,7 @@ def _connect(port, path, headers=(), timeout=5):
             f"{extra}\r\n"
         ).encode()
     )
-    response = b""
-    while b"\r\n\r\n" not in response:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        response += chunk
-    head, _, rest = response.partition(b"\r\n\r\n")
+    head, rest = _read_response(sock)
     status = int(head.split(b" ")[1])
     return status, head.decode(), rest, sock
 
@@ -145,6 +139,82 @@ def test_websocket_dependency_receives_websocket():
     status, _, _, sock = _connect(port, "/dep")
     assert status == 101
     assert _recv_frame(sock) == (0x1, b"/dep")
+
+
+def test_websocket_frames_after_the_handshake_reach_a_late_reader():
+    """the server can send the 101, the frames and the close in one burst: a client that reads
+    late gets them all in its first read. The handshake reader must leave the frames in the socket."""
+    import time
+
+    app = FastrAPI()
+
+    @app.websocket("/burst")
+    async def burst(websocket):
+        await websocket.accept()
+        await websocket.send_text("one")
+        await websocket.send_bytes(b"two")
+        await websocket.close()
+
+    port = _app_with_port(app)
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock.sendall(
+        (
+            f"GET /burst HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+    )
+    time.sleep(0.3)
+    assert b" 101 " in _read_response(sock)[0]
+    frames = [_recv_frame(sock) for _ in range(3)]
+    assert frames == [(0x1, b"one"), (0x2, b"two"), (0x8, struct.pack("!H", 1000))]
+
+
+def test_websocket_message_being_sent_is_not_dropped_when_the_handler_returns():
+    """a message the server is still sending when the handler returns is sent in full, in order.
+    Through the ASGI entry point a slow `send` keeps the first message in flight while the handler returns."""
+    import asyncio
+
+    app = FastrAPI()
+
+    @app.websocket("/ws")
+    async def ws(websocket):
+        await websocket.accept()
+        for text in ("0", "1", "2"):
+            await websocket.send_text(text)
+        await asyncio.sleep(0.02)
+
+    async def run():
+        sent = []
+
+        async def receive():
+            if not sent:
+                return {"type": "websocket.connect"}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            if message.get("text") == "0":
+                await asyncio.sleep(0.1)
+            sent.append(message)
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "scheme": "ws",
+            "path": "/ws",
+            "raw_path": b"/ws",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 1),
+            "server": ("127.0.0.1", 2),
+            "subprotocols": [],
+        }
+        await app(scope, receive, send)
+        return [message["text"] for message in sent if "text" in message]
+
+    for _ in range(3):
+        assert asyncio.run(run()) == ["0", "1", "2"]
 
 
 def test_websocket_slow_accept_is_not_timed_out():

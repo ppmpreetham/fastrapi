@@ -76,7 +76,7 @@ def test_websocket_frame_split_across_server_sends_is_received_intact():
     import os
     import struct
 
-    from test_websocket_smoke import _free_port, _recv_frame, _serve
+    from test_websocket_smoke import _free_port, _read_response, _recv_frame, _serve
 
     app = FastrAPI()
 
@@ -108,7 +108,7 @@ def test_websocket_frame_split_across_server_sends_is_received_intact():
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode()
         )
-        assert b" 101 " in sock.recv(4096)
+        assert b" 101 " in _read_response(sock)[0]
 
         payload = b"x" * 300
         mask = os.urandom(4)

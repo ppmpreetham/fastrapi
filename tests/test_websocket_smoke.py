@@ -57,6 +57,21 @@ def _send_text(sock: socket.socket, text: str) -> None:
     sock.sendall(bytes(header) + mask + masked)
 
 
+def _read_response(sock: socket.socket) -> tuple[bytes, bytes]:
+    """Reads a handshake response: its head, and the body that `Content-Length` announces.
+    Nothing past that is read, so the frames a server sends right after a 101 stay in the
+    socket for `_recv_frame`, however late the client starts reading."""
+    head = b""
+    while not head.endswith(b"\r\n\r\n") and (byte := sock.recv(1)):
+        head += byte
+    lines = head.split(b"\r\n")
+    length = next((int(line.partition(b":")[2]) for line in lines if line.lower().startswith(b"content-length:")), 0)
+    body = b""
+    while len(body) < length and (chunk := sock.recv(length - len(body))):
+        body += chunk
+    return head.removesuffix(b"\r\n\r\n"), body
+
+
 def _recv_frame(sock: socket.socket) -> tuple[int, bytes]:
     first = sock.recv(2)
     assert len(first) == 2

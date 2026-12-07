@@ -7,6 +7,8 @@ import struct
 import threading
 import time
 
+from test_websocket_smoke import _read_response
+
 from fastrapi import FastrAPI, Depends
 from fastrapi.responses import JSONResponse
 from fastrapi.security import (
@@ -122,8 +124,7 @@ class LiveServer:
                 f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
             ).encode()
         )
-        response = sock.recv(4096)
-        assert b" 101 " in response
+        assert b" 101 " in _read_response(sock)[0]
         return sock
 
 
@@ -362,8 +363,7 @@ def _handshake(live: LiveServer, path: str, headers: dict) -> tuple[int, dict, b
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
         ).encode()
     )
-    raw = sock.recv(4096)
-    head, _, body = raw.partition(b"\r\n\r\n")
+    head, body = _read_response(sock)
     lines = head.split(b"\r\n")
     response_headers = {
         name.decode().strip().lower(): value.decode().strip()

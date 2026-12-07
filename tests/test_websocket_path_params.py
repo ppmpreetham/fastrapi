@@ -13,6 +13,8 @@ import struct
 import threading
 import time
 
+from test_websocket_smoke import _read_response
+
 from fastrapi import Depends, FastrAPI
 
 
@@ -76,7 +78,7 @@ def _handshake(port: int, path: str) -> socket.socket:
             "\r\n"
         ).encode()
     )
-    assert b" 101 " in sock.recv(4096)
+    assert b" 101 " in _read_response(sock)[0]
     return sock
 
 

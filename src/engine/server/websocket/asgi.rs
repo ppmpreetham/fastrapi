@@ -2,7 +2,7 @@
 //! the app is mounted in another ASGI app. Messages travel through the ASGI `receive`
 //! and `send` callables instead of a socket.
 
-use super::transport::{SessionIo, SocketPumpError};
+use super::transport::{Pumped, SessionIo, SocketPumpError, next_outgoing};
 use axum::http::HeaderMap;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use bytes::Bytes;
@@ -13,6 +13,7 @@ use pyo3::coroutine::CancelHandle;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
@@ -126,29 +127,34 @@ impl AsgiSocket {
 
     async fn write_loop(
         &self,
+        handler: &mut PyTaskFuture,
         rx_from_python: &mut mpsc::Receiver<WSMessage>,
-    ) -> Result<(), SocketPumpError> {
-        while let Some(message) = rx_from_python.recv().await {
+    ) -> Result<Pumped, SocketPumpError> {
+        loop {
+            let message = match next_outgoing(handler, rx_from_python).await {
+                ControlFlow::Continue(message) => message,
+                ControlFlow::Break(result) => return Ok(Pumped::Returned(result)),
+            };
             let closed = matches!(message, WSMessage::Close(..));
             self.deliver(message).await?;
             if closed {
-                return Ok(());
+                return Ok(Pumped::Closed);
             }
         }
-        std::future::pending().await
     }
 }
 
 impl SessionIo for AsgiSocket {
     async fn pump(
         &mut self,
+        handler: &mut PyTaskFuture,
         tx_to_python: mpsc::Sender<WSMessage>,
         rx_from_python: &mut mpsc::Receiver<WSMessage>,
-    ) -> Result<(), SocketPumpError> {
+    ) -> Result<Pumped, SocketPumpError> {
         tokio::select! {
-            result = self.read_loop(tx_to_python) => result,
-            result = self.write_loop(rx_from_python) => result,
-            () = self.cancelled() => Ok(()),
+            result = self.read_loop(tx_to_python) => result.map(|()| Pumped::Closed),
+            result = self.write_loop(handler, rx_from_python) => result,
+            () = self.cancelled() => Ok(Pumped::Closed),
         }
     }
 

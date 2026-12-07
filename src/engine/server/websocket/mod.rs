@@ -5,7 +5,7 @@ mod asgi;
 mod transport;
 
 pub(crate) use asgi::AsgiSocket;
-use transport::{NativeSocket, SessionIo, SocketPumpError};
+use transport::{NativeSocket, Pumped, SessionIo, SocketPumpError};
 
 use crate::engine::exception_dispatch::find_handler;
 use crate::engine::executor::{build_request_input_from_parts, schedule_python_coroutine};
@@ -582,12 +582,10 @@ async fn finish_handler(
     tx_to_python: mpsc::Sender<WSMessage>,
     rx_from_python: &mut mpsc::Receiver<WSMessage>,
 ) -> (PyResult<Py<PyAny>>, bool) {
-    let pumped = tokio::select! {
-        result = &mut future => return (result, true),
-        pumped = io.pump(tx_to_python, rx_from_python) => pumped,
-    };
-    if let Err(error) = pumped {
-        error!("Socket pump error: {error}");
+    match io.pump(&mut future, tx_to_python, rx_from_python).await {
+        Ok(Pumped::Returned(result)) => return (result, true),
+        Ok(Pumped::Closed) => {}
+        Err(error) => error!("Socket pump error: {error}"),
     }
     // a send after this fails, as a send on a closed connection does.
     rx_from_python.close();
