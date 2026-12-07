@@ -63,7 +63,8 @@ jobs:
           - runner: ubuntu-22.04
             target: x86_64
             manylinux: auto
-            pgo: true
+            # PGO trains but writes no .profraw files on the CI runner yet; off until that is fixed.
+            pgo: false
           - runner: ubuntu-22.04
             target: x86
             manylinux: auto
