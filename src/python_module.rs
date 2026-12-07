@@ -267,9 +267,9 @@ mod fastrapi {
     use fastrapi_http::staticfiles::PyStaticFiles as StaticFiles;
 
     #[pymodule_export]
-    use fastrapi_routing::params::PyDepends as Depends;
+    use fastrapi_routing::params::depends_marker;
     #[pymodule_export]
-    use fastrapi_routing::params::PySecurity as Security;
+    use fastrapi_routing::params::security_marker;
 
     #[pymodule_export]
     use fastrapi_routing::security::APIKeyCookie;

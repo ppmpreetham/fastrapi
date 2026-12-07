@@ -239,7 +239,8 @@ class NativeTelemetry:
 
         def finish(status_code: int | None, error: BaseException | None) -> None:
             if error is not None:
-                _exception(scope=scope, request_telemetry=request_telemetry, exc=error)
+                # like FastAPI, the log record is emitted while the request span is current.
+                context.run(_exception, scope=scope, request_telemetry=request_telemetry, exc=error)
             request_telemetry.status_code = None if is_websocket else status_code
             if request_telemetry.route is not None:
                 attributes["http.route"] = request_telemetry.route

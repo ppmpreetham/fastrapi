@@ -17,7 +17,7 @@ use fastrapi_http::response::sse::PyEventSourceResponse;
 use fastrapi_http::response::stream::stream_factory;
 use fastrapi_http::status::body_allowed;
 use fastrapi_openapi::paths::endpoint_description;
-use fastrapi_openapi::schema::BARE_BUILTIN_RETURNS;
+use fastrapi_openapi::schema::UNVALIDATED_BUILTIN_RETURNS;
 use fastrapi_pyutil::call::CallLayout;
 use fastrapi_pyutil::imports::STARLETTE_RESPONSE;
 use fastrapi_pyutil::json::{SerializationHint, json_to_py_object, py_any_to_json};
@@ -148,7 +148,7 @@ fn inferred_response_model(py: Python<'_>, func: &Bound<'_, PyAny>) -> Option<Py
     if annotation.is(&none_type) {
         return None;
     }
-    for name in BARE_BUILTIN_RETURNS {
+    for name in UNVALIDATED_BUILTIN_RETURNS {
         if annotation.is(&builtins.getattr(name).ok()?) {
             return None;
         }
@@ -331,7 +331,7 @@ fn path_payload(
         body_param_indices: analysis.body_param_indices,
         request_param_indices: analysis.request_param_indices,
         body,
-        dependency_reads_body: false,
+        reads_body_fields: false,
         needs_body: false,
         override_cache: OverrideCache::new(PathParams::new(path)),
         dependencies: metadata.dependencies,

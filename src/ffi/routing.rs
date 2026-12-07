@@ -11,8 +11,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyAny, PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PySet, PyString,
-    PyTuple, PyType,
+    IntoPyDict, PyAny, PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PySet,
+    PyString, PyTuple, PyType,
 };
 
 use fastrapi_core::method::{DeclaredMethods, HttpMethod};
@@ -841,5 +841,16 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("APIWebSocketRoute", api_websocket_route_type(py)?)?;
     module.add_class::<PyRouteContext>()?;
     module.add_function(wrap_pyfunction!(iter_route_contexts, module)?)?;
+    // FastAPI sets it while it builds the handler of an included route. fastrapi builds no
+    // handler per inclusion, so it keeps its default, `None`.
+    module.add(
+        "_effective_route_context_var",
+        py.import(intern!(py, "contextvars"))?
+            .getattr(intern!(py, "ContextVar"))?
+            .call(
+                ("fastapi_effective_route_context",),
+                Some(&[("default", py.None())].into_py_dict(py)?),
+            )?,
+    )?;
     module.setattr("Match", match_enum(py)?)
 }
