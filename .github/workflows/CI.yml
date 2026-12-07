@@ -68,6 +68,7 @@ jobs:
             target: x86
             manylinux: auto
             pgo: false
+            low_memory: true
           - runner: ubuntu-22.04
             target: aarch64
             manylinux: 2_28
@@ -95,6 +96,10 @@ jobs:
         uses: PyO3/maturin-action@v1
         env:
           RUSTFLAGS: "--cfg=io_uring_skip_arch_check"
+          # The i686 images run a 32-bit rustc, which runs out of address space on fat LTO
+          # with full debug info; the release profile strips the debug info anyway.
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ matrix.platform.low_memory && 'false' || 'true' }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.platform.low_memory && 'thin' || 'fat' }}
         with:
           target: ${{ matrix.platform.target }}
           args: >-
@@ -120,6 +125,7 @@ jobs:
             target: x86_64
           - runner: ubuntu-22.04
             target: x86
+            low_memory: true
           - runner: ubuntu-22.04
             target: aarch64
           - runner: ubuntu-22.04
@@ -133,6 +139,9 @@ jobs:
         uses: docker/setup-qemu-action@v3
       - name: Build wheels
         uses: PyO3/maturin-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ matrix.platform.low_memory && 'false' || 'true' }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.platform.low_memory && 'thin' || 'fat' }}
         with:
           target: ${{ matrix.platform.target }}
           args: --release --out dist -i python3.10 python3.11 python3.12 python3.13 python3.14 python3.14t
@@ -185,7 +194,7 @@ jobs:
         platform:
           - runner: macos-15
             target: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@v4
