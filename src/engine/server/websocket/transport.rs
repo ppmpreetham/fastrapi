@@ -3,12 +3,13 @@
 
 use bytes::Bytes;
 use fastrapi_http::websocket::WSMessage;
+use fastrapi_runtime::py_bridge::PyTaskFuture;
 use fastwebsockets::{
     FragmentCollectorRead, Frame, OpCode, Payload, WebSocketError, WebSocketWrite, upgrade,
 };
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use pyo3::PyErr;
+use pyo3::{Py, PyAny, PyErr, PyResult};
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
@@ -34,6 +35,11 @@ pub(super) trait SessionIo {
         &mut self,
         message: WSMessage,
     ) -> impl Future<Output = Result<(), SocketPumpError>> + Send;
+
+    /// Awaits the handler after the pump has ended.
+    fn finish(&self, handler: PyTaskFuture) -> impl Future<Output = PyResult<Py<PyAny>>> + Send {
+        handler
+    }
 }
 
 pub(super) struct NativeSocket {

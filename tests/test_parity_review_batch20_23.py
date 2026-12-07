@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import time
+from typing import Annotated
 
 import fastapi
 import pytest
@@ -179,3 +181,28 @@ def test_https_redirect_passes_a_scheme_other_than_http(lib):
     }
     asyncio.run(app(scope, receive, send))
     assert messages[0]["status"] == 200
+
+
+@LIBS
+def test_websocket_dependency_cleanup_ends_before_the_client_leaves(lib):
+    closed = []
+
+    async def session():
+        yield
+        closed.append("session")
+
+    def named(_: Annotated[None, lib.Depends(session)]):
+        yield
+        time.sleep(0.05)
+        closed.append("named")
+
+    app = lib.FastAPI()
+
+    @app.websocket("/")
+    async def socket(websocket: lib.WebSocket, _: Annotated[None, lib.Depends(named)]):
+        await websocket.accept()
+        await websocket.send_json(1)
+
+    with TestClient(app).websocket_connect("/") as websocket:
+        assert websocket.receive_json() == 1
+    assert closed == ["named", "session"]

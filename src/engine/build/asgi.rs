@@ -55,16 +55,13 @@ pub(crate) fn call<'py>(
                 .extensions_mut()
                 .insert(py_bridge::RequestContext::capture(py)?);
             let denials = supports_denial_response(scope)?;
-            py_bridge::future_into_py_with_locals(
+            let (socket, caller) = AsgiSocket::new(locals.clone(), receive, send);
+            let session = py_bridge::future_into_py_with_locals(
                 py,
-                locals.clone(),
-                websocket(
-                    asgi,
-                    AsgiSocket::new(locals, receive, send),
-                    request,
-                    denials,
-                ),
-            )
+                locals,
+                websocket(asgi, socket, request, denials),
+            )?;
+            caller.shield(session)
         }
         "lifespan" => py_bridge::future_into_py_with_locals(
             py,

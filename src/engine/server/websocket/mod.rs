@@ -591,7 +591,7 @@ async fn finish_handler(
     }
     // a send after this fails, as a send on a closed connection does.
     rx_from_python.close();
-    (future.await, false)
+    (io.finish(future).await, false)
 }
 
 /// Where the path parameters of a WebSocket route sit among the `/` segments of its path.

@@ -8,12 +8,14 @@ use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use bytes::Bytes;
 use fastrapi_http::asgi::{asgi_call, asgi_receive};
 use fastrapi_http::websocket::WSMessage;
-use fastrapi_runtime::py_bridge::TaskLocals;
+use fastrapi_runtime::py_bridge::{PyTaskFuture, TaskLocals, into_future_with_locals};
+use pyo3::coroutine::CancelHandle;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use std::pin::pin;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The ASGI callables of one WebSocket connection, carried as a request extension.
 /// Request extensions are cloned without the interpreter, so the callables are shared.
@@ -24,15 +26,39 @@ struct Callables {
     locals: TaskLocals,
     receive: Py<PyAny>,
     send: Py<PyAny>,
+    /// becomes `true` when the caller cancels the call.
+    cancelled: watch::Receiver<bool>,
 }
 
 impl AsgiSocket {
-    pub(crate) fn new(locals: TaskLocals, receive: Py<PyAny>, send: Py<PyAny>) -> Self {
-        Self(Arc::new(Callables {
+    /// The socket of one ASGI call, and the side of the call that its caller cancels.
+    pub(crate) fn new(
+        locals: TaskLocals,
+        receive: Py<PyAny>,
+        send: Py<PyAny>,
+    ) -> (Self, CallerCancel) {
+        let (cancel, cancelled) = watch::channel(false);
+        let caller = CallerCancel {
+            locals: locals.clone(),
+            cancel,
+        };
+        let socket = Self(Arc::new(Callables {
             locals,
             receive,
             send,
-        }))
+            cancelled,
+        }));
+        (socket, caller)
+    }
+
+    /// Resolves when the caller cancels the call, or drops the awaitable of the call.
+    async fn cancelled(&self) {
+        _ = self
+            .0
+            .cancelled
+            .clone()
+            .wait_for(|&cancelled| cancelled)
+            .await;
     }
 
     pub(crate) fn locals(&self) -> &TaskLocals {
@@ -122,11 +148,74 @@ impl SessionIo for AsgiSocket {
         tokio::select! {
             result = self.read_loop(tx_to_python) => result,
             result = self.write_loop(rx_from_python) => result,
+            () = self.cancelled() => Ok(()),
         }
     }
 
     async fn send(&mut self, message: WSMessage) -> Result<(), SocketPumpError> {
         self.deliver(message).await
+    }
+
+    async fn finish(&self, handler: PyTaskFuture) -> PyResult<Py<PyAny>> {
+        tokio::select! {
+            biased;
+            result = handler => result,
+            // like FastAPI, a cancelled call cancels the handler: dropping its future cancels its
+            // task. the handler can have returned before the cancel came, so the dependency
+            // cleanup runs as after a return.
+            () = self.cancelled() => Python::attach(|py| Ok(py.None())),
+        }
+    }
+}
+
+/// The side of an ASGI WebSocket call that its caller cancels.
+pub(crate) struct CallerCancel {
+    locals: TaskLocals,
+    cancel: watch::Sender<bool>,
+}
+
+impl CallerCancel {
+    /// The awaitable that the caller gets for `session`, the future of the call.
+    pub(crate) fn shield(self, session: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+        let py = session.py();
+        Bound::new(
+            py,
+            ShieldedCall {
+                session: session.unbind(),
+                caller: self,
+            },
+        )?
+        .call_method0(intern!(py, "wait"))
+    }
+}
+
+/// An ASGI WebSocket call. FastAPI runs the endpoint and its dependency cleanup in the task of
+/// the caller, so a caller that cancels the call gets back control only after the cleanup.
+/// Like that, a cancel stops the handler and then waits until the session has finished.
+#[pyclass(frozen)]
+struct ShieldedCall {
+    session: Py<PyAny>,
+    caller: CallerCancel,
+}
+
+#[pymethods]
+impl ShieldedCall {
+    async fn wait(&self, #[pyo3(cancel_handle)] mut cancel: CancelHandle) -> PyResult<()> {
+        let session = Python::attach(|py| {
+            into_future_with_locals(&self.caller.locals, self.session.bind(py).clone())
+        })?;
+        let mut session = pin!(session);
+        let thrown = tokio::select! {
+            biased;
+            finished = &mut session => return finished.map(drop),
+            thrown = cancel.cancelled() => thrown,
+        };
+        self.caller.cancel.send_replace(true);
+        // the caller is cancelled, so it only waits for the session and does not read its result.
+        _ = session.await;
+        Err(Python::attach(|py| {
+            PyErr::from_value(thrown.into_bound(py))
+        }))
     }
 }
 
