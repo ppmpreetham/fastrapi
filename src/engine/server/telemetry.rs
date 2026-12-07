@@ -3,20 +3,21 @@
 //! The layer is only added when telemetry is enabled and a provider is configured,
 //! so other apps pay nothing per request.
 
-use super::dispatch::dispatch_path;
+use super::dispatch::{dispatch_path, request_host, slash_toggled};
 use super::state::AppState;
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::header::{HOST, UPGRADE};
+use axum::http::header::UPGRADE;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
-use fastrapi_core::method::HttpMethod;
-use fastrapi_core::path::{host_without_port, strip_path_convertors};
-use fastrapi_core::router::RouteMatch;
+use fastrapi_core::method::{HttpMethod, methods_in};
+use fastrapi_core::path::strip_path_convertors;
+use fastrapi_core::router::{FrozenRouter, RouteMatch, RouteTarget};
 use fastrapi_http::background::{AfterResponse, run_after_body};
 use fastrapi_http::exceptions::UnhandledError;
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_http::request::scope::asgi_scope;
+use fastrapi_routing::route::RouteHandler;
 use fastrapi_runtime::py_bridge::RequestContext;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -151,23 +152,54 @@ impl Telemetry {
 
     fn route(&self, request: &Request) -> Option<String> {
         let router = self.state.router.get()?;
-        let method = HttpMethod::try_from(request.method()).ok()?;
-        let host = router
-            .has_host_routes()
-            .then(|| {
-                request
-                    .headers()
-                    .get(HOST)?
-                    .to_str()
-                    .ok()
-                    .map(host_without_port)
-            })
-            .flatten();
+        let host = request_host(router, request);
         let path = dispatch_path(self.state, request.uri().path());
-        let target = match router.resolve(method, path, host)? {
-            RouteMatch::Static(target) | RouteMatch::Params(target, _) => target,
-        };
+        let target = HttpMethod::try_from(request.method())
+            .ok()
+            .and_then(|method| route_target(router, method, path, host))
+            .or_else(|| self.unmatched_route(router, request, path, host))?;
         Some(strip_path_convertors(&target.pattern))
+    }
+
+    /// Like FastAPI, a request that no route fully matches takes the route that matches its
+    /// path with another method (a 405), else the route that `redirect_slashes` sends it to.
+    fn unmatched_route<'r>(
+        &self,
+        router: &'r FrozenRouter<RouteHandler>,
+        request: &Request,
+        path: &str,
+        host: Option<&str>,
+    ) -> Option<&'r RouteTarget<RouteHandler>> {
+        if request.headers().contains_key(UPGRADE) {
+            return None;
+        }
+        partial_match(router, path, host).or_else(|| {
+            let toggled = slash_toggled(self.state, request.uri().path())?;
+            partial_match(router, dispatch_path(self.state, &toggled), host)
+        })
+    }
+}
+
+/// The first registered route that matches `path` with any method, like Starlette's partial
+/// match: the route whose methods make the `Allow` header of a 405.
+fn partial_match<'r>(
+    router: &'r FrozenRouter<RouteHandler>,
+    path: &str,
+    host: Option<&str>,
+) -> Option<&'r RouteTarget<RouteHandler>> {
+    let method = methods_in(router.allowed_methods(path, host)).next()?;
+    route_target(router, method, path, host)
+}
+
+/// The route that answers `method` at `path`.
+fn route_target<'r>(
+    router: &'r FrozenRouter<RouteHandler>,
+    method: HttpMethod,
+    path: &str,
+    host: Option<&str>,
+) -> Option<&'r RouteTarget<RouteHandler>> {
+    match router.resolve(method, path, host)? {
+        RouteMatch::Static(target) | RouteMatch::Params(target, _) => Some(target),
     }
 }
 
@@ -182,14 +214,30 @@ struct Finished {
     error: Option<Arc<PyErr>>,
 }
 
+impl Finished {
+    /// Ends the server span and records the request metrics.
+    fn report(self, py: Python<'_>) -> PyResult<()> {
+        let error = self.error.as_deref().map(|err| err.value(py).clone());
+        self.exchange
+            .call_method1(py, intern!(py, "finish"), (self.status, error))
+            .map(drop)
+    }
+}
+
 impl AfterResponse for Finished {
     fn run(self) -> impl Future<Output = PyResult<()>> + Send {
-        std::future::ready(Python::attach(|py| {
-            let error = self.error.as_deref().map(|err| err.value(py).clone());
-            self.exchange
-                .call_method1(py, intern!(py, "finish"), (self.status, error))
-                .map(drop)
-        }))
+        std::future::ready(Python::attach(|py| self.report(py)))
+    }
+
+    /// Like FastAPI, which finishes in its `send` of the last body message, the span and the
+    /// metrics are recorded as the body ends, not later on another task.
+    fn start(self) {
+        // after the interpreter has stopped there is nothing to report to.
+        _ = Python::try_attach(|py| {
+            if let Err(err) = self.report(py) {
+                err.print(py);
+            }
+        });
     }
 }
 

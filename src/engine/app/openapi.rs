@@ -33,6 +33,20 @@ impl FastrAPI {
         };
         build_openapi_spec(py, &document, PyAPIRouter::documented_routes)
     }
+
+    /// FastAPI's routes version: like the user routes, each documentation route counts, also
+    /// the ones of a later `setup()` call.
+    fn routes_version(&self, py: Python<'_>) -> PyResult<usize> {
+        let setup_routes: usize = self
+            .setup_docs_routes
+            .lock()
+            .iter()
+            .map(|(_, routes)| routes.bind(py).len())
+            .sum();
+        Ok(self.router.bind(py).borrow().routes_version(py)?
+            + self.docs_paths.route_count()
+            + setup_routes)
+    }
 }
 
 #[pymethods]
@@ -51,7 +65,7 @@ impl FastrAPI {
     #[pyo3(signature = ())]
     pub(crate) fn openapi(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         // like FastAPI, the schema is made again when it is empty or the routes changed.
-        let version = self.router.bind(py).borrow().routes_version(py)?;
+        let version = self.routes_version(py)?;
         if let Some(schema) = self.get_openapi_schema(py)
             && schema.bind(py).is_truthy()?
             && *self.openapi_routes_version.lock() == Some(version)

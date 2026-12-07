@@ -8,6 +8,7 @@ use super::operation::Operation;
 use crate::engine::deferred::{Cleanup, finish_request, with_cleanup};
 use crate::engine::handler_errors::python_error_to_response_in;
 use crate::engine::pending_validation::dependency_failure;
+use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -15,6 +16,7 @@ use fastrapi_core::body::BodyPayload;
 use fastrapi_core::params::PathParamRange;
 use fastrapi_http::exceptions::PyFastAPIError;
 use fastrapi_http::request::input::RequestInput;
+use fastrapi_http::status::body_allowed;
 use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_routing::dependencies::{self, ExitStacks, RequestPlan};
@@ -307,6 +309,10 @@ fn apply_response_metadata(
     {
         *response.status_mut() =
             StatusCode::from_u16(status).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        // like FastAPI, a status without a body empties the body that the route returned.
+        if !body_allowed(status) {
+            *response.body_mut() = Body::empty();
+        }
     }
     for item in metadata.getattr(intern!(py, "raw_headers"))?.try_iter()? {
         let (name, value): (Vec<u8>, Vec<u8>) = item?.extract()?;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::uri::{Authority, PathAndQuery, Scheme, Uri};
+use axum::http::uri::PathAndQuery;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self as axum_middleware, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,8 @@ use tracing::info;
 use super::blueprint::AppBlueprint;
 use super::prometheus::record_prometheus_metrics;
 use crate::engine::exception_dispatch::{handle_server_error, has_server_error_handler};
-use crate::engine::server::websocket::{WebSocketOutcome, with_outcome};
+use crate::engine::server::websocket::{WebSocketOutcome, is_websocket_request, with_outcome};
+use fastrapi_core::path::{is_url_host, parse_host_header};
 use fastrapi_http::middleware::PyMiddlewareKind;
 use fastrapi_http::middleware::debug::debug_page;
 use fastrapi_http::middleware::{
@@ -31,6 +32,8 @@ use fastrapi_http::middleware::{
     PyMiddleware, SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
     execute_py_middlewares, session,
 };
+use fastrapi_http::request::input::{AsgiCaller, CallerScheme};
+use std::borrow::Cow;
 use std::time;
 use tower_http::catch_panic::CatchPanicLayer;
 
@@ -171,18 +174,12 @@ fn host_matches(allowed: &[String], host: &str) -> bool {
         })
 }
 
-fn redirect_to(req: &Request, scheme: Scheme, netloc: &str) -> Response {
-    let uri = req.uri();
-    let target = Uri::builder()
-        .scheme(scheme)
-        .authority(netloc)
-        .path_and_query(uri.path_and_query().map_or("/", PathAndQuery::as_str))
-        .build();
-
-    match target {
-        Ok(target) => (
+fn redirect_to(req: &Request, scheme: &str, netloc: &str) -> Response {
+    let path = req.uri().path_and_query().map_or("/", PathAndQuery::as_str);
+    match HeaderValue::try_from(format!("{scheme}://{netloc}{path}")) {
+        Ok(location) => (
             StatusCode::TEMPORARY_REDIRECT,
-            [(header::LOCATION, target.to_string())],
+            [(header::LOCATION, location)],
         )
             .into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
@@ -205,25 +202,22 @@ fn trusted_host_layer(app: Router, config: &TrustedHostMiddleware) -> Router {
                 .get(header::HOST)
                 .and_then(|host| host.to_str().ok())
                 .unwrap_or_default();
-            let host = fastrapi_core::path::host_without_port(authority);
-
-            // Starlette rejects a host with a colon but no port.
-            let well_formed = !authority.ends_with(':');
-            if well_formed && host_matches(&allowed, host) {
+            // a WebSocket handshake is denied with the same 400 response, as Starlette does.
+            let Some((host, _)) = parse_host_header(authority) else {
+                return with_outcome(invalid_host_header(), WebSocketOutcome::Denied);
+            };
+            if host_matches(&allowed, host) {
                 return next.run(req).await;
             }
 
-            if well_formed
-                && redirect
+            if redirect
                 && allowed
                     .iter()
                     .any(|pattern| pattern.strip_prefix("www.") == Some(host))
             {
-                let scheme = req.uri().scheme().cloned().unwrap_or(Scheme::HTTP);
+                let scheme = req.uri().scheme_str().unwrap_or("http");
                 return redirect_to(&req, scheme, &format!("www.{authority}"));
             }
-
-            // A WebSocket handshake is denied with the same 400 response, as Starlette does.
             with_outcome(invalid_host_header(), WebSocketOutcome::Denied)
         }
     }))
@@ -233,32 +227,80 @@ fn invalid_host_header() -> Response {
     (StatusCode::BAD_REQUEST, "Invalid host header").into_response()
 }
 
-fn drop_default_port(authority: &Authority) -> String {
-    match authority.port_u16() {
-        Some(80 | 443) => authority.host().to_owned(),
-        _ => authority.to_string(),
-    }
-}
-
 fn https_redirect_layer(app: Router) -> Router {
     app.layer(axum_middleware::from_fn(
         move |req: Request, next: Next| async move {
-            if req.uri().scheme() == Some(&Scheme::HTTPS) {
+            let caller = req.extensions().get::<AsgiCaller>();
+            // like Starlette, only an `http` or `ws` scope is redirected.
+            let plain = req.uri().scheme_str().map_or_else(
+                || {
+                    caller
+                        .and_then(|caller| caller.scheme.as_ref())
+                        .is_none_or(CallerScheme::is_plain)
+                },
+                |scheme| matches!(scheme, "http" | "ws"),
+            );
+            if !plain {
                 return next.run(req).await;
             }
-
-            let Some(authority) = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|host| host.to_str().ok())
-                .and_then(|host| host.parse::<Authority>().ok())
-            else {
-                return invalid_host_header();
-            };
-
-            redirect_to(&req, Scheme::HTTPS, &drop_default_port(&authority))
+            secure_redirect(&req, caller)
         },
     ))
+}
+
+/// Starlette's `HTTPSRedirectMiddleware` answer: a 307 to the `https` url, or the `wss` url of
+/// a WebSocket, which denies the handshake. Without a valid `Host` header the url has the ASGI
+/// caller's `server`.
+#[cold]
+fn secure_redirect(req: &Request, caller: Option<&AsgiCaller>) -> Response {
+    let netloc = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .filter(|host| is_url_host(host))
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            caller
+                .and_then(|caller| caller.server.as_ref())
+                .map(|(host, port)| Cow::Owned(server_netloc(host, *port)))
+        });
+    let Some(netloc) = netloc else {
+        return invalid_host_header();
+    };
+    let scheme = if is_websocket_request(req) {
+        "wss"
+    } else {
+        "https"
+    };
+    with_outcome(
+        redirect_to(req, scheme, &secure_netloc(&netloc)),
+        WebSocketOutcome::Denied,
+    )
+}
+
+/// The netloc of Starlette's url for the ASGI `server` of a plain `http` or `ws` scope.
+fn server_netloc(host: &str, port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    };
+    if port == 80 {
+        host.into_owned()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Starlette drops a port of 80 or 443 from the redirect and then uses the url's `hostname`,
+/// which is lowercase and has no ip literal brackets.
+fn secure_netloc(netloc: &str) -> Cow<'_, str> {
+    match parse_host_header(netloc) {
+        Some((host, Some(digits))) if matches!(digits.trim_start_matches('0'), "80" | "443") => {
+            Cow::Owned(host.trim_matches(['[', ']']).to_ascii_lowercase())
+        }
+        _ => Cow::Borrowed(netloc),
+    }
 }
 
 fn decorator_layer(

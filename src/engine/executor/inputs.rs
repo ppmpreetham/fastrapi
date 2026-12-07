@@ -124,7 +124,7 @@ pub(crate) fn request_object(
     {
         return Ok(existing.unbind());
     }
-    create_py_request(py, request_input, payload_raw_bytes(payload))
+    create_py_request(py, request_input, handler.payload.request_body(payload))
 }
 
 /// Adds the resolved dependency values to the handler arguments.
@@ -137,8 +137,4 @@ pub(crate) fn inject_dependencies(
     values
         .into_iter()
         .try_for_each(|(name, value)| kwargs.set(py, &name, value.bind(py)))
-}
-
-fn payload_raw_bytes(payload: Option<&BodyPayload>) -> Option<bytes::Bytes> {
-    payload.map(|payload| payload.raw().clone())
 }

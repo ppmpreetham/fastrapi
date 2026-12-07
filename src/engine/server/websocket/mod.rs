@@ -22,8 +22,7 @@ use fastrapi_http::exceptions::{
     websocket_validation_error_type,
 };
 use fastrapi_http::request::connection::PyHTTPConnection;
-use fastrapi_http::request::input::{AsgiMount, RequestInput};
-use fastrapi_http::request::scope::request_state;
+use fastrapi_http::request::websocket_scope::websocket_scope;
 use fastrapi_http::websocket::{PyWebSocket, WSDecision, WSMessage};
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::py_any_to_json;
@@ -36,9 +35,8 @@ use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use fastwebsockets::upgrade;
 use parking_lot::Mutex;
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -165,7 +163,9 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
     };
     let py_ws_obj = match Python::attach(|py| {
         let connection = PyHTTPConnection::from_scope(
-            build_scope(py, &parts, &request_input, &route)?.into_any(),
+            websocket_scope(py, &request_input, route.app.bind(py), route.route.bind(py))?
+                .into_any()
+                .unbind(),
             py.None(),
         );
         Py::new(
@@ -659,67 +659,6 @@ fn match_path_params(
     }
 
     ranges
-}
-
-fn build_scope(
-    py: Python<'_>,
-    parts: &Parts,
-    input: &RequestInput<'_>,
-    route: &WsRouteState,
-) -> PyResult<Py<PyDict>> {
-    let scope = PyDict::new(py);
-    scope.set_item(intern!(py, "type"), "websocket")?;
-    scope.set_item(intern!(py, "asgi"), [("version", "3.0")].into_py_dict(py)?)?;
-    scope.set_item(intern!(py, "http_version"), "1.1")?;
-    scope.set_item(intern!(py, "scheme"), "ws")?;
-    let mount = parts.extensions.get::<AsgiMount>();
-    let path = mount.map_or_else(|| parts.uri.path(), |mount| &*mount.path);
-    scope.set_item(
-        intern!(py, "root_path"),
-        mount.map_or("", |mount| &*mount.root_path),
-    )?;
-    scope.set_item(intern!(py, "path"), path)?;
-    scope.set_item(intern!(py, "raw_path"), path.as_bytes())?;
-    let subprotocols = parts
-        .headers
-        .get_all("sec-websocket-protocol")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    scope.set_item(intern!(py, "subprotocols"), subprotocols)?;
-    let extensions = PyDict::new(py);
-    extensions.set_item(intern!(py, "websocket.http.response"), PyDict::new(py))?;
-    scope.set_item(intern!(py, "extensions"), extensions)?;
-    scope.set_item(
-        "query_string",
-        parts.uri.query().unwrap_or_default().as_bytes(),
-    )?;
-    let headers = PyList::empty(py);
-    for (name, value) in &parts.headers {
-        headers.append((name.as_str().as_bytes(), value.as_bytes()))?;
-    }
-    scope.set_item(intern!(py, "headers"), headers)?;
-    let path_params = PyDict::new(py);
-    for (name, value) in input.path_params() {
-        path_params.set_item(name, value)?;
-    }
-    scope.set_item(intern!(py, "path_params"), path_params)?;
-    scope.set_item(intern!(py, "app"), &route.app)?;
-    scope.set_item(intern!(py, "route"), &route.route)?;
-    if let Some(state) = route.event_loop.lifespan_state(py) {
-        scope.set_item(intern!(py, "state"), request_state(state.bind(py))?)?;
-    }
-    scope.set_item(intern!(py, "client"), input.client())?;
-    if let Some(local) = input.server_addr() {
-        scope.set_item(
-            intern!(py, "server"),
-            (local.ip().to_string(), local.port()),
-        )?;
-    }
-    Ok(scope.unbind())
 }
 
 async fn flush_and_close(

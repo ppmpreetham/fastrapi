@@ -6,10 +6,10 @@ use super::blueprint::{AppBlueprint, HostTarget, MountedApp, MountedAsgi};
 use super::docs_routes::{register_docs_endpoints, root_paths};
 use super::middleware_stack;
 use crate::engine::server::custom_route::install_custom_handlers;
-use crate::engine::server::dispatch::dispatch_or_not_found;
+use crate::engine::server::dispatch::{dispatch_or_not_found, slash_toggled};
 use crate::engine::server::files::{add_static_mount, serve_frontend_mounts};
 use crate::engine::server::mount_path::{
-    is_root_mount, keep_mounted_slashes, mount_service, temporary_redirect,
+    is_root_mount, keep_mounted_slashes, mount_service, temporary_redirect, uri_with_path,
 };
 use crate::engine::server::responses::{app_not_found, not_found_response};
 use crate::engine::server::state::AppState;
@@ -52,7 +52,7 @@ use fastrapi_core::path::{host_without_port, strip_root_path};
 use fastrapi_core::router::{FrozenRouter, FrozenRouterBuilder, matchit_pattern};
 use fastrapi_http::middleware::asgi::mounted_asgi;
 use fastrapi_http::middleware::{DeclaredLayer, MiddlewareContainer};
-use fastrapi_http::request::input::{AsgiMount, HostPathParams, RequestInput};
+use fastrapi_http::request::input::{AppRootPath, AsgiMount, HostPathParams, RequestInput};
 use fastrapi_http::response::model::ResponseType;
 use fastrapi_routing::dependencies::OverrideCache;
 use fastrapi_routing::params::PathParams;
@@ -429,10 +429,31 @@ fn mark_mounted(request: &mut Request, prefix: &str) {
         || request.uri().path().into(),
         |original| original.path().into(),
     );
-    request.extensions_mut().insert(AsgiMount {
+    let mount = AsgiMount {
         root_path: prefix.into(),
         path,
-        app_root_path: None,
+        app_root_path: AppRootPath::RootPrefix(0),
+        router: None,
+    };
+    if let Some(outer) = request.extensions_mut().insert(mount) {
+        mount_inside(request, outer, prefix);
+    }
+}
+
+/// Like Starlette's `Mount` under a `root_path` or under another mount: the root path of the
+/// mounted app is the outer root path and `prefix`, and the app keeps the outer path and
+/// `app_root_path`. When the path is not under that root path, the app routes the full path.
+fn mount_inside(request: &mut Request, outer: AsgiMount, prefix: &str) {
+    let root_path = format!("{}{prefix}", outer.root_path);
+    if strip_root_path(&root_path, &outer.path).is_none()
+        && let Some(uri) = uri_with_path(request.uri(), &outer.path)
+    {
+        *request.uri_mut() = uri;
+    }
+    request.extensions_mut().insert(AsgiMount {
+        app_root_path: outer.app_root_path.inside(&outer.root_path),
+        root_path: root_path.into(),
+        path: outer.path,
         router: None,
     });
 }
@@ -730,13 +751,7 @@ fn slash_redirect(
     docs_paths: &AHashSet<String>,
     request: &Request,
 ) -> Option<Response> {
-    let path = request.uri().path();
-    if !state.redirect_slashes || path == "/" {
-        return None;
-    }
-    let toggled = path
-        .strip_suffix('/')
-        .map_or_else(|| format!("{path}/"), str::to_owned);
+    let toggled = slash_toggled(state, request.uri().path())?;
     let host = request
         .headers()
         .get(HOST)

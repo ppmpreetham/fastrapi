@@ -72,13 +72,18 @@ pub(crate) fn keep_mounted_slashes(request: &mut Request) {
         return;
     };
     let tail = &original[head.trim_end_matches('/').len()..];
-    let path_and_query = match request.uri().query() {
-        Some(query) => format!("{tail}?{query}"),
-        None => tail.to_owned(),
-    };
-    if let Ok(uri) = Uri::try_from(path_and_query) {
+    if let Some(uri) = uri_with_path(request.uri(), tail) {
         *request.uri_mut() = uri;
     }
+}
+
+/// The path `path` with the query of `uri`, or `None` when it is not a valid URI.
+pub(crate) fn uri_with_path(uri: &Uri, path: &str) -> Option<Uri> {
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_owned(),
+    };
+    Uri::try_from(path_and_query).ok()
 }
 
 #[inline]

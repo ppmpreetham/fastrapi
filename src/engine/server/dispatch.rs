@@ -22,7 +22,7 @@ use fastrapi_core::method::{HttpMethod, allow_header};
 use fastrapi_core::params::PathParamRange;
 use fastrapi_core::path::{host_without_port, strip_root_path};
 use fastrapi_core::router::{FrozenRouter, RouteMatch, RoutePattern};
-use fastrapi_http::request::py_request::create_py_request;
+use fastrapi_http::request::py_request::{ReadBody, create_py_request};
 use fastrapi_http::response::convert::convert_auto_response;
 use fastrapi_routing::route::{ExecutionMode, RouteHandler};
 use fastrapi_runtime::py_bridge;
@@ -42,7 +42,10 @@ pub(crate) async fn finish_method_not_allowed(response: Response, allowed: u8) -
 
 /// The host of `req` without its port, when a route of `router` has a host.
 #[inline]
-fn request_host<'r>(router: &FrozenRouter<RouteHandler>, req: &'r Request) -> Option<&'r str> {
+pub(crate) fn request_host<'r>(
+    router: &FrozenRouter<RouteHandler>,
+    req: &'r Request,
+) -> Option<&'r str> {
     if !router.has_host_routes() {
         return None;
     }
@@ -194,6 +197,15 @@ pub(crate) fn dispatch_path<'a>(state: &AppState, original_path: &'a str) -> &'a
     strip_root_path(&state.root_path, original_path).unwrap_or(original_path)
 }
 
+/// The path that Starlette's `redirect_slashes` tries for `path`: the same path with the end
+/// slash added or removed. `None` when the app does not redirect slashes or `path` is `/`.
+pub(crate) fn slash_toggled(state: &AppState, path: &str) -> Option<String> {
+    (state.redirect_slashes && path != "/").then(|| {
+        path.strip_suffix('/')
+            .map_or_else(|| format!("{path}/"), str::to_owned)
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct BypassCustomHandler;
 
@@ -217,7 +229,7 @@ pub(crate) async fn run_custom_handler(
         event_loop,
     );
     let scheduled = Python::attach(|py| {
-        let request = create_py_request(py, &input, Some(body))?;
+        let request = create_py_request(py, &input, Some(ReadBody::Ahead(body)))?;
         let coroutine = custom.bind(py).call1((request,))?;
         py_bridge::schedule_task(py, event_loop, coroutine)
     });
