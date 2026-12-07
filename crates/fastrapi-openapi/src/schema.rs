@@ -11,11 +11,14 @@ use simd_json::prelude::{
     ValueObjectAccess,
 };
 
-/// Bare builtin return annotations (`-> dict`): FastAPI documents them as the response schema but fastrapi never validates responses against them.
-/// `-> Any` is documented the same way.
-pub const BARE_BUILTIN_RETURNS: [&str; 10] = [
-    "dict", "list", "str", "int", "float", "bool", "bytes", "object", "tuple", "set",
-];
+/// Bare scalar return annotations (`-> int`): like FastAPI, they are the response model,
+/// so the response is validated against them.
+pub const SCALAR_BUILTIN_RETURNS: [&str; 4] = ["str", "int", "float", "bool"];
+
+/// The other bare builtin return annotations (`-> dict`): FastAPI documents them as the
+/// response schema, like `-> Any`, but fastrapi does not validate responses against them.
+pub const UNVALIDATED_BUILTIN_RETURNS: [&str; 6] =
+    ["dict", "list", "bytes", "object", "tuple", "set"];
 
 #[must_use]
 pub fn extract_pydantic_schema(py: Python, model: &Bound<PyAny>, mode: &str) -> Option<JsonValue> {

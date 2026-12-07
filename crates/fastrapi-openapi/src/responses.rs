@@ -4,7 +4,7 @@
 
 use super::document::MediaType;
 use super::registry::SchemaRegistry;
-use super::schema::{BARE_BUILTIN_RETURNS, schema_title};
+use super::schema::{SCALAR_BUILTIN_RETURNS, UNVALIDATED_BUILTIN_RETURNS, schema_title};
 use fastrapi_http::response::classes::PyHTMLResponse;
 use fastrapi_http::response::classes::PyJSONResponse;
 use fastrapi_http::response::classes::PyPlainTextResponse;
@@ -213,11 +213,14 @@ fn builtin_return_schema(
     let builtins = py.import(intern!(py, "builtins")).ok()?;
     let any = TYPING.get(py).ok()?.getattr(intern!(py, "Any")).ok()?;
     (annotation.is(&any)
-        || BARE_BUILTIN_RETURNS.iter().any(|name| {
-            builtins
-                .getattr(*name)
-                .is_ok_and(|builtin| annotation.is(&builtin))
-        }))
+        || SCALAR_BUILTIN_RETURNS
+            .iter()
+            .chain(&UNVALIDATED_BUILTIN_RETURNS)
+            .any(|name| {
+                builtins
+                    .getattr(*name)
+                    .is_ok_and(|builtin| annotation.is(&builtin))
+            }))
     .then(|| {
         registry.field(
             &annotation,
