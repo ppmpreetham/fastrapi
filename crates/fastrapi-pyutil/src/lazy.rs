@@ -62,6 +62,21 @@ impl LazyPyAttr {
     pub fn is(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> bool {
         self.get(py).is_ok_and(|target| value.is(target))
     }
+
+    /// Whether `value` is the attribute, without importing a module that is not loaded yet:
+    /// an object can only come from an imported module, so an unloaded module means no.
+    /// This keeps optional dependencies of the module (such as `itsdangerous`) optional.
+    pub fn is_if_loaded(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if self.cell.get(py).is_none()
+            && !py
+                .import("sys")?
+                .getattr("modules")?
+                .contains(self.module_name)?
+        {
+            return Ok(false);
+        }
+        Ok(value.is(self.get(py)?))
+    }
 }
 
 pub struct LazyPyNestedAttr {

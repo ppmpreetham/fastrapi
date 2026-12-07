@@ -83,7 +83,7 @@ impl DeclaredLayer {
     fn native(class: &Bound<'_, PyAny>, kwargs: &Bound<'_, PyDict>) -> PyResult<Option<Self>> {
         let py = class.py();
         let is = |native: Bound<'_, PyType>, starlette: &LazyPyAttr| -> PyResult<bool> {
-            Ok(class.is(&native) || class.is(starlette.get(py)?))
+            Ok(class.is(&native) || starlette.is_if_loaded(py, class)?)
         };
         let layer = if is(py.get_type::<CORSMiddleware>(), &STARLETTE_CORS)? {
             Self::Cors(Arc::new(CorsPolicy::new(&configured::<CORSMiddleware>(

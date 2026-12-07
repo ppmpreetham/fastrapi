@@ -275,3 +275,37 @@ def test_builtin_middleware_is_matched_by_class_identity():
         return response.status_code, response.text, tagged.status_code, tagged.headers.get("x-tag")
 
     both(run)
+
+
+def test_middleware_stack_does_not_import_optional_starlette_modules():
+    # Starlette's SessionMiddleware module imports itsdangerous, an optional dependency, so
+    # building a stack without sessions must not import it (FastAPI does not either).
+    import subprocess
+    import sys
+
+    code = """
+import asyncio, sys
+from fastrapi import FastrAPI
+app = FastrAPI()
+
+@app.middleware("http")
+async def passthrough(request, call_next):
+    return await call_next(request)
+
+@app.get("/")
+def root():
+    return 1
+
+sent = []
+async def receive():
+    return {"type": "http.request", "body": b"", "more_body": False}
+async def send(message):
+    sent.append(message)
+scope = {"type": "http", "method": "GET", "path": "/", "raw_path": b"/", "query_string": b"",
+         "headers": [], "root_path": "", "scheme": "http", "server": ("t", 80), "client": ("c", 1)}
+asyncio.run(app(scope, receive, send))
+assert sent[0]["status"] == 200, sent[0]
+assert "starlette.middleware.sessions" not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
