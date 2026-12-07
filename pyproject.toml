@@ -32,7 +32,11 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.9.0",
+    "starlette>=1.7.0",
 ]
+
+[dependency-groups]
+pgo = ["itsdangerous>=2.2.0"]
 
 [project.optional-dependencies]
 opentelemetry = [
@@ -61,6 +65,7 @@ python-source = "python"
 module-name = "fastrapi.fastrapi"
 include = [{ path = "pgo/**/*", format = "sdist" }]
 pgo-command = "python -m pgo.train"
+pgo-dependency-group = "pgo"
 
 [tool.uv]
 package = false

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from importlib.util import find_spec
 from pathlib import Path
 from typing import List, Optional
 
@@ -61,13 +62,18 @@ app.add_middleware(
     allow_credentials=False,
 )
 app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
-app.add_middleware(
-    SessionMiddleware,
-    secret_key="pgo-local-training-secret-change-in-real-apps-64-bytes-minimum-for-cookie-key",
-    session_cookie="fastrapi_session",
-    max_age=3600,
-    https_only=False,
-)
+# Starlette's session middleware needs itsdangerous, which maturin installs from the
+# `pgo` dependency group; train without the middleware rather than fail the build.
+if find_spec("itsdangerous") is not None:
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key="pgo-local-training-secret-change-in-real-apps-64-bytes-minimum-for-cookie-key",
+        session_cookie="fastrapi_session",
+        max_age=3600,
+        https_only=False,
+    )
+else:
+    print("PGO: itsdangerous is not installed, training without SessionMiddleware", flush=True)
 
 
 class Address(BaseModel):
