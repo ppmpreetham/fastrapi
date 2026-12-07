@@ -325,6 +325,27 @@ If you benchmark a debug build, Rust-side overhead will be much higher and the n
 
 > These numbers are historical, machine-specific results, not a universal guarantee. Re-run the scenario benchmarks on the same hardware and build profile before making performance claims.
 
+### Scenario results (2026-12-07)
+
+FastrAPI only, release build, `python benchmarks/run_benchmark.py --framework fastrapi`, k6 with 20 VUs for 30 s per scenario, on Windows 11 with an AMD Ryzen 7 5800U (8 cores, 16 threads) and 15 GB of RAM.
+
+| Scenario          | Requests/sec |
+| ----------------- | ------------ |
+| `const`           | 60,573       |
+| `cache_resp`      | 55,788       |
+| `async_basic`     | 53,616       |
+| `sync_uncached`   | 51,691       |
+| `query_param`     | 51,398       |
+| `sync_threadpool` | 49,643       |
+| `path_param`      | 48,605       |
+| `pydantic_post`   | 44,030       |
+| `oldstyle`        | 39,953       |
+| `async_sleep`     | 19.8 (the handler sleeps on purpose) |
+
+## FastAPI compatibility
+
+FastAPI 0.162.0's own test suite (4,612 tests) runs against FastrAPI by mapping `fastapi.*` imports to `fastrapi.*`. On 2026-12-07, **4,214 tests passed (91.4%)**, and about 95% when tests that need packages missing from the test environment or FastAPI's private internals are left out. The remaining differences are listed in [PARITY.md](PARITY.md).
+
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
