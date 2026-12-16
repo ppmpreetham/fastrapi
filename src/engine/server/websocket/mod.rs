@@ -26,7 +26,9 @@ use fastrapi_http::request::websocket_scope::websocket_scope;
 use fastrapi_http::websocket::{PyWebSocket, WSDecision, WSMessage};
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::json::py_any_to_json;
-use fastrapi_routing::dependencies::{self, execute_teardowns_async};
+use fastrapi_routing::dependencies::{
+    self, TeardownOutcome, execute_teardowns_async, run_teardowns_outcome_async,
+};
 use fastrapi_routing::params::ParsedParameter;
 use fastrapi_routing::request_data::{Errors, request_param_value};
 use fastrapi_routing::route::WebSocketInjections;
@@ -270,14 +272,24 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
 
     match decision {
         WSDecision::Reject(code, reason) => {
-            execute_teardowns_async(route.event_loop, teardowns, None).await;
+            // No message pump will ever start; close channels first so a handler awaiting
+            // `receive()` or `send()` wakes instead of deadlocking before teardown.
+            drop(tx_to_python);
+            drop(rx_from_python);
+            mark_disconnected(&py_ws_obj);
+            let result = finish_rejected_handler(&ws, handler_run).await;
+            execute_teardowns_async(route.event_loop, teardowns, result.as_ref().err()).await;
             with_outcome(
                 StatusCode::FORBIDDEN.into_response(),
                 WebSocketOutcome::Close(code, reason),
             )
         }
         WSDecision::Deny(response) => {
-            execute_teardowns_async(route.event_loop, teardowns, None).await;
+            drop(tx_to_python);
+            drop(rx_from_python);
+            mark_disconnected(&py_ws_obj);
+            let result = finish_rejected_handler(&ws, handler_run).await;
+            execute_teardowns_async(route.event_loop, teardowns, result.as_ref().err()).await;
             with_outcome(response, WebSocketOutcome::Denied)
         }
         WSDecision::Accept(headers) => {
@@ -310,6 +322,7 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
                 WsTransport::Asgi(socket) => {
                     if let Err(error) = socket.accept(&headers).await {
                         error!("WebSocket accept error: {error}");
+                        session.abandon().await;
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                     if let Err(error) = session.run(socket).await {
@@ -483,10 +496,20 @@ async fn rejected(
     decision_rx: &mut oneshot::Receiver<WSDecision>,
     teardowns: Option<dependencies::TeardownTasks>,
 ) -> Response {
-    if let Some(teardowns) = teardowns {
-        execute_teardowns_async(route.event_loop, teardowns, Some(&error)).await;
-    }
-    let outcome = handle_error(route, websocket, error).await;
+    let error = match teardowns {
+        Some(teardowns) => {
+            match run_teardowns_outcome_async(route.event_loop, teardowns, Some(&error)).await {
+                TeardownOutcome::Replaced(new_error) => Some(new_error),
+                TeardownOutcome::Ok { suppressed: true } => None,
+                TeardownOutcome::Ok { suppressed: false } => Some(error),
+            }
+        }
+        None => Some(error),
+    };
+    let outcome = match error {
+        Some(error) => handle_error(route, websocket, error).await,
+        None => HandlerOutcome::Handled,
+    };
     let forbidden = |code, reason| {
         with_outcome(
             StatusCode::FORBIDDEN.into_response(),
@@ -504,24 +527,53 @@ async fn rejected(
     }
 }
 
+fn mark_disconnected(websocket: &Py<PyWebSocket>) {
+    Python::attach(|py| {
+        if let Ok(websocket) = websocket.try_borrow(py) {
+            websocket.is_connected.store(false, Ordering::Release);
+        }
+    });
+}
+
+async fn finish_rejected_handler(ws: &WsTransport, handler_run: HandlerRun) -> PyResult<Py<PyAny>> {
+    match handler_run {
+        HandlerRun::Finished(result) => result,
+        HandlerRun::Running(future) => match ws {
+            WsTransport::Native(_) => future.await,
+            WsTransport::Asgi(socket) => socket.finish(future).await,
+        },
+    }
+}
+
 async fn handle_connection(
     fut: upgrade::UpgradeFut,
     session: Session,
 ) -> Result<(), SocketPumpError> {
-    session.run(NativeSocket::open(fut).await?).await
+    match NativeSocket::open(fut).await {
+        Ok(socket) => session.run(socket).await,
+        Err(error) => {
+            session.abandon().await;
+            Err(error)
+        }
+    }
 }
 
 impl Session {
-    /// Gives up on a connection that never started: cancels the handler, then runs the
-    /// dependency cleanup.
+    /// Gives up on a connection that never started: closes channels, cancels the handler,
+    /// then runs the dependency cleanup.
     async fn abandon(self) {
         let Self {
+            websocket,
             handler_run,
             teardowns,
             route,
-            ..
+            tx_to_python,
+            rx_from_python,
         } = self;
-        // Dropping a running handler's future cancels its Python task.
+        drop(tx_to_python);
+        drop(rx_from_python);
+        mark_disconnected(&websocket);
+        // Dropping a running handler's future schedules task.cancel() via pyaio::CallFuture.
         drop(handler_run);
         execute_teardowns_async(route.event_loop, teardowns, None).await;
     }
@@ -545,29 +597,32 @@ impl Session {
             }
         };
         // like FastAPI, the dependency cleanup runs before the server closes the connection.
-        let close = match result {
-            Ok(_) => {
-                execute_teardowns_async(route.event_loop, teardowns, None).await;
-                Some((1000, String::new()))
-            }
+        let active_error = match result {
+            Ok(_) => match run_teardowns_outcome_async(route.event_loop, teardowns, None).await {
+                TeardownOutcome::Ok { .. } => None,
+                TeardownOutcome::Replaced(error) => Some(error),
+            },
             Err(error) => {
-                execute_teardowns_async(route.event_loop, teardowns, Some(&error)).await;
-                match handle_error(&route, &websocket, error).await {
-                    HandlerOutcome::Disconnected => None,
-                    HandlerOutcome::Handled => Some((1000, String::new())),
-                    HandlerOutcome::Close(code, reason) => Some((code, reason)),
-                    HandlerOutcome::Unhandled => Some((1011, String::new())),
+                match run_teardowns_outcome_async(route.event_loop, teardowns, Some(&error)).await {
+                    TeardownOutcome::Ok { suppressed: true } => None,
+                    TeardownOutcome::Ok { suppressed: false } => Some(error),
+                    TeardownOutcome::Replaced(new_error) => Some(new_error),
                 }
             }
+        };
+        let close = match active_error {
+            None => Some((1000, String::new())),
+            Some(error) => match handle_error(&route, &websocket, error).await {
+                HandlerOutcome::Disconnected => None,
+                HandlerOutcome::Handled => Some((1000, String::new())),
+                HandlerOutcome::Close(code, reason) => Some((code, reason)),
+                HandlerOutcome::Unhandled => Some((1011, String::new())),
+            },
         };
         if open && let Err(error) = flush_and_close(&mut io, &mut rx_from_python, close).await {
             error!("WebSocket close error: {error}");
         }
-        Python::attach(|py| {
-            if let Ok(websocket) = websocket.try_borrow(py) {
-                websocket.is_connected.store(false, Ordering::Release);
-            }
-        });
+        mark_disconnected(&websocket);
         Ok(())
     }
 }

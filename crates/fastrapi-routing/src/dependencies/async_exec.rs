@@ -4,7 +4,7 @@
 use super::invoke::{Resolution, ResolvedDependencies, before_first_yield, call_dependency};
 use super::node::DependencyNode;
 use super::sync_exec::run_sync_nodes;
-use super::teardown::{TeardownTask, TeardownTasks, execute_teardowns_async};
+use super::teardown::{TeardownOutcome, TeardownTask, TeardownTasks, run_teardowns_outcome_async};
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::server_state::EventLoop;
@@ -35,8 +35,10 @@ pub async fn execute_dependencies(
     {
         Ok(results) => Ok((results, teardowns)),
         Err(error) => {
-            execute_teardowns_async(event_loop, teardowns, Some(&error)).await;
-            Err(error)
+            match run_teardowns_outcome_async(event_loop, teardowns, Some(&error)).await {
+                TeardownOutcome::Replaced(new_error) => Err(new_error),
+                TeardownOutcome::Ok { .. } => Err(error),
+            }
         }
     }
 }

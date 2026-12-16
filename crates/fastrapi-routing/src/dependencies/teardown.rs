@@ -58,20 +58,49 @@ pub fn execute_teardowns_sync(py: Python<'_>, teardowns: TeardownTasks, error: O
     }
 }
 
+/// The outcome of unwinding a stack of generator dependencies, matching `AsyncExitStack.__aexit__`.
+pub enum TeardownOutcome {
+    /// No teardown raised a new exception. `suppressed` is `true` when an in-flight exception
+    /// was caught and suppressed by a generator exiting normally.
+    Ok { suppressed: bool },
+    /// A teardown raised a new (or replacement) exception that supersedes any prior exception.
+    Replaced(PyErr),
+}
+
+impl TeardownOutcome {
+    fn into_result(self) -> PyResult<()> {
+        match self {
+            Self::Ok { .. } => Ok(()),
+            Self::Replaced(err) => Err(err),
+        }
+    }
+}
+
+/// How a single generator responded to resumption at its `yield`.
+enum GeneratorStep {
+    /// Stopped normally (`StopIteration` / `StopAsyncIteration`), suppressing any thrown exception.
+    Stopped,
+    /// Re-raised the exact exception that was thrown into it (including PEP 479 wrappers).
+    Reraised,
+    /// Yielded a second time instead of finishing.
+    YieldedAgain,
+}
+
 /// Finishes the yield dependencies in reverse order, as `ExitStack.__exit__` does in FastAPI:
-/// each one sees the exception in flight at its `yield`, a new exception raised by a teardown
-/// replaces it for the teardowns after it, and that new exception is returned. Re-raising the
-/// exception that was thrown in is not a new failure.
-pub fn run_teardowns_sync(
+/// each one sees the exception in flight at its `yield`, a generator that catches and suppresses
+/// the exception clears it for outer teardowns, and a new exception raised by a teardown replaces
+/// it for outer teardowns.
+#[must_use]
+pub fn run_teardowns_outcome_sync(
     py: Python<'_>,
     teardowns: TeardownTasks,
     error: Option<&PyErr>,
-) -> PyResult<()> {
+) -> TeardownOutcome {
     let mut unwind = Unwind::new(error);
     for task in teardowns.into_iter().rev() {
         let in_flight = unwind.in_flight();
         let outcome = if task.is_async {
-            close_async_from_sync(py, task.generator.bind(py), in_flight)
+            close_async_from_sync(py, task.generator.bind(py), in_flight).map(|()| false)
         } else {
             py_bridge::enter_request_copy(py)
                 .and_then(|_entered| finish_sync_generator(py, task.generator.bind(py), in_flight))
@@ -79,6 +108,15 @@ pub fn run_teardowns_sync(
         unwind.record(outcome);
     }
     unwind.finish()
+}
+
+/// Finishes the yield dependencies in reverse order and returns any new exception raised.
+pub fn run_teardowns_sync(
+    py: Python<'_>,
+    teardowns: TeardownTasks,
+    error: Option<&PyErr>,
+) -> PyResult<()> {
+    run_teardowns_outcome_sync(py, teardowns, error).into_result()
 }
 
 /// Finishes the yield dependencies of an async route or a websocket and logs a teardown failure,
@@ -96,13 +134,13 @@ pub async fn execute_teardowns_async(
     }
 }
 
-/// `run_teardowns_sync` for an async route: async generators are resumed on the event loop and
-/// sync ones on the blocking pool, as FastAPI runs them through `contextmanager_in_threadpool`.
-pub async fn run_teardowns_async(
+/// `run_teardowns_outcome_sync` for an async route: async generators are resumed on the event loop
+/// and sync ones on the blocking pool, as FastAPI runs them through `contextmanager_in_threadpool`.
+pub async fn run_teardowns_outcome_async(
     event_loop: EventLoop,
     teardowns: TeardownTasks,
     error: Option<&PyErr>,
-) -> PyResult<()> {
+) -> TeardownOutcome {
     let mut unwind = Unwind::new(error);
     let mut sync_batch: Vec<Py<PyAny>> = Vec::new();
 
@@ -120,13 +158,27 @@ pub async fn run_teardowns_async(
     unwind.finish()
 }
 
-/// The exception state while yield dependencies finish. The sync and the async teardown share this rule:
-/// each generator sees the exception in flight, and an exception that a teardown raises replaces it.
+/// `run_teardowns_sync` for an async route: returns any new exception raised by teardown.
+pub async fn run_teardowns_async(
+    event_loop: EventLoop,
+    teardowns: TeardownTasks,
+    error: Option<&PyErr>,
+) -> PyResult<()> {
+    run_teardowns_outcome_async(event_loop, teardowns, error)
+        .await
+        .into_result()
+}
+
+/// The exception state while yield dependencies finish. Matches Python's `AsyncExitStack.__aexit__`:
+/// each generator sees the exception in flight, catching and stopping suppresses it for outer
+/// generators, and raising a different exception replaces it.
 struct Unwind<'a> {
-    /// The exception the teardown started with.
+    /// The initial exception, cleared once suppressed or replaced.
     error: Option<&'a PyErr>,
-    /// The last exception a teardown raised.
+    /// The last replacement/new exception a teardown raised.
     raised: Option<PyErr>,
+    /// Whether an in-flight exception was caught and suppressed without replacement.
+    suppressed: bool,
 }
 
 impl<'a> Unwind<'a> {
@@ -135,6 +187,7 @@ impl<'a> Unwind<'a> {
         Self {
             error,
             raised: None,
+            suppressed: false,
         }
     }
 
@@ -144,16 +197,36 @@ impl<'a> Unwind<'a> {
         self.raised.as_ref().or(self.error)
     }
 
+    /// Records the outcome of one generator: `Ok(true)` if it stopped cleanly (suppressing any
+    /// in-flight exception), `Ok(false)` if it re-raised the in-flight exception unchanged, or
+    /// `Err(new)` if it raised a replacement exception.
     #[inline]
-    fn record(&mut self, outcome: PyResult<()>) {
-        if let Err(new) = outcome {
-            self.raised = Some(new);
+    fn record(&mut self, outcome: PyResult<bool>) {
+        match outcome {
+            Ok(true) => {
+                if self.in_flight().is_some() {
+                    self.error = None;
+                    self.raised = None;
+                    self.suppressed = true;
+                }
+            }
+            Ok(false) => {}
+            Err(new) => {
+                self.error = None;
+                self.raised = Some(new);
+                self.suppressed = false;
+            }
         }
     }
 
     #[inline]
-    fn finish(self) -> PyResult<()> {
-        self.raised.map_or(Ok(()), Err)
+    fn finish(self) -> TeardownOutcome {
+        match self.raised {
+            Some(err) => TeardownOutcome::Replaced(err),
+            None => TeardownOutcome::Ok {
+                suppressed: self.suppressed,
+            },
+        }
     }
 }
 
@@ -172,24 +245,28 @@ async fn flush_sync_teardowns(batch: &mut Vec<Py<PyAny>>, unwind: &mut Unwind<'_
         unwind.finish()
     })
     .await;
-    unwind.record(
-        outcome.unwrap_or_else(|panicked| Err(PyRuntimeError::new_err(panicked.to_string()))),
-    );
+    match outcome {
+        Ok(TeardownOutcome::Ok { suppressed }) => unwind.record(Ok(suppressed)),
+        Ok(TeardownOutcome::Replaced(err)) => unwind.record(Err(err)),
+        Err(panicked) => unwind.record(Err(PyRuntimeError::new_err(panicked.to_string()))),
+    }
 }
 
 /// Resumes one sync generator at its `yield`, as `contextmanager.__exit__` does.
+/// Returns `Ok(true)` when the generator stopped cleanly, `Ok(false)` when it re-raised `error`.
 fn finish_sync_generator(
     py: Python<'_>,
     generator: &Bound<'_, PyAny>,
     error: Option<&PyErr>,
-) -> PyResult<()> {
+) -> PyResult<bool> {
     let finished = match error {
         Some(error) => generator.call_method1(intern!(py, "throw"), (thrown(py, error),)),
         None => generator.call_method0(intern!(py, "__next__")),
     };
-    match teardown_outcome::<PyStopIteration>(py, finished.map(Bound::unbind), error) {
-        Ok(true) => Ok(()),
-        Ok(false) => {
+    match teardown_outcome::<PyStopIteration>(py, finished.map(Bound::unbind), error, false) {
+        Ok(GeneratorStep::Stopped) => Ok(true),
+        Ok(GeneratorStep::Reraised) => Ok(false),
+        Ok(GeneratorStep::YieldedAgain) => {
             // It yielded again; close it before reporting, as contextlib does.
             let closed = generator.call_method0(intern!(py, "close"));
             Err(closed.err().unwrap_or_else(|| didnt_stop(error, "throw()")))
@@ -199,11 +276,12 @@ fn finish_sync_generator(
 }
 
 /// Resumes one async generator at its `yield`, as `asynccontextmanager.__aexit__` does.
+/// Returns `Ok(true)` when the generator stopped cleanly, `Ok(false)` when it re-raised `error`.
 async fn finish_async_generator(
     event_loop: EventLoop,
     generator: Py<PyAny>,
     error: Option<&PyErr>,
-) -> PyResult<()> {
+) -> PyResult<bool> {
     let resume = Python::attach(|py| {
         let generator = generator.bind(py);
         let coroutine = match error {
@@ -216,10 +294,11 @@ async fn finish_async_generator(
         Ok(future) => future.await,
         Err(raised) => Err(raised),
     };
-    let stopped =
-        Python::attach(|py| teardown_outcome::<PyStopAsyncIteration>(py, finished, error))?;
-    if stopped {
-        return Ok(());
+    match Python::attach(|py| teardown_outcome::<PyStopAsyncIteration>(py, finished, error, true))?
+    {
+        GeneratorStep::Stopped => return Ok(true),
+        GeneratorStep::Reraised => return Ok(false),
+        GeneratorStep::YieldedAgain => {}
     }
     // It yielded again; close it before reporting, as contextlib does.
     let close = Python::attach(|py| {
@@ -271,17 +350,48 @@ fn didnt_stop(error: Option<&PyErr>, after: &str) -> PyErr {
     })
 }
 
-/// `Ok(true)` when the generator finished, `Ok(false)` when it yielded again, and the error when
-/// it raised something other than the exception that was thrown into it.
+/// Matches Python `contextlib`'s PEP 479 check: when an uncaught `StopIteration` (or
+/// `StopAsyncIteration` in an async generator) thrown into a generator is wrapped into a
+/// `RuntimeError` whose `__cause__` is the original thrown exception, treat it as re-raised
+/// rather than a replacement exception.
+fn is_pep479_wrapper(
+    py: Python<'_>,
+    raised: &PyErr,
+    error: &PyErr,
+    allow_async_stop: bool,
+) -> bool {
+    if !raised.is_instance_of::<PyRuntimeError>(py) {
+        return false;
+    }
+    let is_stop = error.is_instance_of::<PyStopIteration>(py)
+        || (allow_async_stop && error.is_instance_of::<PyStopAsyncIteration>(py));
+    is_stop
+        && raised
+            .value(py)
+            .getattr(intern!(py, "__cause__"))
+            .is_ok_and(|cause| cause.is(error.value(py)))
+}
+
+/// Classifies a generator's response: `Reraised` when it re-raised `error` unchanged (including
+/// PEP 479 wrappers), `Stopped` on a fresh `StopIteration`/`StopAsyncIteration`, `YieldedAgain`
+/// on an unexpected yield, and `Err(raised)` when it raised a different exception.
 fn teardown_outcome<Done: PyTypeInfo>(
     py: Python<'_>,
     finished: PyResult<Py<PyAny>>,
     error: Option<&PyErr>,
-) -> PyResult<bool> {
+    allow_async_stop: bool,
+) -> PyResult<GeneratorStep> {
     match finished {
-        Ok(_) => Ok(false),
-        Err(raised) if raised.is_instance_of::<Done>(py) => Ok(true),
-        Err(raised) if error.is_some_and(|error| raised.value(py).is(error.value(py))) => Ok(true),
+        Ok(_) => Ok(GeneratorStep::YieldedAgain),
+        Err(raised)
+            if error.is_some_and(|error| {
+                raised.value(py).is(error.value(py))
+                    || is_pep479_wrapper(py, &raised, error, allow_async_stop)
+            }) =>
+        {
+            Ok(GeneratorStep::Reraised)
+        }
+        Err(raised) if raised.is_instance_of::<Done>(py) => Ok(GeneratorStep::Stopped),
         Err(raised) => Err(raised),
     }
 }
