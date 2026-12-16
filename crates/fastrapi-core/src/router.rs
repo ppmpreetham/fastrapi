@@ -431,3 +431,182 @@ fn normalize_register(input: &str) -> (Cow<'_, str>, bool, Vec<(String, PathConv
         convertors,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(
+        builder: &mut FrozenRouterBuilder<&'static str>,
+        method: HttpMethod,
+        path: &str,
+        name: &'static str,
+        host: Option<&str>,
+    ) {
+        builder.add_route(method, path, &Arc::new(name), host, method.bit());
+    }
+
+    #[test]
+    fn conflicting_param_names_are_not_dropped() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/items/{id:int}",
+            "item_int",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/items/{slug}",
+            "item_slug",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::POST,
+            "/items/{slug}",
+            "create_slug",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/items/42", None)
+                .map(|m| *m.target().handler),
+            Some("item_int")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/items/abc", None)
+                .map(|m| *m.target().handler),
+            Some("item_slug")
+        );
+        assert_eq!(
+            router.allowed_methods("/items/abc", None),
+            HttpMethod::GET.bit()
+        );
+    }
+
+    #[test]
+    fn convertor_and_host_mismatch_fall_back_to_later_routes() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/files/{id:int}/info",
+            "file_int",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/{rest:path}",
+            "catchall",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/files/42/info", None)
+                .map(|m| *m.target().handler),
+            Some("file_int")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/files/abc/info", None)
+                .map(|m| *m.target().handler),
+            Some("catchall")
+        );
+
+        let mut host_builder = FrozenRouterBuilder::new();
+        add(
+            &mut host_builder,
+            HttpMethod::GET,
+            "/{rest:path}",
+            "host_a",
+            Some("a.example.com"),
+        );
+        add(
+            &mut host_builder,
+            HttpMethod::GET,
+            "/items/{id:int}",
+            "host_b",
+            Some("b.example.com"),
+        );
+        let host_router = host_builder.build();
+
+        assert_eq!(
+            host_router
+                .resolve(HttpMethod::GET, "/items/42", Some("a.example.com"))
+                .map(|m| *m.target().handler),
+            Some("host_a")
+        );
+        assert_eq!(
+            host_router
+                .resolve(HttpMethod::GET, "/items/42", Some("b.example.com"))
+                .map(|m| *m.target().handler),
+            Some("host_b")
+        );
+        assert_eq!(
+            host_router.allowed_methods("/items/42", Some("a.example.com")),
+            HttpMethod::GET.bit()
+        );
+    }
+
+    #[test]
+    fn overlapping_static_and_param_routes_follow_registration_order() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/order/{id}",
+            "dynamic_first",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/order/me",
+            "static_second",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/{a}/static",
+            "param_first",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/static/{b}",
+            "static_first",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/order/me", None)
+                .map(|m| *m.target().handler),
+            Some("dynamic_first")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/static/static", None)
+                .map(|m| *m.target().handler),
+            Some("param_first")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/static/other", None)
+                .map(|m| *m.target().handler),
+            Some("static_first")
+        );
+    }
+}
