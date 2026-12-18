@@ -256,13 +256,35 @@ impl PyAPIRoute {
             })
             .transpose()?
             .filter(|doc| doc.is_truthy().unwrap_or(false));
-        attrs.set_item("description", description)?;
+        attrs.set_item("description", &description)?;
         attrs.set_item(
             "param_names",
             extract_path_param_names(path).into_pyobject(slf.py())?,
         )?;
         if let Some(kwargs) = kwargs {
             attrs.update(kwargs.as_mapping())?;
+        }
+        // Like FastAPI's `description or ...`, `tags or []` and `responses or {}`: a falsy
+        // argument keeps the default, which `add_api_route` relies on when it passes `None`.
+        let falsy = |key: &str| -> PyResult<bool> {
+            Ok(attrs
+                .get_item(key)?
+                .is_none_or(|value| !value.is_truthy().unwrap_or(true)))
+        };
+        if falsy("description")? {
+            match &description {
+                Some(description) => attrs.set_item("description", description)?,
+                None => attrs.set_item("description", "")?,
+            }
+        }
+        if falsy("tags")? {
+            attrs.set_item("tags", PyList::empty(py))?;
+        }
+        if falsy("dependencies")? {
+            attrs.set_item("dependencies", PyList::empty(py))?;
+        }
+        if falsy("responses")? {
+            attrs.set_item("responses", PyDict::new(py))?;
         }
         slf.borrow_mut().path = path.to_string();
         let instance_dict = slf.as_any().getattr("__dict__")?;
@@ -454,21 +476,32 @@ pub(crate) fn route_objects<'py>(
     let objects = PyList::empty(py);
     let mut previous: Option<&RouteEntry> = None;
     for entry in routes {
-        // the entries of one declaration are next to each other and share one route object.
-        if previous
-            .replace(entry)
-            .is_some_and(|previous| Arc::ptr_eq(&previous.route_object, &entry.route_object))
-        {
+        // The entries of one declaration are next to each other and share one route object.
+        // A router included twice gives the same declaration again under another path, which
+        // like FastAPI's copy for each `include_router` is a route object of its own.
+        if previous.replace(entry).is_some_and(|previous| {
+            Arc::ptr_eq(&previous.route_object, &entry.route_object) && previous.path == entry.path
+        }) {
             continue;
         }
-        if let Some(existing) = entry.route_object.lock().as_ref() {
-            objects.append(existing.bind(py))?;
+        let cached = entry
+            .route_object
+            .lock()
+            .as_ref()
+            .map(|route| route.clone_ref(py));
+        if let Some(existing) = cached {
+            let existing = existing.into_bound(py);
+            if existing
+                .getattr(intern!(py, "path"))
+                .is_ok_and(|path| path.extract::<&str>().is_ok_and(|path| path == entry.path))
+            {
+                objects.append(existing)?;
+                continue;
+            }
+            objects.append(new_route_object(py, entry)?)?;
             continue;
         }
-        let route = match &entry.starlette_route {
-            Some(starlette) => plain_route_object(py, entry, starlette)?,
-            None => api_route_object(py, entry)?,
-        };
+        let route = new_route_object(py, entry)?;
         *entry.route_object.lock() = Some(route.clone().unbind());
         objects.append(route)?;
     }
@@ -476,6 +509,13 @@ pub(crate) fn route_objects<'py>(
         objects.append(websocket_route_object(py, websocket)?)?;
     }
     Ok(objects)
+}
+
+fn new_route_object<'py>(py: Python<'py>, entry: &RouteEntry) -> PyResult<Bound<'py, PyAny>> {
+    match &entry.starlette_route {
+        Some(starlette) => plain_route_object(py, entry, starlette),
+        None => api_route_object(py, entry),
+    }
 }
 
 /// The Starlette `Route` of a route that `add_route` added, as FastAPI makes it.
@@ -818,6 +858,28 @@ pub fn iter_route_contexts(py: Python<'_>, routes: &Bound<'_, PyAny>) -> PyResul
         .unbind())
 }
 
+/// Like FastAPI's private `_get_scope_effective_route_context`, which instrumentation such as
+/// metrics middleware imports. fastrapi never sets this key, so it is `None` unless set by hand.
+#[pyfunction]
+#[pyo3(name = "_get_scope_effective_route_context")]
+fn get_scope_effective_route_context<'py>(
+    scope: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = scope.py();
+    let Some(fastapi) = scope
+        .call_method1(intern!(py, "get"), (intern!(py, "fastapi"),))
+        .ok()
+        .filter(|value| !value.is_none())
+    else {
+        return Ok(None);
+    };
+    let context = fastapi.call_method1(
+        intern!(py, "get"),
+        (intern!(py, "effective_route_context"),),
+    )?;
+    Ok((!context.is_none()).then_some(context))
+}
+
 fn cached_route_value<'py>(
     route: &Bound<'py, PyAny>,
     slot: &Bound<'py, PyString>,
@@ -841,6 +903,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("APIWebSocketRoute", api_websocket_route_type(py)?)?;
     module.add_class::<PyRouteContext>()?;
     module.add_function(wrap_pyfunction!(iter_route_contexts, module)?)?;
+    module.add_function(wrap_pyfunction!(get_scope_effective_route_context, module)?)?;
     // FastAPI sets it while it builds the handler of an included route. fastrapi builds no
     // handler per inclusion, so it keeps its default, `None`.
     module.add(

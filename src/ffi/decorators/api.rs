@@ -105,14 +105,29 @@ impl PyAPIRouter {
         Ok((STARLETTE_MATCH.get(py)?.getattr("NONE")?, PyDict::new(py)))
     }
 
+    /// An empty router. Like FastAPI, `__init__` reads the arguments, so a Python subclass that
+    /// changes them in its own `__init__` before `super().__init__(**kwargs)` gets its values.
     #[new]
+    #[pyo3(signature = (*args, **kwargs), text_signature = "(*, prefix='', tags=None, dependencies=None, responses=None, deprecated=None, include_in_schema=True, default_response_class=None, generate_unique_id_function=None, route_class=None, on_startup=None, on_shutdown=None, lifespan=None, routes=None, redirect_slashes=True, default=None, callbacks=None, dependency_overrides_provider=None, strict_content_type=None)")]
+    fn py_new(
+        #[expect(unused_variables, reason = "`__init__` reads the arguments")] args: &Bound<
+            '_,
+            PyTuple,
+        >,
+        #[expect(unused_variables, reason = "`__init__` reads the arguments")] kwargs: Option<
+            &Bound<'_, PyDict>,
+        >,
+    ) -> Self {
+        Self::default()
+    }
+
     #[pyo3(signature = (*, prefix=String::new(), tags=None, dependencies=None, responses=None, deprecated=None, include_in_schema=true, default_response_class=None, generate_unique_id_function=None, route_class=None, on_startup=None, on_shutdown=None, lifespan=None, routes=None, redirect_slashes=true, default=None, callbacks=None, dependency_overrides_provider=None, strict_content_type=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature matches FastAPI's APIRouter"
     )]
-    fn new(
-        py: Python<'_>,
+    fn __init__(
+        slf: &Bound<'_, Self>,
         prefix: String,
         tags: Option<&Bound<'_, PyAny>>,
         dependencies: Option<Py<PyAny>>,
@@ -131,7 +146,8 @@ impl PyAPIRouter {
         callbacks: Option<Py<PyAny>>,
         dependency_overrides_provider: Option<Py<PyAny>>,
         strict_content_type: Option<bool>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<()> {
+        let py = slf.py();
         ensure_valid_prefix(&prefix)?;
         let dependencies = match dependencies.filter(|deps| !deps.is_none(py)) {
             Some(deps) => py.get_type::<PyList>().call1((deps,))?,
@@ -176,7 +192,8 @@ impl PyAPIRouter {
         if let Some(routes) = routes.filter(|routes| !routes.is_none()) {
             router.add_route_objects(py, routes)?;
         }
-        Ok(router)
+        *slf.borrow_mut() = router;
+        Ok(())
     }
 
     #[pyo3(signature = (path, app, name=None))]

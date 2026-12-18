@@ -388,8 +388,14 @@ impl RouteDecorator {
         check_additional_responses(py, opts.responses.as_ref())?;
 
         let name = opts.name.clone().unwrap_or_else(|| func_name(func));
-        let route_instance =
-            self.route_instance(py, func, &name, handler.response.response_model.as_ref())?;
+        let marker_list = PyList::new(py, &markers)?;
+        let route_instance = self.route_instance(
+            py,
+            func,
+            &name,
+            handler.response.response_model.as_ref(),
+            &marker_list,
+        )?;
         let overrides = route_instance
             .as_ref()
             .map_or_default(|instance| InstanceOverrides::read(py, instance.bind(py)));
@@ -411,22 +417,25 @@ impl RouteDecorator {
             handler: Arc::new(handler),
             route_instance,
             tags: opts.merged_tags.clone(),
-            summary: opts.summary.clone().or(overrides.summary),
+            summary: overrides.summary.or_else(|| opts.summary.clone()),
             description: endpoint_description(
                 py,
-                opts.description
+                overrides
+                    .description
                     .as_deref()
-                    .or(overrides.description.as_deref()),
+                    .or(opts.description.as_deref()),
                 func,
             ),
             response_description: opts.response_description.clone(),
-            operation_id: opts.operation_id.clone().or(overrides.operation_id),
+            operation_id: overrides.operation_id.or_else(|| opts.operation_id.clone()),
             responses: opts
                 .responses
                 .as_ref()
                 .map(|responses| responses.clone_ref(py)),
-            openapi_extra: opts.openapi_extra.clone().or(overrides.openapi_extra),
-            dependency_markers: Some(PyList::new(py, markers)?.into_any().unbind()),
+            openapi_extra: overrides
+                .openapi_extra
+                .or_else(|| opts.openapi_extra.clone()),
+            dependency_markers: Some(marker_list.into_any().unbind()),
             include_callbacks: None,
             callback_routes: opts
                 .callback_routes
@@ -573,53 +582,77 @@ impl RouteDecorator {
     }
 
     /// The instance of the custom route class of the router, with the route options as attributes.
+    /// The object of a custom `route_class`, made as FastAPI's `add_api_route` makes it: every
+    /// option is a keyword argument, so a subclass `__init__` can read and change them.
     fn route_instance(
         &self,
         py: Python<'_>,
         func: &Bound<'_, PyAny>,
         name: &str,
         response_model: Option<&Py<PyAny>>,
+        markers: &Bound<'_, PyList>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let Some(class) = &self.route_class else {
             return Ok(None);
         };
         let opts = &self.opts;
-        let to_py = |v: Option<&OwnedValue>| v.map(|value| json_to_py_object(py, value));
-        let call_kwargs = PyDict::new(py);
-        call_kwargs.set_item("name", name)?;
-        call_kwargs.set_item("response_model", response_model)?;
-        call_kwargs.set_item("status_code", opts.default_status.map(|s| s.as_u16()))?;
-        call_kwargs.set_item("tags", opts.merged_tags.clone())?;
-        call_kwargs.set_item("summary", opts.summary.clone())?;
-        call_kwargs.set_item("description", opts.description.clone())?;
-        call_kwargs.set_item(
+        let dump = opts.dump_options.as_ref().map(|options| options.bind(py));
+        let dump_item = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+            dump.map_or(Ok(None), |options| options.get_item(key))
+        };
+        let dump_flag = |key: &str| -> PyResult<bool> {
+            Ok(dump_item(key)?.is_some_and(|value| value.is_truthy().unwrap_or(false)))
+        };
+        let methods = PyList::new(py, self.methods.iter().map(|method| method.to_string()))?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("endpoint", func)?;
+        kwargs.set_item("response_model", response_model)?;
+        kwargs.set_item("status_code", opts.default_status.map(|s| s.as_u16()))?;
+        kwargs.set_item("tags", PyList::new(py, &opts.merged_tags)?)?;
+        kwargs.set_item("dependencies", markers)?;
+        kwargs.set_item("summary", opts.summary.as_deref())?;
+        kwargs.set_item("description", opts.description.as_deref())?;
+        kwargs.set_item(
             "response_description",
             opts.response_description
-                .clone()
-                .unwrap_or_else(|| "Successful Response".to_string()),
+                .as_deref()
+                .unwrap_or("Successful Response"),
         )?;
-        call_kwargs.set_item("responses", opts.responses.as_ref())?;
-        call_kwargs.set_item("deprecated", opts.resolved_deprecated)?;
-        call_kwargs.set_item("operation_id", opts.operation_id.clone())?;
-        call_kwargs.set_item("include_in_schema", opts.include_in_schema)?;
-        call_kwargs.set_item("response_class", opts.response_class.as_ref())?;
-        call_kwargs.set_item("openapi_extra", to_py(opts.openapi_extra.as_ref()))?;
-        call_kwargs.set_item(
+        kwargs.set_item("responses", opts.responses.as_ref())?;
+        kwargs.set_item("deprecated", opts.resolved_deprecated)?;
+        kwargs.set_item("methods", methods)?;
+        kwargs.set_item("operation_id", opts.operation_id.as_deref())?;
+        kwargs.set_item("response_model_include", dump_item("include")?)?;
+        kwargs.set_item("response_model_exclude", dump_item("exclude")?)?;
+        kwargs.set_item("response_model_by_alias", dump_flag("by_alias")?)?;
+        kwargs.set_item("response_model_exclude_unset", dump_flag("exclude_unset")?)?;
+        kwargs.set_item(
+            "response_model_exclude_defaults",
+            dump_flag("exclude_defaults")?,
+        )?;
+        kwargs.set_item("response_model_exclude_none", dump_flag("exclude_none")?)?;
+        kwargs.set_item(
+            "include_in_schema",
+            opts.include_in_schema && self.include_in_schema,
+        )?;
+        kwargs.set_item("response_class", opts.response_class.as_ref())?;
+        kwargs.set_item("name", name)?;
+        kwargs.set_item("dependency_overrides_provider", py.None())?;
+        kwargs.set_item("callbacks", opts.callback_routes.as_ref())?;
+        kwargs.set_item(
+            "openapi_extra",
+            opts.openapi_extra
+                .as_ref()
+                .map(|value| json_to_py_object(py, value)),
+        )?;
+        kwargs.set_item(
             "generate_unique_id_function",
-            self.unique_id_function.as_ref(),
+            opts.generate_unique_id_function
+                .as_ref()
+                .or(self.unique_id_function.as_ref()),
         )?;
-        call_kwargs.set_item("callbacks", opts.callback_routes.as_ref())?;
-        let instance = class.bind(py).call1((self.path.as_str(), func))?;
-        for (key, value) in call_kwargs.iter() {
-            let key_str: String = key.extract()?;
-            if instance
-                .getattr(key_str.as_str())
-                .is_ok_and(|current| current.is(&value))
-            {
-                continue;
-            }
-            instance.setattr(key_str.as_str(), &value)?;
-        }
+        kwargs.set_item("strict_content_type", opts.strict_content_type)?;
+        let instance = class.bind(py).call((self.path.as_str(),), Some(&kwargs))?;
         Ok(Some(instance.unbind()))
     }
 }
