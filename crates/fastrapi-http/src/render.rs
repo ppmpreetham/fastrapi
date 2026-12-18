@@ -58,16 +58,15 @@ pub struct ResponseParts {
     pub content: Py<PyAny>,
     pub status_code: u16,
     pub headers: Option<Py<PyDict>>,
-    pub media_type: Option<String>,
+    pub media_type: Option<Cow<'static, str>>,
     pub background: Option<Py<PyAny>>,
     pub raw_headers: Py<PyList>,
     pub body: Py<PyAny>,
-    pub charset: String,
+    pub charset: Cow<'static, str>,
 }
 
 /// What a Python subclass of a native response class overrides about rendering,
 /// recorded by `__init_subclass__` when the class is defined.
-#[derive(Clone, Default)]
 pub struct RenderOverrides {
     /// The class defines its own `render`, which its `__init__` calls.
     render: bool,
@@ -76,30 +75,37 @@ pub struct RenderOverrides {
 }
 
 /// The `media_type` of a response class.
-#[derive(Clone, Default)]
 enum MediaTypeOverride {
     /// The native class's default.
-    #[default]
     Inherited,
     /// A value the class sets itself, which may be `None`.
     Own(Option<String>),
 }
 
-static RENDER_OVERRIDES: LazyLock<papaya::HashMap<usize, (Py<PyType>, RenderOverrides)>> =
+/// The overrides of a native class.
+static NATIVE: RenderOverrides = RenderOverrides {
+    render: false,
+    media_type: MediaTypeOverride::Inherited,
+    charset: None,
+};
+
+/// The overrides of each subclass. The map keeps the class, so its overrides are never freed
+/// and each response reads them by reference.
+static RENDER_OVERRIDES: LazyLock<papaya::HashMap<usize, (Py<PyType>, &'static RenderOverrides)>> =
     LazyLock::new(papaya::HashMap::new);
 
 impl RenderOverrides {
     /// The overrides of `cls`, a class built on the native response class `T`.
     /// The native classes themselves have none, so their construction never looks them up.
-    pub fn of<T: PyTypeInfo>(cls: &Bound<'_, PyType>) -> Self {
+    pub fn of<T: PyTypeInfo>(cls: &Bound<'_, PyType>) -> &'static Self {
         if cls.is(T::type_object(cls.py())) {
-            return Self::default();
+            return &NATIVE;
         }
         let key = cls.as_ptr() as usize;
         RENDER_OVERRIDES
             .pin()
             .get(&key)
-            .map_or_default(|(_, overrides)| overrides.clone())
+            .map_or(&NATIVE, |(_, overrides)| *overrides)
     }
 
     /// Records what `cls` overrides. A class that overrides `render` gets an `__init__`
@@ -122,9 +128,10 @@ impl RenderOverrides {
         {
             cls.setattr(intern!(py, "__init__"), init)?;
         }
-        RENDER_OVERRIDES
-            .pin()
-            .insert(cls.as_ptr() as usize, (cls.clone().unbind(), overrides));
+        RENDER_OVERRIDES.pin().insert(
+            cls.as_ptr() as usize,
+            (cls.clone().unbind(), Box::leak(Box::new(overrides))),
+        );
         Ok(())
     }
 }
@@ -146,7 +153,7 @@ fn own_attribute<'py>(
 pub fn response_parts(
     py: Python<'_>,
     class_name: &str,
-    overrides: RenderOverrides,
+    overrides: &'static RenderOverrides,
     content: Option<Py<PyAny>>,
     status_code: u16,
     headers: Option<Py<PyDict>>,
@@ -154,21 +161,23 @@ pub fn response_parts(
     background: Option<Py<PyAny>>,
 ) -> PyResult<ResponseParts> {
     let content = content.unwrap_or_else(|| py.None());
-    let media_type = media_type.or_else(|| match overrides.media_type {
-        MediaTypeOverride::Own(media_type) => media_type,
-        MediaTypeOverride::Inherited => match class_name {
-            "HTMLResponse" => Some("text/html"),
-            "PlainTextResponse" => Some("text/plain"),
-            "JSONResponse" | "ORJSONResponse" | "UJSONResponse" => Some("application/json"),
-            _ => None,
+    let media_type = media_type.map(Cow::Owned).or_else(|| {
+        match &overrides.media_type {
+            MediaTypeOverride::Own(media_type) => media_type.as_deref(),
+            MediaTypeOverride::Inherited => match class_name {
+                "HTMLResponse" => Some("text/html"),
+                "PlainTextResponse" => Some("text/plain"),
+                "JSONResponse" | "ORJSONResponse" | "UJSONResponse" => Some("application/json"),
+                _ => None,
+            },
         }
-        .map(str::to_owned),
+        .map(Cow::Borrowed)
     });
-    let charset = overrides.charset.unwrap_or_else(|| "utf-8".to_owned());
+    let charset = overrides.charset.as_deref().unwrap_or("utf-8");
     // A class's own `render` runs in its `__init__`, once the instance exists.
     let rendered = class_name != "StreamingResponse" && !overrides.render;
     let body = rendered
-        .then(|| render(py, content.bind(py), class_name, &charset))
+        .then(|| render(py, content.bind(py), class_name, charset))
         .transpose()?;
     let raw_headers = init_headers(
         py,
@@ -176,7 +185,7 @@ pub fn response_parts(
         body.as_ref(),
         status_code,
         media_type.as_deref(),
-        &charset,
+        charset,
     )?;
     let body = body.map_or_else(|| py.None(), Bound::unbind);
     Ok(ResponseParts {
@@ -187,7 +196,7 @@ pub fn response_parts(
         background,
         raw_headers,
         body,
-        charset,
+        charset: Cow::Borrowed(charset),
     })
 }
 
@@ -316,15 +325,17 @@ pub fn set_cookie(
     value: CookieValue,
     max_age: Option<i64>,
     expires: Option<&Bound<'_, PyAny>>,
-    path: Option<String>,
-    domain: Option<String>,
+    path: Option<&str>,
+    domain: Option<&str>,
     secure: bool,
     httponly: bool,
-    samesite: Option<String>,
+    samesite: Option<&str>,
     partitioned: bool,
 ) -> PyResult<()> {
-    if samesite.as_deref().is_some_and(|value| {
-        !["strict", "lax", "none"].contains(&value.to_ascii_lowercase().as_str())
+    if samesite.is_some_and(|value| {
+        !["strict", "lax", "none"]
+            .iter()
+            .any(|allowed| value.eq_ignore_ascii_case(allowed))
     }) {
         return Err(PyAssertionError::new_err(
             "samesite must be either 'strict', 'lax' or 'none'",

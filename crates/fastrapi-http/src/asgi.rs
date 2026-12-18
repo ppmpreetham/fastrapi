@@ -71,7 +71,7 @@ fn parse_request_message(py: Python<'_>, msg: &Bound<'_, PyAny>) -> (Option<Byte
         return (None, false);
     };
     if kind
-        .extract::<String>()
+        .extract::<&str>()
         .is_ok_and(|kind| kind == "http.disconnect")
     {
         return (None, false);

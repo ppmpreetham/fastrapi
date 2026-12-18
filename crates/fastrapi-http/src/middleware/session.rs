@@ -22,8 +22,8 @@ use smart_default::SmartDefault;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[pyclass(frozen, name = "SessionMiddleware", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
+#[pyclass(frozen, name = "SessionMiddleware", get_all, eq)]
+#[derive(SmartDefault, Debug, PartialEq, Eq)]
 pub struct SessionMiddleware {
     pub app: AsgiApp,
 
@@ -70,7 +70,7 @@ impl SessionMiddleware {
         reason = "the signature copies the starlette SessionMiddleware"
     )]
     fn new(
-        app: Option<&Bound<'_, PyAny>>,
+        app: Option<Bound<'_, PyAny>>,
         secret_key: Option<&Bound<'_, PyAny>>,
         session_cookie: String,
         max_age: Option<i64>,
@@ -218,8 +218,7 @@ fn unix_now() -> u64 {
 
 pub struct SessionPolicy {
     signer: TimestampSigner,
-    cookie: String,
-    max_age: Option<i64>,
+    config: &'static SessionMiddleware,
     attributes: String,
     cleared: Option<HeaderValue>,
 }
@@ -231,12 +230,11 @@ fn invalid_cookie() -> PyErr {
 impl SessionPolicy {
     /// `SessionMiddleware` checks at construction that these headers are valid.
     #[must_use]
-    pub fn new(config: &SessionMiddleware) -> Self {
+    pub fn new(config: &'static SessionMiddleware) -> Self {
         let (attributes, cleared) = config.cookie_headers();
         Self {
             signer: TimestampSigner::new(&config.secret_key),
-            cookie: config.session_cookie.clone(),
-            max_age: config.max_age,
+            config,
             attributes,
             cleared: HeaderValue::from_str(&cleared).ok(),
         }
@@ -249,8 +247,10 @@ impl SessionPolicy {
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .find_map(|(name, value)| (name == self.cookie).then_some(value))?;
-        let payload = self.signer.unsign(signed, self.max_age, unix_now())?;
+            .find_map(|(name, value)| (name == self.config.session_cookie).then_some(value))?;
+        let payload = self
+            .signer
+            .unsign(signed, self.config.max_age, unix_now())?;
         STANDARD.decode(payload).ok()
     }
 
@@ -268,11 +268,15 @@ impl SessionPolicy {
                 return Ok(());
             }
             let cookie = if session.as_super().len() > 0 {
-                let signed = self.signer.sign(&session_payload(&session)?, unix_now());
-                Some(
-                    HeaderValue::from_str(&format!("{}={signed}{}", self.cookie, self.attributes))
-                        .map_err(|_| invalid_cookie())?,
-                )
+                let signed = self.signer.sign(&session_payload(session)?, unix_now());
+                let cookie = [
+                    self.config.session_cookie.as_str(),
+                    "=",
+                    &signed,
+                    &self.attributes,
+                ]
+                .concat();
+                Some(HeaderValue::try_from(cookie).map_err(|_| invalid_cookie())?)
             } else if slot.had_cookie() {
                 Some(self.cleared.clone().ok_or_else(invalid_cookie)?)
             } else {
@@ -299,7 +303,7 @@ fn session_payload(session: &Bound<'_, PySession>) -> PyResult<String> {
 }
 
 pub async fn session(
-    State(policy): State<Arc<SessionPolicy>>,
+    State(policy): State<&'static SessionPolicy>,
     mut request: Request,
     next: Next,
 ) -> Response {

@@ -12,10 +12,10 @@ use pyo3::Bound;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use simd_json::OwnedValue as Value;
-use std::cell::RefCell;
+use std::cell::Cell;
 
 thread_local! {
-    static RESPONSE_BUF: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(1024));
+    static RESPONSE_BUF: Cell<BytesMut> = Cell::new(BytesMut::with_capacity(1024));
 }
 
 #[inline]
@@ -101,14 +101,12 @@ pub fn plain_json_response_with_status(
 fn buffered_json(
     write: impl FnOnce(&mut Writer<&mut BytesMut>) -> PyResult<bool>,
 ) -> PyResult<Option<Bytes>> {
-    RESPONSE_BUF.with(|cell| {
-        let mut buf = cell.take();
-        buf.clear();
-        let written = write(&mut (&mut buf).writer());
-        let bytes = matches!(written, Ok(true)).then(|| buf.split().freeze());
-        cell.replace(buf);
-        written.map(|_| bytes)
-    })
+    let mut buf = RESPONSE_BUF.take();
+    buf.clear();
+    let written = write(&mut (&mut buf).writer());
+    let bytes = matches!(written, Ok(true)).then(|| buf.split().freeze());
+    RESPONSE_BUF.set(buf);
+    written.map(|_| bytes)
 }
 
 #[inline]

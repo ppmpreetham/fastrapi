@@ -5,7 +5,7 @@ use crate::exceptions::server_error_response;
 use crate::render::render;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use fastrapi_pyutil::body::bytes_body;
@@ -14,7 +14,6 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple, PyType};
 use pyo3::{Bound, Py, PyAny, intern};
-use std::collections::HashSet;
 use std::sync::LazyLock;
 use tracing::error;
 
@@ -130,7 +129,7 @@ pub fn apply_response_metadata(
 ) -> Response {
     // Like Starlette's `init_headers`: supplied headers replace the defaults,
     // and a supplied `content-type` wins over `media_type`.
-    let mut supplied: Vec<HeaderName> = Vec::new();
+    let mut supplied = HeaderMap::new();
     if let Some(headers) = headers {
         for (key, value) in headers.bind(py).iter() {
             let parsed = key
@@ -147,21 +146,17 @@ pub fn apply_response_metadata(
                 error!("the response has an invalid header");
                 return render_failed(py, &PyValueError::new_err("Invalid HTTP header value."));
             };
-            if supplied.contains(&name) {
-                res.headers_mut().append(name, value);
-            } else {
-                res.headers_mut().insert(name.clone(), value);
-                supplied.push(name);
-            }
+            supplied.append(name, value);
         }
     }
 
     if let Some(media_type) = media_type
-        && !supplied.contains(&CONTENT_TYPE)
+        && !supplied.contains_key(CONTENT_TYPE)
         && let Ok(hval) = HeaderValue::try_from(media_type)
     {
         res.headers_mut().insert(CONTENT_TYPE, hval);
     }
+    res.headers_mut().extend(supplied);
 
     res
 }
@@ -203,7 +198,7 @@ pub(crate) fn apply_raw_headers(
     let Ok(raw) = raw.cast::<PyList>() else {
         return res;
     };
-    let mut replaced = HashSet::new();
+    let mut supplied = HeaderMap::new();
     for item in raw.iter() {
         let Ok(item) = item.cast::<PyTuple>() else {
             continue;
@@ -226,11 +221,13 @@ pub(crate) fn apply_raw_headers(
         if let (Ok(name), Ok(value)) =
             (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
         {
-            if replaced.insert(name.clone()) {
-                res.headers_mut().remove(&name);
-            }
-            res.headers_mut().append(name, value);
+            supplied.append(name, value);
         }
+    }
+    if res.headers().is_empty() {
+        *res.headers_mut() = supplied;
+    } else {
+        res.headers_mut().extend(supplied);
     }
     res
 }

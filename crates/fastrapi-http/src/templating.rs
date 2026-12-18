@@ -30,13 +30,13 @@ impl PyJinja2Templates {
         directory: Option<Py<PyAny>>,
         context_processors: Option<Py<PyAny>>,
         env: Option<Py<PyAny>>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        kwargs: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let module = py
             .import("starlette.templating")
             .map_err(|_| PyImportError::new_err("jinja2 is required to use Jinja2Templates"))?;
         let cls = module.getattr("Jinja2Templates")?;
-        let kwargs_out = kwargs.cloned().unwrap_or_else(|| PyDict::new(py));
+        let kwargs_out = kwargs.unwrap_or_else(|| PyDict::new(py));
         if let Some(value) = context_processors {
             kwargs_out.set_item(pyo3::intern!(py, "context_processors"), value)?;
         }

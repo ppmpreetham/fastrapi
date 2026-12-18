@@ -41,7 +41,8 @@ use crate::engine::exception_dispatch::{
     RoutingErrorHandlers, has_custom_handlers, invalidate_handler_cache, resolve_pending_handler,
 };
 use crate::engine::executor::{
-    render_no_request_json_response, render_no_request_response, run_py_handler_no_request,
+    RequestHead, render_no_request_json_response, render_no_request_response,
+    run_py_handler_no_request,
 };
 use crate::engine::server::websocket::{
     WsPathLayout, WsRouteState, is_websocket_request, ws_handler, ws_host_handler, ws_param_names,
@@ -111,7 +112,7 @@ pub(super) fn build_router(
     )?;
     let app = register_docs_endpoints(app, py, app_state, blueprint)?;
     let app = nest_sub_apps(py, app, app_state, blueprint)?;
-    middleware_stack::build_stack(app, blueprint, &middlewares, app_state.event_loop)
+    middleware_stack::build_stack(app, blueprint, middlewares, app_state.event_loop)
 }
 
 /// The routes that the server serves: the routes of the app, a copy of each route that has an
@@ -168,7 +169,7 @@ fn build_frozen_router(routes: &'static [RouteEntry]) -> &'static FrozenRouter<R
     for route in routes {
         *route_methods.entry(RouteKey::of(route)).or_default() |= route.method.bit();
     }
-    let mut frozen_router_builder = FrozenRouterBuilder::new();
+    let mut frozen_router_builder = FrozenRouterBuilder::<RouteHandler>::new();
     for route in routes {
         frozen_router_builder.add_route(
             route.method,
@@ -418,7 +419,7 @@ fn sub_app_router(
 ) -> PyResult<Router> {
     let event_loop = parent
         .event_loop
-        .sibling(py, blueprint.app.clone_ref(py), blueprint.debug);
+        .sibling(blueprint.app.clone_ref(py), blueprint.debug);
     let mut state = app_state(py, event_loop, blueprint);
     state.mount_prefix = mount_prefix.into();
     build_router(py, state.leak(), blueprint, false)
@@ -794,12 +795,13 @@ fn apply_declared_middleware(
     }
 
     let cls = middleware_item.getattr(intern!(py, "cls"))?;
-    let kwargs_any = middleware_item.getattr(intern!(py, "kwargs"))?;
-    let kwargs = kwargs_any.cast::<PyDict>()?;
+    let kwargs = middleware_item
+        .getattr(intern!(py, "kwargs"))?
+        .cast_into::<PyDict>()?;
     let args = middleware_item
         .getattr(intern!(py, "args"))?
         .cast_into::<PyTuple>()?;
-    container.register(&cls, &args, kwargs)
+    container.register(cls, args, kwargs)
 }
 fn method_router<H, T>(method: HttpMethod, handler: H) -> MethodRouter
 where
@@ -889,7 +891,7 @@ fn no_request_method_router(
                 event_loop,
                 state.sync_to_threadpool,
                 handler,
-                Some(request_parts),
+                Some(RequestHead::new(request_parts, false)),
             ),
         )
         .await;

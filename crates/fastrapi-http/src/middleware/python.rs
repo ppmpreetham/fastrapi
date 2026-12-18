@@ -2,7 +2,7 @@
 //! It supports three middleware types: context functions, starlette-style `call_next` functions, and ASGI classes.
 //! It also contains the `Headers` class that Python middleware reads.
 
-use super::call_next::run_call_next_stack;
+use super::call_next::run_call_next;
 use super::registry::{PyMiddleware, PyMiddlewareKind};
 use crate::exceptions::plain_server_error;
 use crate::request::input::RequestInput;
@@ -23,7 +23,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::str;
-use std::sync::Arc;
 use tracing::error;
 
 fn context_error(err: &PyErr) -> Response {
@@ -31,13 +30,14 @@ fn context_error(err: &PyErr) -> Response {
     plain_server_error()
 }
 
-fn build_request_context(
-    py: Python<'_>,
+fn build_request_context<'py>(
+    py: Python<'py>,
     request: &Request,
     event_loop: EventLoop,
-) -> PyResult<Py<PyDict>> {
+) -> PyResult<Bound<'py, PyDict>> {
     let ctx = PyDict::new(py);
-    let headers = Arc::new(request.headers().clone());
+    // the next layers still need the headers of the request, so Python gets its own.
+    let headers = request.headers().clone();
     let headers_obj = Bound::new(py, PyLazyHeaders { headers })?.into_any();
     let input = RequestInput::new(
         request.method(),
@@ -54,7 +54,7 @@ fn build_request_context(
     ctx.set_item(intern!(py, "method"), input.method)?;
     ctx.set_item(intern!(py, "path"), input.path)?;
 
-    Ok(ctx.unbind())
+    Ok(ctx)
 }
 
 fn header_key_bytes<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, [u8]>> {
@@ -75,13 +75,13 @@ fn header_key_bytes<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, [u8]>> {
     skip_from_py_object
 )]
 pub struct PyLazyHeaders {
-    pub headers: Arc<HeaderMap>,
+    pub headers: HeaderMap,
 }
 
 impl PyLazyHeaders {
     fn unique_entries(&self) -> SmallVec<[(&str, &HeaderValue); 16]> {
         let mut out: SmallVec<[(&str, &HeaderValue); 16]> = SmallVec::new();
-        for (name, value) in self.headers.iter() {
+        for (name, value) in &self.headers {
             let name = name.as_str();
             let found = match out.last() {
                 Some((last, _)) if *last == name => Some(out.len() - 1),
@@ -207,167 +207,103 @@ impl PyLazyHeaders {
     }
 }
 
-enum Step {
-    Continue,
-    Respond(Response),
-    Await(py_bridge::PyTaskFuture),
-}
-
-pub struct PreparedMiddlewares {
-    context: Arc<Vec<Arc<PyMiddleware>>>,
-    call_next: Arc<Vec<Arc<PyMiddleware>>>,
-    sync_prefix: usize,
+/// A Python middleware that the `middleware` decorator or `add_middleware` added.
+pub struct PythonLayer {
+    middleware: PyMiddleware,
     sync_to_threadpool: bool,
 }
 
-impl PreparedMiddlewares {
+impl PythonLayer {
     #[must_use]
-    pub fn new(middlewares: &[Arc<PyMiddleware>], sync_to_threadpool: bool) -> Self {
-        let (context, call_next): (Vec<Arc<PyMiddleware>>, Vec<Arc<PyMiddleware>>) = middlewares
-            .iter()
-            .filter(|mw| mw.kind != PyMiddlewareKind::Asgi)
-            .cloned()
-            .partition(|mw| mw.kind == PyMiddlewareKind::Context);
-        let sync_prefix = context
-            .iter()
-            .position(|mw| mw.is_async)
-            .unwrap_or(context.len());
-
+    pub const fn new(middleware: PyMiddleware, sync_to_threadpool: bool) -> Self {
         Self {
-            sync_prefix,
-            context: Arc::new(context),
-            call_next: Arc::new(call_next),
+            middleware,
             sync_to_threadpool,
         }
     }
-
-    fn sync_chain(&self) -> &[Arc<PyMiddleware>] {
-        &self.context[..self.sync_prefix]
-    }
-
-    fn async_chain(&self) -> &[Arc<PyMiddleware>] {
-        &self.context[self.sync_prefix..]
-    }
 }
 
-pub async fn execute_py_middlewares(
-    middlewares: Arc<PreparedMiddlewares>,
+/// Runs one Python middleware and, unless it answers the request itself, the layers below it.
+pub async fn run_python_layer(
+    layer: &'static PythonLayer,
     request: Request,
     next: Next,
     event_loop: EventLoop,
 ) -> Response {
-    let (mut ctx, request) = if middlewares.context.is_empty() {
-        (None, request)
-    } else if middlewares.sync_prefix > 0 && middlewares.sync_to_threadpool {
-        let sync_chain = middlewares.clone();
+    let middleware = &layer.middleware;
+    if middleware.kind == PyMiddlewareKind::CallNext {
+        return run_call_next(middleware, request, next, event_loop).await;
+    }
+    let (called, request) = if !middleware.is_async && layer.sync_to_threadpool {
         let outcome = run_python(move |py| {
-            let ctx = build_request_context(py, &request, event_loop)
-                .map_err(|err| context_error(&err))
-                .and_then(|ctx| run_sync_chain(py, sync_chain.sync_chain(), ctx));
-            (ctx, request)
-        })
-        .await;
-        match outcome {
-            Ok((Ok(ctx), request)) => (Some(ctx), request),
-            Ok((Err(resp), _)) => return resp,
+            (
+                call_with_context(py, middleware, &request, event_loop),
+                request,
+            )
+        });
+        match outcome.await {
+            Ok(outcome) => outcome,
             Err(_) => return plain_server_error(),
         }
     } else {
-        let outcome = Python::attach(|py| -> Result<Py<PyDict>, Response> {
-            let ctx = build_request_context(py, &request, event_loop)
-                .map_err(|err| context_error(&err))?;
-            run_sync_chain(py, middlewares.sync_chain(), ctx)
-        });
-        match outcome {
-            Ok(ctx) => (Some(ctx), request),
-            Err(resp) => return resp,
+        (
+            Python::attach(|py| call_with_context(py, middleware, &request, event_loop)),
+            request,
+        )
+    };
+    let response = match called {
+        Called::Answered(response) => response,
+        Called::Awaiting(future) => {
+            let result = future.await;
+            Python::attach(|py| answer(py, result.map(|value| value.into_bound(py))))
         }
     };
-
-    let chain = middlewares.async_chain();
-    if !chain.is_empty() {
-        let Some(current_ctx) = ctx.take() else {
-            return plain_server_error();
-        };
-
-        let outcome = async move {
-            let ctx = current_ctx;
-            for mw in chain {
-                let step = Python::attach(|py| -> PyResult<Step> {
-                    let result = mw.func.bind(py).call1((ctx.bind(py),))?;
-                    if result.is_none() {
-                        return Ok(Step::Continue);
-                    }
-                    if mw.is_async {
-                        let fut = py_bridge::schedule_task(py, event_loop, result)?;
-                        return Ok(Step::Await(fut));
-                    }
-                    Ok(Step::Respond(convert_auto_response(py, &result)))
-                });
-
-                match step {
-                    Ok(Step::Continue) => {}
-                    Ok(Step::Respond(resp)) => return Err(resp),
-                    Ok(Step::Await(fut)) => {
-                        let result = fut.await;
-                        let responded = Python::attach(|py| match result {
-                            Ok(value) => {
-                                let bound = value.bind(py);
-                                if bound.is_none() {
-                                    None
-                                } else {
-                                    Some(convert_auto_response(py, bound))
-                                }
-                            }
-                            Err(err) => {
-                                err.print(py);
-                                Some(plain_server_error())
-                            }
-                        });
-                        if let Some(resp) = responded {
-                            return Err(resp);
-                        }
-                    }
-                    Err(err) => {
-                        Python::attach(|py| err.print(py));
-                        return Err(plain_server_error());
-                    }
-                }
-            }
-            Ok(())
-        }
-        .await;
-
-        if let Err(resp) = outcome {
-            return resp;
-        }
+    match response {
+        Some(response) => response,
+        None => next.run(request).await,
     }
-
-    if !middlewares.call_next.is_empty() {
-        return run_call_next_stack(&middlewares.call_next, request, next, event_loop).await;
-    }
-
-    next.run(request).await
 }
 
-fn run_sync_chain(
+/// How far a context middleware came when it was called.
+enum Called {
+    /// the middleware ended, with the response when it answers the request itself.
+    Answered(Option<Response>),
+    Awaiting(py_bridge::PyTaskFuture),
+}
+
+/// Calls a context middleware with the context dict of `request`.
+fn call_with_context(
     py: Python<'_>,
-    chain: &[Arc<PyMiddleware>],
-    ctx: Py<PyDict>,
-) -> Result<Py<PyDict>, Response> {
-    for middleware in chain {
-        let middleware_func = middleware.func.bind(py);
-        match middleware_func.call1((ctx.bind(py),)) {
-            Ok(result) => {
-                if !result.is_none() {
-                    return Err(convert_auto_response(py, &result));
-                }
-            }
-            Err(err) => {
-                err.print(py);
-                return Err(plain_server_error());
-            }
+    middleware: &PyMiddleware,
+    request: &Request,
+    event_loop: EventLoop,
+) -> Called {
+    let context = match build_request_context(py, request, event_loop) {
+        Ok(context) => context,
+        Err(err) => return Called::Answered(Some(context_error(&err))),
+    };
+    let called = middleware.func.bind(py).call1((context,));
+    if !middleware.is_async {
+        return Called::Answered(answer(py, called));
+    }
+    match called {
+        Ok(value) if value.is_none() => Called::Answered(None),
+        Ok(awaitable) => match py_bridge::schedule_task(py, event_loop, awaitable) {
+            Ok(future) => Called::Awaiting(future),
+            Err(err) => Called::Answered(answer(py, Err(err))),
+        },
+        Err(err) => Called::Answered(answer(py, Err(err))),
+    }
+}
+
+/// The response that the `result` of a context middleware gives; `None` runs the next layer.
+fn answer(py: Python<'_>, result: PyResult<Bound<'_, PyAny>>) -> Option<Response> {
+    match result {
+        Ok(value) if value.is_none() => None,
+        Ok(value) => Some(convert_auto_response(py, &value)),
+        Err(err) => {
+            err.print(py);
+            Some(plain_server_error())
         }
     }
-    Ok(ctx)
 }

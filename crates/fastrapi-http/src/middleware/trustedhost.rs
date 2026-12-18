@@ -7,8 +7,8 @@ use smart_default::SmartDefault;
 
 use super::{AsgiApp, asgi_middleware};
 
-#[pyclass(frozen, name = "TrustedHostMiddleware", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
+#[pyclass(frozen, name = "TrustedHostMiddleware", get_all, eq)]
+#[derive(SmartDefault, Debug, PartialEq, Eq)]
 pub struct TrustedHostMiddleware {
     pub app: AsgiApp,
 
@@ -24,7 +24,7 @@ impl TrustedHostMiddleware {
     #[new]
     #[pyo3(signature = (app=None, allowed_hosts=None, www_redirect=true))]
     fn new(
-        app: Option<&Bound<'_, PyAny>>,
+        app: Option<Bound<'_, PyAny>>,
         allowed_hosts: Option<Vec<String>>,
         www_redirect: bool,
     ) -> PyResult<Self> {

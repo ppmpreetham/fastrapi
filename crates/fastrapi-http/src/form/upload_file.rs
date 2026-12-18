@@ -125,6 +125,53 @@ impl PyUploadFile {
         }
     }
 
+    /// Moves the in-memory content to a `SpooledTemporaryFile` with the same cursor.
+    fn spool(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let file = spooled_file(py)?;
+        if self.closed {
+            file.call_method0(pyo3::intern!(py, "close"))?;
+        } else {
+            if !self.file_content.is_empty() {
+                file.call_method1(
+                    pyo3::intern!(py, "write"),
+                    (PyBytes::new(py, &self.file_content),),
+                )?;
+            }
+            file.call_method1(pyo3::intern!(py, "seek"), (self.cursor,))?;
+        }
+        self.file_content = Bytes::new();
+        Ok(file.unbind())
+    }
+
+    /// The Starlette `Headers` of the part that the form parser read.
+    fn parsed_headers(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let headers_class = STARLETTE_DATASTRUCTURES
+            .get(py)?
+            .getattr(pyo3::intern!(py, "Headers"))?;
+        let headers = if self.raw_headers.is_empty() {
+            let raw = PyDict::new(py);
+            if let Some(content_type) = &self.content_type {
+                raw.set_item("content-type", content_type)?;
+            }
+            headers_class.call1((raw,))?
+        } else {
+            let raw: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)> = self
+                .raw_headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        PyBytes::new(py, name.as_bytes()),
+                        PyBytes::new(py, value.as_bytes()),
+                    )
+                })
+                .collect();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "raw"), raw)?;
+            headers_class.call((), Some(&kwargs))?
+        };
+        Ok(headers.unbind())
+    }
+
     /// Writes `data` at the cursor like `BytesIO.write`: it overwrites, then extends,
     /// and zero-fills a gap left by seeking past the end.
     fn write_in_memory(&mut self, data: &[u8]) {
@@ -161,12 +208,13 @@ fn closed_file(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 }
 
 /// Runs a call on a Python file object on the blocking pool, as Starlette's `run_in_threadpool` does.
-fn file_call<F>(py: Python<'_>, call: F) -> PyResult<Bound<'_, PyAny>>
+fn file_call<'py, F>(py: Python<'py>, file: &Py<PyAny>, call: F) -> PyResult<Bound<'py, PyAny>>
 where
-    F: FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send + 'static,
+    F: FnOnce(&Bound<'_, PyAny>) -> PyResult<Py<PyAny>> + Send + 'static,
 {
+    let file = file.clone_ref(py);
     py_bridge::future_into_py(py, async move {
-        run_python(call)
+        run_python(move |py| call(file.bind(py)))
             .await
             .map_err(|panicked| PyRuntimeError::new_err(panicked.to_string()))?
     })
@@ -257,26 +305,12 @@ impl PyUploadFile {
     }
 
     #[getter]
-    fn file(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some(file) = &self.file_obj {
-            return Ok(file.clone_ref(py));
-        }
-        let file = spooled_file(py)?;
-        if self.closed {
-            file.call_method0(pyo3::intern!(py, "close"))?;
-        } else {
-            if !self.file_content.is_empty() {
-                file.call_method1(
-                    pyo3::intern!(py, "write"),
-                    (PyBytes::new(py, &self.file_content),),
-                )?;
-            }
-            file.call_method1(pyo3::intern!(py, "seek"), (self.cursor,))?;
-        }
-        let file = file.unbind();
-        self.file_content = Bytes::new();
-        self.file_obj = Some(file.clone_ref(py));
-        Ok(file)
+    fn file(&mut self, py: Python<'_>) -> PyResult<&Py<PyAny>> {
+        let file = match self.file_obj.take() {
+            Some(file) => file,
+            None => self.spool(py)?,
+        };
+        Ok(self.file_obj.insert(file))
     }
 
     #[setter]
@@ -290,37 +324,12 @@ impl PyUploadFile {
     }
 
     #[getter]
-    fn headers(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some(headers) = &self.headers {
-            return Ok(headers.clone_ref(py));
-        }
-        let headers_class = STARLETTE_DATASTRUCTURES
-            .get(py)?
-            .getattr(pyo3::intern!(py, "Headers"))?;
-        let headers = if self.raw_headers.is_empty() {
-            let raw = PyDict::new(py);
-            if let Some(content_type) = &self.content_type {
-                raw.set_item("content-type", content_type)?;
-            }
-            headers_class.call1((raw,))?
-        } else {
-            let raw: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)> = self
-                .raw_headers
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        PyBytes::new(py, name.as_bytes()),
-                        PyBytes::new(py, value.as_bytes()),
-                    )
-                })
-                .collect();
-            let kwargs = PyDict::new(py);
-            kwargs.set_item(pyo3::intern!(py, "raw"), raw)?;
-            headers_class.call((), Some(&kwargs))?
-        }
-        .unbind();
-        self.headers = Some(headers.clone_ref(py));
-        Ok(headers)
+    fn headers(&mut self, py: Python<'_>) -> PyResult<&Py<PyAny>> {
+        let headers = match self.headers.take() {
+            Some(headers) => headers,
+            None => self.parsed_headers(py)?,
+        };
+        Ok(self.headers.insert(headers))
     }
 
     /// Read some bytes from the file.
@@ -330,10 +339,8 @@ impl PyUploadFile {
     fn read<'py>(&mut self, py: Python<'py>, size: Option<i64>) -> PyResult<Bound<'py, PyAny>> {
         let size = size.unwrap_or(-1);
         if let Some(file) = &self.file_obj {
-            let file = file.clone_ref(py);
-            return file_call(py, move |py| {
-                file.bind(py)
-                    .call_method1(pyo3::intern!(py, "read"), (size,))
+            return file_call(py, file, move |file| {
+                file.call_method1(pyo3::intern!(file.py(), "read"), (size,))
                     .map(Bound::unbind)
             });
         }
@@ -372,10 +379,9 @@ impl PyUploadFile {
         })?;
         self.size = self.size.map(|size| size + data.len() as u64);
         if let Some(file) = &self.file_obj {
-            let file = file.clone_ref(py);
-            return file_call(py, move |py| {
-                file.bind(py)
-                    .call_method1(pyo3::intern!(py, "write"), (PyBytes::new(py, &data),))
+            return file_call(py, file, move |file| {
+                let py = file.py();
+                file.call_method1(pyo3::intern!(py, "write"), (PyBytes::new(py, &data),))
                     .map(|_| py.None())
             });
         }
@@ -384,12 +390,11 @@ impl PyUploadFile {
             return closed_file(py);
         }
         if self.cursor.max(self.file_content.len()) + data.len() > SPOOL_MAX_MEM {
-            let file = spooled_file(py)?.unbind();
-            self.file_obj = Some(file.clone_ref(py));
+            let file = self.file_obj.insert(spooled_file(py)?.unbind());
             let content = take(&mut self.file_content);
             let cursor = self.cursor;
-            return file_call(py, move |py| {
-                let file = file.bind(py);
+            return file_call(py, file, move |file| {
+                let py = file.py();
                 file.call_method1(pyo3::intern!(py, "write"), (PyBytes::new(py, &content),))?;
                 file.call_method1(pyo3::intern!(py, "seek"), (cursor,))?;
                 file.call_method1(pyo3::intern!(py, "write"), (PyBytes::new(py, &data),))?;
@@ -408,11 +413,9 @@ impl PyUploadFile {
     /// To be awaitable, compatible with async, this is run in threadpool.
     fn seek<'py>(&mut self, py: Python<'py>, offset: i64) -> PyResult<Bound<'py, PyAny>> {
         if let Some(file) = &self.file_obj {
-            let file = file.clone_ref(py);
-            return file_call(py, move |py| {
-                file.bind(py)
-                    .call_method1(pyo3::intern!(py, "seek"), (offset,))
-                    .map(|_| py.None())
+            return file_call(py, file, move |file| {
+                file.call_method1(pyo3::intern!(file.py(), "seek"), (offset,))
+                    .map(|_| file.py().None())
             });
         }
         if self.closed {
@@ -434,11 +437,9 @@ impl PyUploadFile {
     /// To be awaitable, compatible with async, this is run in threadpool.
     fn close<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         if let Some(file) = &self.file_obj {
-            let file = file.clone_ref(py);
-            return file_call(py, move |py| {
-                file.bind(py)
-                    .call_method0(pyo3::intern!(py, "close"))
-                    .map(|_| py.None())
+            return file_call(py, file, |file| {
+                file.call_method0(pyo3::intern!(file.py(), "close"))
+                    .map(|_| file.py().None())
             });
         }
         self.closed = true;

@@ -15,7 +15,6 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
 use std::str::from_utf8;
-use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::exceptions::PyWebSocketDisconnect;
@@ -28,8 +27,6 @@ pub enum WSMessage {
     Binary(Bytes),
     Close(u16, String),
 }
-
-type SharedRx = Arc<Mutex<Option<mpsc::Receiver<WSMessage>>>>;
 
 fn disconnected() -> PyErr {
     disconnected_with_code(1000, String::new())
@@ -132,28 +129,15 @@ fn python_json(py: Python<'_>, frame: &[u8], error: &simd_json::Error) -> PyResu
     Ok(JSON_LOADS.get(py)?.call1((text,))?.unbind())
 }
 
-async fn next_message(rx_arc: SharedRx) -> PyResult<WSMessage> {
-    let Some(received) = py_bridge::lease(&rx_arc, async |rx: &mut mpsc::Receiver<WSMessage>| {
-        (rx.recv().await, false)
-    })
-    .await
-    else {
-        return Err(PyRuntimeError::new_err(
-            "Concurrent receive operations are not supported",
-        ));
-    };
-    received.ok_or_else(disconnected)
-}
-
-#[pyclass(name = "WebSocket", extends = PyHTTPConnection)]
+#[pyclass(frozen, name = "WebSocket", extends = PyHTTPConnection)]
 pub struct PyWebSocket {
     pub tx: mpsc::Sender<WSMessage>,
-    pub rx: SharedRx,
-    pub is_connected: Arc<AtomicBool>,
-    pub decision: Arc<Mutex<Option<oneshot::Sender<WSDecision>>>>,
-    pub handshake_state: Arc<AtomicU8>,
-    pub connect_delivered: Arc<AtomicBool>,
-    pub denial: Arc<Mutex<Option<DenialParts>>>,
+    pub rx: Mutex<Option<mpsc::Receiver<WSMessage>>>,
+    pub is_connected: AtomicBool,
+    pub decision: Mutex<Option<oneshot::Sender<WSDecision>>>,
+    pub handshake_state: AtomicU8,
+    pub connect_delivered: AtomicBool,
+    pub denial: Mutex<Option<DenialParts>>,
 }
 
 cached_py_import!(WEBSOCKET_STATE, "starlette.websockets", "WebSocketState");
@@ -186,6 +170,29 @@ fn asgi_message(py: Python<'_>, message: WSMessage) -> PyResult<Py<PyAny>> {
 }
 
 impl PyWebSocket {
+    /// The next message of the client.
+    async fn next_message(&self) -> PyResult<WSMessage> {
+        py_bridge::lease(&self.rx, async |rx: &mut mpsc::Receiver<WSMessage>| {
+            (rx.recv().await, false)
+        })
+        .await
+        .ok_or_else(|| PyRuntimeError::new_err("Concurrent receive operations are not supported"))?
+        .ok_or_else(disconnected)
+    }
+
+    /// Queues `message` for the client.
+    async fn send_message(&self, message: WSMessage) -> PyResult<()> {
+        self.tx.send(message).await.map_err(|_| closed())
+    }
+
+    /// Takes the sender of the handshake decision when the handshake goes from open to `state`.
+    fn decide(&self, state: u8) -> Option<oneshot::Sender<WSDecision>> {
+        self.handshake_state
+            .compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .and_then(|_| self.decision.lock().take())
+    }
+
     /// Starlette's `receive_*` need an accepted connection (`application_state` CONNECTED).
     fn ensure_receivable(&self) -> PyResult<()> {
         if self.handshake_state.load(Ordering::Acquire) == 1 {
@@ -233,75 +240,58 @@ impl PyWebSocket {
 impl PyWebSocket {
     #[pyo3(signature = (subprotocol=None, headers=None))]
     fn accept<'py>(
-        &self,
+        slf: Py<Self>,
         py: Python<'py>,
         subprotocol: Option<&str>,
         headers: Option<RawHeaders>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let accepted = accept_headers(subprotocol, headers)?;
-        let decision = self.decision.clone();
-        let state = self.handshake_state.clone();
         py_bridge::future_into_py(py, async move {
-            if state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                && let Some(sender) = decision.lock().take()
-            {
+            if let Some(sender) = slf.get().decide(1) {
                 let _ = sender.send(WSDecision::Accept(accepted));
             }
             Ok(())
         })
     }
 
-    fn send_text<'py>(&self, py: Python<'py>, data: String) -> PyResult<Bound<'py, PyAny>> {
-        self.ensure_sendable()?;
-        let tx = self.tx.clone();
+    fn send_text(slf: Py<Self>, py: Python<'_>, data: String) -> PyResult<Bound<'_, PyAny>> {
+        slf.get().ensure_sendable()?;
         py_bridge::future_into_py(py, async move {
-            tx.send(WSMessage::Text(Bytes::from(data)))
-                .await
-                .map_err(|_| closed())?;
-            Ok(())
+            let message = WSMessage::Text(Bytes::from(data));
+            slf.get().send_message(message).await
         })
     }
 
-    fn send_bytes<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
-        self.ensure_sendable()?;
-        let tx = self.tx.clone();
+    fn send_bytes(slf: Py<Self>, py: Python<'_>, data: Vec<u8>) -> PyResult<Bound<'_, PyAny>> {
+        slf.get().ensure_sendable()?;
         py_bridge::future_into_py(py, async move {
-            tx.send(WSMessage::Binary(Bytes::from(data)))
-                .await
-                .map_err(|_| closed())?;
-            Ok(())
+            let message = WSMessage::Binary(Bytes::from(data));
+            slf.get().send_message(message).await
         })
     }
 
     #[pyo3(signature = (data, mode="text"))]
     fn send_json<'py>(
-        &self,
+        slf: Py<Self>,
         py: Python<'py>,
         data: &Bound<'_, PyAny>,
         mode: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let binary = binary_mode(mode)?;
         let payload = json_payload(py, data)?;
-        self.ensure_sendable()?;
+        slf.get().ensure_sendable()?;
         let message = if binary {
             WSMessage::Binary(payload)
         } else {
             WSMessage::Text(payload)
         };
-        let tx = self.tx.clone();
-        py_bridge::future_into_py(py, async move {
-            tx.send(message).await.map_err(|_| closed())?;
-            Ok(())
-        })
+        py_bridge::future_into_py(py, async move { slf.get().send_message(message).await })
     }
 
-    fn receive_text<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.ensure_receivable()?;
-        let rx = self.rx.clone();
+    fn receive_text(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        slf.get().ensure_receivable()?;
         py_bridge::future_into_py(py, async move {
-            match next_message(rx).await? {
+            match slf.get().next_message().await? {
                 WSMessage::Text(bytes) => String::from_utf8(Vec::from(bytes))
                     .map_err(|e| PyValueError::new_err(e.to_string())),
                 WSMessage::Binary(_) => Err(wrong_frame("text")),
@@ -310,11 +300,10 @@ impl PyWebSocket {
         })
     }
 
-    fn receive_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.ensure_receivable()?;
-        let rx = self.rx.clone();
+    fn receive_bytes(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        slf.get().ensure_receivable()?;
         py_bridge::future_into_py(py, async move {
-            match next_message(rx).await? {
+            match slf.get().next_message().await? {
                 WSMessage::Binary(data) => Ok(data),
                 WSMessage::Text(_) => Err(wrong_frame("bytes")),
                 WSMessage::Close(code, reason) => Err(disconnected_with_code(code, reason)),
@@ -323,12 +312,15 @@ impl PyWebSocket {
     }
 
     #[pyo3(signature = (mode="text"))]
-    fn receive_json<'py>(&self, py: Python<'py>, mode: &str) -> PyResult<Bound<'py, PyAny>> {
+    fn receive_json<'py>(
+        slf: Py<Self>,
+        py: Python<'py>,
+        mode: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let binary = binary_mode(mode)?;
-        self.ensure_receivable()?;
-        let rx = self.rx.clone();
+        slf.get().ensure_receivable()?;
         py_bridge::future_into_py(py, async move {
-            match next_message(rx).await? {
+            match slf.get().next_message().await? {
                 WSMessage::Text(bytes) if !binary => parse_json_bytes(bytes),
                 WSMessage::Binary(bytes) if binary => parse_json_bytes(bytes),
                 WSMessage::Text(_) => Err(wrong_frame("bytes")),
@@ -347,11 +339,10 @@ impl PyWebSocket {
         self.deny(py, response)
     }
 
-    fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let connect = self.handshake_state.load(Ordering::Acquire) == 0
-            && !self.connect_delivered.swap(true, Ordering::AcqRel);
-        let rx = self.rx.clone();
-        let connected = self.is_connected.clone();
+    fn receive(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        let this = slf.get();
+        let connect = this.handshake_state.load(Ordering::Acquire) == 0
+            && !this.connect_delivered.swap(true, Ordering::AcqRel);
         py_bridge::future_into_py(py, async move {
             if connect {
                 return Python::attach(|py| -> PyResult<Py<PyAny>> {
@@ -360,39 +351,38 @@ impl PyWebSocket {
                     Ok(dict.into_any().unbind())
                 });
             }
-            let message = next_message(rx).await?;
+            let message = slf.get().next_message().await?;
             if matches!(message, WSMessage::Close(..)) {
-                connected.store(false, Ordering::Release);
+                slf.get().is_connected.store(false, Ordering::Release);
             }
             Python::attach(|py| asgi_message(py, message))
         })
     }
 
     fn send<'py>(
-        &self,
+        slf: Py<Self>,
         py: Python<'py>,
         message: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let kind: String = message
+        let kind = message
             .get_item(pyo3::intern!(py, "type"))?
-            .ok_or_else(|| PyValueError::new_err("ASGI message has no 'type'"))?
-            .extract()?;
+            .ok_or_else(|| PyValueError::new_err("ASGI message has no 'type'"))?;
         let field = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
             Ok(message.get_item(key)?.filter(|value| !value.is_none()))
         };
-        match kind.as_str() {
+        match kind.extract()? {
             "websocket.accept" => {
                 let subprotocol = field("subprotocol")?
                     .map(|value| value.extract::<String>())
                     .transpose()?;
                 let headers = field("headers")?.map(|value| value.extract()).transpose()?;
-                self.accept(py, subprotocol.as_deref(), headers)
+                Self::accept(slf, py, subprotocol.as_deref(), headers)
             }
             "websocket.send" => {
                 if let Some(text) = field("text")? {
-                    self.send_text(py, text.extract()?)
+                    Self::send_text(slf, py, text.extract()?)
                 } else if let Some(data) = field("bytes")? {
-                    self.send_bytes(py, data.extract()?)
+                    Self::send_bytes(slf, py, data.extract()?)
                 } else {
                     Err(PyValueError::new_err(
                         "websocket.send needs a 'text' or 'bytes' key",
@@ -405,7 +395,7 @@ impl PyWebSocket {
                     .map(|headers| headers.extract::<RawHeaders>())
                     .transpose()?
                     .unwrap_or_default();
-                *self.denial.lock() = Some((status, headers, Vec::new()));
+                *slf.get().denial.lock() = Some((status, headers, Vec::new()));
                 py_bridge::future_into_py(py, async move { Ok(()) })
             }
             "websocket.http.response.body" => {
@@ -417,7 +407,7 @@ impl PyWebSocket {
                     .map(|more| more.is_truthy())
                     .transpose()?
                     .unwrap_or(false);
-                let mut denial = self.denial.lock();
+                let mut denial = slf.get().denial.lock();
                 let parts = denial.as_mut().ok_or_else(|| {
                     PyRuntimeError::new_err(
                         "websocket.http.response.body sent before websocket.http.response.start",
@@ -429,14 +419,14 @@ impl PyWebSocket {
                 }
                 let response = denial_response(denial.take().unwrap_or_default())?;
                 drop(denial);
-                self.deny(py, response)
+                slf.get().deny(py, response)
             }
             "websocket.close" => {
                 let code = field("code")?.map_or(Ok(1000), |code| code.extract())?;
                 let reason = field("reason")?
                     .map(|reason| reason.extract())
                     .transpose()?;
-                self.close(py, code, reason)
+                Self::close(slf, py, code, reason)
             }
             other => Err(PyRuntimeError::new_err(format!(
                 "Unexpected ASGI message '{other}'"
@@ -445,28 +435,24 @@ impl PyWebSocket {
     }
 
     #[pyo3(signature = (code = 1000, reason = None))]
-    fn close<'py>(
-        &self,
-        py: Python<'py>,
+    fn close(
+        slf: Py<Self>,
+        py: Python<'_>,
         code: u16,
         reason: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let tx = self.tx.clone();
-        let decision = self.decision.clone();
-        let state = self.handshake_state.clone();
+    ) -> PyResult<Bound<'_, PyAny>> {
         let reason = reason.unwrap_or_default();
         py_bridge::future_into_py(py, async move {
-            if state
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                && let Some(sender) = decision.lock().take()
-            {
+            let this = slf.get();
+            if let Some(sender) = this.decide(2) {
                 let _ = sender.send(WSDecision::Reject(code, reason));
                 return Ok(());
             }
-            _ = state.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
+            _ = this
+                .handshake_state
+                .compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
             // a close after the client left has nothing to close, and the server ignores it.
-            _ = tx.send(WSMessage::Close(code, reason)).await;
+            _ = this.tx.send(WSMessage::Close(code, reason)).await;
             Ok(())
         })
     }
@@ -523,7 +509,7 @@ enum WsPayload {
 }
 
 /// The asynchronous iterator for `iter_text()` and `iter_json()`.
-#[pyclass(name = "WSIterator")]
+#[pyclass(frozen, name = "WSIterator")]
 pub struct WSIterator {
     ws: Py<PyWebSocket>,
     payload: WsPayload,
@@ -541,16 +527,12 @@ impl WSIterator {
         self_
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let ws = self.ws.clone_ref(py);
-        let payload = self.payload;
-
+    fn __anext__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         py_bridge::future_into_py(py, async move {
-            let rx = Python::attach(|py| {
-                let ws = ws.borrow(py);
-                ws.ensure_receivable().map(|()| ws.rx.clone())
-            })?;
-            match next_message(rx).await {
+            let Self { ws, payload } = slf.get();
+            let (ws, payload) = (ws.get(), *payload);
+            ws.ensure_receivable()?;
+            match ws.next_message().await {
                 Ok(WSMessage::Text(bytes)) if payload == WsPayload::Text => {
                     let text =
                         from_utf8(&bytes).map_err(|e| PyValueError::new_err(e.to_string()))?;

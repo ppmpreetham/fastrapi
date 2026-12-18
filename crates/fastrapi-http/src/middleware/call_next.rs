@@ -21,13 +21,11 @@ use axum::response::Response;
 use bytes::Bytes;
 use fastrapi_runtime::blocking::run_python;
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use pyo3::{Bound, intern};
-use pyo3_async_runtimes::TaskLocals;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 #[pyclass(
@@ -42,7 +40,7 @@ pub struct PyDownstreamResponse {
     /// the `content-length` of a body of known size. Like the headers of Starlette's response,
     /// the headers list it, but only once Python reads them.
     content_length: Mutex<Option<HeaderValue>>,
-    stream: BodySlot,
+    stream: Mutex<Option<BodyDataStream>>,
 }
 
 impl PyDownstreamResponse {
@@ -59,8 +57,6 @@ impl PyDownstreamResponse {
     }
 }
 
-type BodySlot = Arc<Mutex<Option<BodyDataStream>>>;
-
 #[pymethods]
 impl PyDownstreamResponse {
     #[getter]
@@ -74,8 +70,8 @@ impl PyDownstreamResponse {
     }
 
     #[getter]
-    fn raw_headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        self.listed_headers(py).cloned()
+    fn raw_headers<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyList>> {
+        self.listed_headers(py)
     }
 
     #[getter]
@@ -85,14 +81,12 @@ impl PyDownstreamResponse {
     }
 
     #[getter]
-    fn body_iterator(&self) -> PyBodyIterator {
-        PyBodyIterator {
-            stream: Arc::clone(&self.stream),
-        }
+    const fn body_iterator(slf: Py<Self>) -> PyBodyIterator {
+        PyBodyIterator { response: slf }
     }
 
     #[pyo3(
-        signature = (key, value=CookieValue::default(), max_age=None, expires=None, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+        signature = (key, value=CookieValue::default(), max_age=None, expires=None, path=Some("/"), domain=None, secure=false, httponly=false, samesite=Some("lax"), partitioned=false),
         text_signature = "($self, key, value='', max_age=None, expires=None, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
     )]
     #[expect(
@@ -106,11 +100,11 @@ impl PyDownstreamResponse {
         value: CookieValue,
         max_age: Option<i64>,
         expires: Option<&Bound<'_, PyAny>>,
-        path: Option<String>,
-        domain: Option<String>,
+        path: Option<&str>,
+        domain: Option<&str>,
         secure: bool,
         httponly: bool,
-        samesite: Option<String>,
+        samesite: Option<&str>,
         partitioned: bool,
     ) -> PyResult<()> {
         self.listed_headers(py)?;
@@ -131,7 +125,7 @@ impl PyDownstreamResponse {
     }
 
     #[pyo3(
-        signature = (key, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+        signature = (key, path=Some("/"), domain=None, secure=false, httponly=false, samesite=Some("lax"), partitioned=false),
         text_signature = "($self, key, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
     )]
     #[expect(
@@ -142,11 +136,11 @@ impl PyDownstreamResponse {
         &self,
         py: Python<'_>,
         key: &str,
-        path: Option<String>,
-        domain: Option<String>,
+        path: Option<&str>,
+        domain: Option<&str>,
         secure: bool,
         httponly: bool,
-        samesite: Option<String>,
+        samesite: Option<&str>,
         partitioned: bool,
     ) -> PyResult<()> {
         let expires = pyo3::types::PyInt::new(py, 0);
@@ -174,7 +168,7 @@ impl PyDownstreamResponse {
 
 #[pyclass(frozen, name = "BodyIterator", module = "fastrapi.middleware")]
 pub struct PyBodyIterator {
-    stream: BodySlot,
+    response: Py<PyDownstreamResponse>,
 }
 
 #[pymethods]
@@ -183,17 +177,20 @@ impl PyBodyIterator {
         slf
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let slot = Arc::clone(&self.stream);
+    fn __anext__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         py_bridge::future_into_py(py, async move {
-            let next = py_bridge::lease(&slot, async |stream: &mut BodyDataStream| {
+            let slot = &slf.get().response.get().stream;
+            let next = py_bridge::lease(slot, async |stream: &mut BodyDataStream| {
                 let next = stream.next().await;
                 let ended = !matches!(next, Some(Ok(_)));
                 (next, ended)
             })
             .await;
             match next.flatten() {
-                Some(Ok(chunk)) => Ok(Python::attach(|py| PyBytes::new(py, &chunk).unbind())),
+                Some(Ok(chunk)) => Ok(Python::attach(|py| {
+                    drop(slf);
+                    PyBytes::new(py, &chunk).unbind()
+                })),
                 Some(Err(err)) => Err(PyRuntimeError::new_err(err.to_string())),
                 None => Err(PyStopAsyncIteration::new_err(())),
             }
@@ -229,22 +226,22 @@ pub struct PyDownstreamReceive {
 
 #[pymethods]
 impl PyDownstreamReceive {
-    fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let delivered = self.delivered.swap(true, Ordering::AcqRel);
-        let body = self
+    fn __call__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        let this = slf.get();
+        let delivered = this.delivered.swap(true, Ordering::AcqRel);
+        let body = this
             .downstream
             .lock()
             .as_mut()
             .filter(|_| !delivered)
             .map(|downstream| std::mem::take(downstream.request.body_mut()));
-        let slot = Arc::clone(&self.downstream);
         py_bridge::future_into_py(py, async move {
             let body = match body {
                 Some(body) => {
                     let body = to_bytes(body, usize::MAX)
                         .await
                         .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-                    if let Some(downstream) = slot.lock().as_mut() {
+                    if let Some(downstream) = slf.get().downstream.lock().as_mut() {
                         *downstream.request.body_mut() = Body::from(body.clone());
                     }
                     body
@@ -252,6 +249,7 @@ impl PyDownstreamReceive {
                 None => Bytes::new(),
             };
             Python::attach(|py| {
+                drop(slf);
                 let message = PyDict::new(py);
                 if delivered {
                     message.set_item(intern!(py, "type"), intern!(py, "http.disconnect"))?;
@@ -267,8 +265,6 @@ impl PyDownstreamReceive {
 }
 
 struct Downstream {
-    middlewares: Arc<Vec<Arc<PyMiddleware>>>,
-    idx: usize,
     request: Request,
     next: Next,
 }
@@ -280,30 +276,21 @@ impl PyCallNext {
         py: Python<'py>,
         _request: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let Some(mut downstream) = self.downstream.lock().take() else {
+        let Some(Downstream { mut request, next }) = self.downstream.lock().take() else {
             return Err(PyRuntimeError::new_err("call_next was already called"));
         };
-        downstream
-            .request
-            .extensions_mut()
-            .insert(py_bridge::RequestContext::capture(py)?);
-        let event_loop = self.event_loop;
+        let context = py_bridge::RequestContext::capture(py)?;
+        request.extensions_mut().insert(context.clone());
         let bridged = async move {
-            let Downstream {
-                middlewares,
-                idx,
-                request,
-                next,
-            } = downstream;
-            let mut response = drive(middlewares, idx + 1, request, next, event_loop).await;
+            let mut response =
+                py_bridge::scoped_request_context(Some(context), next.run(request)).await;
             if let Some(UnhandledError(err)) = response.extensions_mut().remove() {
                 return Err(Python::attach(|py| err.clone_ref(py)));
             }
             let (parts, body) = split_response(response);
             Python::attach(|py| Ok(parts_to_py(py, &parts, body)?.unbind()))
         };
-        let locals = TaskLocals::new(event_loop.bind(py).clone());
-        py_bridge::future_into_py_with_locals(py, locals, bridged)
+        py_bridge::future_into_py_with_locals(py, self.event_loop.locals().clone(), bridged)
     }
 }
 
@@ -349,7 +336,7 @@ fn parts_to_py<'py>(
             status_code: AtomicU16::new(parts.status),
             raw_headers: raw_headers.unbind(),
             content_length: Mutex::new(content_length),
-            stream: Arc::new(Mutex::new(Some(body.into_data_stream()))),
+            stream: Mutex::new(Some(body.into_data_stream())),
         },
     )
     .map(Bound::into_any)
@@ -399,41 +386,21 @@ fn middleware_error(
     response
 }
 
-pub(crate) async fn run_call_next_stack(
-    middlewares: &Arc<Vec<Arc<PyMiddleware>>>,
+/// Runs a `call_next` middleware in the request context that the layer above handed down.
+pub(crate) async fn run_call_next(
+    middleware: &'static PyMiddleware,
     request: Request,
     next: Next,
     event_loop: EventLoop,
 ) -> Response {
-    drive(middlewares.clone(), 0, request, next, event_loop).await
-}
-
-fn drive(
-    middlewares: Arc<Vec<Arc<PyMiddleware>>>,
-    idx: usize,
-    request: Request,
-    next: Next,
-    event_loop: EventLoop,
-) -> BoxFuture<'static, Response> {
     let context = request
         .extensions()
         .get::<py_bridge::RequestContext>()
         .cloned();
-    Box::pin(py_bridge::scoped_request_context(context, async move {
-        let Some(mw) = middlewares.get(idx).cloned() else {
-            return next.run(request).await;
-        };
-        let is_async = mw.is_async;
-
-        let downstream = Downstream {
-            middlewares,
-            idx,
-            request,
-            next,
-        };
-
-        let call = move |py: Python<'_>| invoke(py, &mw, downstream, event_loop);
-        let outcome = if is_async {
+    let downstream = Downstream { request, next };
+    let call = move |py: Python<'_>| invoke(py, middleware, downstream, event_loop);
+    py_bridge::scoped_request_context(context, async move {
+        let outcome = if middleware.is_async {
             Ok(Python::attach(call))
         } else {
             run_python(call).await
@@ -457,7 +424,8 @@ fn drive(
                 plain_server_error()
             }
         }
-    }))
+    })
+    .await
 }
 
 fn invoke(
@@ -506,30 +474,36 @@ fn invoke(
             event_loop,
         },
     )
-    .map_err(fail)?
-    .into_any()
-    .unbind();
+    .map_err(fail)?;
 
-    let request_error = |err: PyErr| middleware_error(py, &err, event_loop, req_obj.clone_ref(py));
-    let result = mw
-        .func
-        .bind(py)
-        .call1((&req_obj, call_next))
-        .map_err(request_error)?;
-
-    if result.is_none() {
-        tracing::error!("call_next middleware returned None without awaiting call_next");
-        return Err(plain_server_error());
+    match call_middleware(py, mw, &req_obj, &call_next, event_loop) {
+        Ok(Returned::Awaitable(fut)) => Ok(Outcome::Await(fut, req_obj)),
+        Ok(Returned::Value(value)) if value.is_none() => {
+            tracing::error!("call_next middleware returned None without awaiting call_next");
+            Err(plain_server_error())
+        }
+        Ok(Returned::Value(value)) => Ok(Outcome::Respond(py_to_response(py, &value))),
+        Err(err) => Err(middleware_error(py, &err, event_loop, req_obj)),
     }
+}
+
+/// What a `call_next` middleware returned when it was called.
+enum Returned<'py> {
+    Value(Bound<'py, PyAny>),
+    Awaitable(py_bridge::PyTaskFuture),
+}
+
+fn call_middleware<'py>(
+    py: Python<'py>,
+    mw: &PyMiddleware,
+    request: &Py<PyAny>,
+    call_next: &Bound<'py, PyCallNext>,
+    event_loop: EventLoop,
+) -> PyResult<Returned<'py>> {
+    let result = mw.func.bind(py).call1((request, call_next))?;
     // A plain `def` middleware may return `call_next(request)` un-awaited, which Starlette still awaits.
-    if mw.is_async
-        || result
-            .hasattr(intern!(py, "__await__"))
-            .map_err(request_error)?
-    {
-        let fut = py_bridge::schedule_task(py, event_loop, result).map_err(request_error)?;
-        return Ok(Outcome::Await(fut, req_obj));
+    if !result.is_none() && (mw.is_async || result.hasattr(intern!(py, "__await__"))?) {
+        return py_bridge::schedule_task(py, event_loop, result).map(Returned::Awaitable);
     }
-
-    Ok(Outcome::Respond(py_to_response(py, &result)))
+    Ok(Returned::Value(result))
 }

@@ -15,7 +15,6 @@ use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
-use std::sync::Arc;
 
 asgi_callable!(
     PyResponse,
@@ -67,7 +66,7 @@ struct StreamSource {
     headers: Py<PyList>,
     iterator: Py<PyAny>,
     is_async: bool,
-    charset: Arc<str>,
+    charset: String,
 }
 
 impl StreamSource {
@@ -90,8 +89,8 @@ impl StreamSource {
             is_async,
             charset: response
                 .getattr(intern!(py, "charset"))?
-                .extract::<String>()
-                .map_or_else(|_| Arc::from("utf-8"), Arc::from),
+                .extract()
+                .unwrap_or_else(|_| "utf-8".to_owned()),
         })
     }
 
@@ -104,13 +103,19 @@ impl StreamSource {
             Ok(message)
         })
         .await?;
-        while let Some(chunk) = self.next_chunk(locals).await? {
+        let mut source = self;
+        loop {
+            let (returned, chunk) = source.next_chunk(locals).await?;
+            let Some(chunk) = chunk else { break };
             send_message(locals, send, |py| body_message(py, &chunk, true)).await?;
+            source = returned;
         }
         send_message(locals, send, |py| body_message(py, b"", false)).await
     }
 
-    async fn next_chunk(&self, locals: &py_bridge::TaskLocals) -> PyResult<Option<Vec<u8>>> {
+    /// The next chunk, with the source to read the one after it: the blocking pool needs to own
+    /// the source while it runs a sync iterator.
+    async fn next_chunk(self, locals: &py_bridge::TaskLocals) -> PyResult<(Self, Option<Vec<u8>>)> {
         if self.is_async {
             let pending = Python::attach(|py| {
                 let next = self
@@ -119,24 +124,24 @@ impl StreamSource {
                     .call_method0(intern!(py, "__anext__"))?;
                 py_bridge::into_future_with_locals(locals, next)
             })?;
-            return match pending.await {
-                Ok(chunk) => {
-                    Python::attach(|py| encode_chunk(chunk.bind(py), &self.charset)).map(Some)
-                }
+            let chunk = match pending.await {
+                Ok(chunk) => Some(Python::attach(|py| {
+                    encode_chunk(chunk.bind(py), &self.charset)
+                })?),
                 Err(err) if Python::attach(|py| err.is_instance_of::<PyStopAsyncIteration>(py)) => {
-                    Ok(None)
+                    None
                 }
-                Err(err) => Err(err),
+                Err(err) => return Err(err),
             };
+            return Ok((self, chunk));
         }
-        let iterator = Python::attach(|py| self.iterator.clone_ref(py));
-        let charset = Arc::clone(&self.charset);
         blocking::run_python(move |py| {
-            match iterator.bind(py).call_method0(intern!(py, "__next__")) {
-                Ok(chunk) => encode_chunk(&chunk, &charset).map(Some),
-                Err(err) if err.is_instance_of::<PyStopIteration>(py) => Ok(None),
-                Err(err) => Err(err),
-            }
+            let chunk = match self.iterator.bind(py).call_method0(intern!(py, "__next__")) {
+                Ok(chunk) => Some(encode_chunk(&chunk, &self.charset)?),
+                Err(err) if err.is_instance_of::<PyStopIteration>(py) => None,
+                Err(err) => return Err(err),
+            };
+            Ok((self, chunk))
         })
         .await
         .map_err(|err| PyRuntimeError::new_err(err.to_string()))?

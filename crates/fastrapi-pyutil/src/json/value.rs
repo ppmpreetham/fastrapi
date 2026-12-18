@@ -3,7 +3,7 @@
 use super::classify::{
     PyJsonKind, by_alias, classify_py_value, dataclasses_asdict, decimal_number, object_fields,
 };
-use super::keys::cached_key;
+use super::keys::set_cached_item;
 use super::scalars::{json_key_text, lossy_text};
 use crate::config::MAX_JSON_DEPTH;
 use pyo3::prelude::*;
@@ -38,7 +38,7 @@ pub fn json_value_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'
         Value::Object(entries) => {
             let dict = PyDict::new(py);
             for (key, item) in entries.iter() {
-                dict.set_item(cached_key(py, key), json_value_to_py(py, item)?)?;
+                set_cached_item(&dict, key, json_value_to_py(py, item)?)?;
             }
             dict.into_any()
         }

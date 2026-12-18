@@ -13,7 +13,7 @@ use pyo3::Py;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 const MULTIPART: &str = "multipart/form-data";
 /// Starlette's message for a multipart request without a boundary.
@@ -264,14 +264,14 @@ impl FormEntry {
 )]
 pub struct PyFormCall {
     parsed: Py<PyAny>,
-    entered: Arc<OnceLock<Py<PyAny>>>,
+    entered: OnceLock<Py<PyAny>>,
 }
 
 impl PyFormCall {
     pub(crate) fn new(parsed: Bound<'_, PyAny>) -> Self {
         Self {
             parsed: parsed.unbind(),
-            entered: Arc::new(OnceLock::new()),
+            entered: OnceLock::new(),
         }
     }
 }
@@ -282,14 +282,16 @@ impl PyFormCall {
         self.parsed.bind(py).call_method0(intern!(py, "__await__"))
     }
 
-    fn __aenter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         let locals = py_bridge::get_current_locals(py)?;
-        let pending = py_bridge::into_future_with_locals(&locals, self.parsed.bind(py).clone())?;
-        let entered = Arc::clone(&self.entered);
+        let pending =
+            py_bridge::into_future_with_locals(&locals, slf.get().parsed.bind(py).clone())?;
         py_bridge::future_into_py_with_locals(py, locals, async move {
             let form = pending.await?;
             Ok(Python::attach(|py| {
-                entered.get_or_init(|| form.clone_ref(py)).clone_ref(py)
+                let form = slf.get().entered.get_or_init(|| form).clone_ref(py);
+                drop(slf);
+                form
             }))
         })
     }

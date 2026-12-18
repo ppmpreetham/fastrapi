@@ -4,6 +4,7 @@
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode, Watcher};
+use std::borrow::Cow;
 use std::env::current_dir;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -396,9 +397,9 @@ fn build_reload_ignore_globs(config: &ReloadConfig) -> Result<Option<GlobSet>, S
         .filter(|pattern| !pattern.is_empty())
     {
         let pattern = if pattern.contains(['*', '?', '[', ']']) {
-            pattern.clone()
+            Cow::Borrowed(pattern.as_str())
         } else {
-            format!("**/*{pattern}*")
+            Cow::Owned(format!("**/*{pattern}*"))
         };
         let glob = GlobBuilder::new(&pattern)
             .literal_separator(false)

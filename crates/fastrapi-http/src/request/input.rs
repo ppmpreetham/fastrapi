@@ -67,13 +67,13 @@ impl CallerScheme {
 
     /// The scheme as the text of a scope.
     #[must_use]
-    pub fn text<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+    pub fn text<'a, 'py>(&'a self, py: Python<'py>) -> &'a Bound<'py, PyString> {
         match self {
-            Self::Http => intern!(py, "http").clone(),
-            Self::Https => intern!(py, "https").clone(),
-            Self::Ws => intern!(py, "ws").clone(),
-            Self::Wss => intern!(py, "wss").clone(),
-            Self::Other(scheme) => scheme.bind(py).clone(),
+            Self::Http => intern!(py, "http"),
+            Self::Https => intern!(py, "https"),
+            Self::Ws => intern!(py, "ws"),
+            Self::Wss => intern!(py, "wss"),
+            Self::Other(scheme) => scheme.bind(py),
         }
     }
 }
@@ -141,6 +141,8 @@ pub struct RequestInput<'a> {
     path_params: PathParams<'a>,
     pub query_params: QueryParams<'a>,
     pub headers: &'a HeaderMap,
+    /// the same headers, when the route lets its Python `Request` share them.
+    shared_headers: Option<&'a Arc<HeaderMap>>,
     extensions: &'a Extensions,
     pub cookies: OnceLock<SmallVec<[(&'a str, &'a str); 8]>>,
     server: Option<EventLoop>,
@@ -163,6 +165,7 @@ impl<'a> RequestInput<'a> {
             path: uri.path(),
             query_string: uri.query().unwrap_or(""),
             headers,
+            shared_headers: None,
             extensions,
             path_params: PathParams::new(),
             query_params: OnceLock::new(),
@@ -179,6 +182,21 @@ impl<'a> RequestInput<'a> {
     pub fn with_path_params(mut self, path_params: PathParams<'a>) -> Self {
         self.path_params = path_params;
         self
+    }
+
+    /// The request with its headers in a map that its Python `Request` can share.
+    #[inline]
+    #[must_use]
+    pub const fn with_shared_headers(mut self, headers: Option<&'a Arc<HeaderMap>>) -> Self {
+        self.shared_headers = headers;
+        self
+    }
+
+    /// The headers for a Python object that outlives the request: the shared map, or a copy of
+    /// the headers when another owner still needs them.
+    pub(crate) fn python_headers(&self) -> Arc<HeaderMap> {
+        self.shared_headers
+            .map_or_else(|| Arc::new(self.headers.clone()), Arc::clone)
     }
 
     /// The request with its body, which the dependencies of its route read their body fields from.
@@ -216,7 +234,7 @@ impl<'a> RequestInput<'a> {
     }
 
     /// The session of the request, when a `SessionMiddleware` runs.
-    pub fn session<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PySession>>> {
+    pub fn session<'py>(&self, py: Python<'py>) -> PyResult<Option<&Bound<'py, PySession>>> {
         self.extensions
             .get::<Arc<SessionSlot>>()
             .map(|slot| slot.session(py))
@@ -257,14 +275,13 @@ impl<'a> RequestInput<'a> {
     }
 
     pub fn background_tasks(&self, py: Python<'_>) -> PyResult<Py<PyBackgroundTasks>> {
-        if let Some(tasks) = self.background.get() {
-            return Ok(tasks.clone_ref(py));
-        }
-        let created = background_tasks_type(py)?
-            .call0()?
-            .cast_into::<PyBackgroundTasks>()?
-            .unbind();
-        Ok(self.background.get_or_init(|| created).clone_ref(py))
+        let tasks = if let Some(tasks) = self.background.get() {
+            tasks
+        } else {
+            let created = background_tasks_type(py)?.call0()?.cast_into()?.unbind();
+            self.background.get_or_init(|| created)
+        };
+        Ok(tasks.clone_ref(py))
     }
 
     pub fn get_path_param(&self, key: &str) -> Option<&'a str> {

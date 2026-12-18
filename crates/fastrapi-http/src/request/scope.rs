@@ -69,13 +69,13 @@ pub(crate) fn complete_scope(scope: &Bound<'_, PyAny>, server: Option<SocketAddr
         )?;
     }
     if !scope.contains(intern!(py, "root_path"))? {
-        let root_path = match scope.get_item(intern!(py, "app"))? {
-            Some(app) => app
-                .getattr(intern!(py, "root_path"))
-                .unwrap_or_else(|_| intern!(py, "").clone().into_any()),
-            None => intern!(py, "").clone().into_any(),
-        };
-        scope.set_item(intern!(py, "root_path"), root_path)?;
+        let root_path = scope
+            .get_item(intern!(py, "app"))?
+            .and_then(|app| app.getattr(intern!(py, "root_path")).ok());
+        match root_path {
+            Some(root_path) => scope.set_item(intern!(py, "root_path"), root_path)?,
+            None => scope.set_item(intern!(py, "root_path"), intern!(py, ""))?,
+        }
     }
     if !scope.contains(intern!(py, "scheme"))? {
         scope.set_item(intern!(py, "scheme"), intern!(py, "http"))?;
@@ -249,6 +249,11 @@ impl PyScopeHeaders {
     #[must_use]
     pub const fn new(headers: Arc<HeaderMap>) -> Self {
         Self { headers }
+    }
+
+    /// The headers as the server got them.
+    pub(super) fn map(&self) -> &HeaderMap {
+        &self.headers
     }
 
     fn pair<'py>(

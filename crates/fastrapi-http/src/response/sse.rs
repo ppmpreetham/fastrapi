@@ -73,11 +73,11 @@ impl PyEventSourceResponse {
             content,
             status_code,
             headers,
-            media_type: Some(media_type.unwrap_or_else(|| "text/event-stream".to_owned())),
+            media_type: Some(media_type.map_or(Cow::Borrowed("text/event-stream"), Cow::Owned)),
             background,
             raw_headers,
             body: py.None(),
-            charset: "utf-8".to_owned(),
+            charset: Cow::Borrowed("utf-8"),
         };
         Ok(PyClassInitializer::from(PyResponse::empty(py)?)
             .add_subclass(stream)
@@ -243,11 +243,11 @@ impl PyServerSentEvent {
     #[pyo3(signature = (value, **_options))]
     fn model_validate<'py>(
         cls: &Bound<'py, PyType>,
-        value: &Bound<'py, PyAny>,
+        value: Bound<'py, PyAny>,
         _options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if value.is_instance(cls)? {
-            return Ok(value.clone());
+            return Ok(value);
         }
         cls.call((), Some(value.cast::<PyDict>()?))
     }
@@ -624,7 +624,7 @@ pub fn format_sse_event(
     }
     if let Some(retry) = retry {
         output.push_str("retry: ");
-        output.push_str(&retry.to_string());
+        _ = write!(output, "{retry}");
         output.push_str(sep);
     }
     output.push_str(sep);

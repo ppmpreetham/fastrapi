@@ -1,8 +1,11 @@
+use papaya::HashMap;
 use pyo3::IntoPyObjectExt;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFunction, PyString, PyTuple};
 use smallvec::SmallVec;
+use std::ptr;
+use std::sync::LazyLock;
 
 /// The `CO_COROUTINE` flag of a code object. Python sets it for an `async def` function.
 const CO_COROUTINE: u32 = 0x80;
@@ -15,27 +18,38 @@ pub fn is_coroutine_code(code: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 /// The name of an argument: a Python string that is always interned.
 ///
-/// The only constructor interns the text, so two equal names are the same object. `CallArgs`
-/// uses this to find a name by pointer alone. Make the names at startup, not for each request.
-#[derive(Clone, Debug)]
-pub struct ArgName(Py<PyString>);
+/// The only constructor keeps one string for each text, so two equal names are the same object.
+/// `CallArgs` uses this to find a name by pointer alone. A name is never freed, so make the
+/// names at startup, not for each request.
+#[derive(Clone, Copy, Debug)]
+pub struct ArgName(&'static Py<PyString>);
+
+/// The names made so far, by the pointer of their interned string.
+static ARG_NAMES: LazyLock<HashMap<usize, ArgName>> = LazyLock::new(HashMap::new);
+
+impl PartialEq for ArgName {
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for ArgName {}
 
 impl ArgName {
     #[must_use]
     pub fn intern(py: Python<'_>, name: &str) -> Self {
-        Self(PyString::intern(py, name).unbind())
+        let name = PyString::intern(py, name);
+        *ARG_NAMES
+            .pin()
+            .get_or_insert_with(name.as_ptr() as usize, || {
+                Self(Box::leak(Box::new(name.unbind())))
+            })
     }
 
     #[inline]
     #[must_use]
-    pub fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
+    pub fn bind(self, py: Python<'_>) -> &Bound<'_, PyString> {
         self.0.bind(py)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn clone_ref(&self, py: Python<'_>) -> Self {
-        Self(self.0.clone_ref(py))
     }
 }
 
@@ -97,28 +111,25 @@ impl CallArgs {
         Self::default()
     }
 
-    fn position(&self, name: &ArgName) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|(key, _)| key.0.as_ptr() == name.0.as_ptr())
+    fn position(&self, name: ArgName) -> Option<usize> {
+        self.entries.iter().position(|(key, _)| *key == name)
     }
 
-    pub fn set<'py, V>(&mut self, py: Python<'py>, name: &ArgName, value: V) -> PyResult<()>
+    pub fn set<'py, V>(&mut self, py: Python<'py>, name: ArgName, value: V) -> PyResult<()>
     where
         V: IntoPyObject<'py>,
     {
         let value = value.into_bound_py_any(py)?.unbind();
         match self.position(name) {
             Some(index) => self.entries[index].1 = value,
-            None => self.entries.push((name.clone_ref(py), value)),
+            None => self.entries.push((name, value)),
         }
         Ok(())
     }
 
     #[must_use]
-    pub fn get<'py>(&self, py: Python<'py>, name: &ArgName) -> Option<Bound<'py, PyAny>> {
-        self.position(name)
-            .map(|index| self.entries[index].1.bind(py).clone())
+    pub fn get(&self, name: ArgName) -> Option<&Py<PyAny>> {
+        self.position(name).map(|index| &self.entries[index].1)
     }
 
     pub fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -143,7 +154,7 @@ impl CallArgs {
         {
             let ordered = names
                 .iter()
-                .map(|name| self.position(name).map(|index| &self.entries[index].1))
+                .map(|&name| self.position(name).map(|index| &self.entries[index].1))
                 .collect::<Option<SmallVec<[&Py<PyAny>; 8]>>>();
             if let Some(ordered) = ordered {
                 return match ordered.as_slice() {

@@ -8,7 +8,7 @@ use pyaio_faq::{Bridge, CallFuture};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use pyo3_async_runtimes::tokio as par;
+use pyo3_async_runtimes::{TaskLocals, tokio as par};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -24,9 +24,16 @@ pub(crate) fn last_started() -> Option<EventLoop> {
     *LAST_STARTED.read()
 }
 
-pub struct ServerContext {
+/// The asyncio event loop of a server, which the apps mounted in the server share.
+struct LoopHandle {
     event_loop: Py<PyAny>,
+    /// the locals of the tokio tasks that await Python code on the event loop.
+    locals: TaskLocals,
     bridge: Arc<Bridge>,
+}
+
+pub struct ServerContext {
+    host: &'static LoopHandle,
     app: Py<PyAny>,
     /// The `debug` setting of the app when the server started. Like FastAPI, which reads it
     /// when it builds the middleware stack, a later change does not count.
@@ -39,7 +46,7 @@ pub struct ServerContext {
 impl fmt::Debug for ServerContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerContext")
-            .field("event_loop", &self.event_loop)
+            .field("event_loop", &self.host.event_loop)
             .field("app", &self.app)
             .field("has_parent", &self.parent.is_some())
             .finish_non_exhaustive()
@@ -48,15 +55,13 @@ impl fmt::Debug for ServerContext {
 
 impl ServerContext {
     fn leak_new(
-        event_loop: Py<PyAny>,
-        bridge: Arc<Bridge>,
+        host: &'static LoopHandle,
         app: Py<PyAny>,
         debug: bool,
         parent: Option<&'static Self>,
     ) -> EventLoop {
         Box::leak(Box::new(Self {
-            event_loop,
-            bridge,
+            host,
             app,
             debug,
             exception_handlers: OnceLock::new(),
@@ -77,7 +82,12 @@ impl ServerContext {
         _ = par::init_with_runtime(&PYTHON_RUNTIME);
         _ = pyaio_tokio::init_with_runtime(&PYTHON_RUNTIME);
         let bridge = Bridge::for_loop(py, event_loop.bind(py))?;
-        let server = Self::leak_new(event_loop, bridge, app, debug, None);
+        let host = Box::leak(Box::new(LoopHandle {
+            locals: TaskLocals::new(event_loop.bind(py).clone()),
+            event_loop,
+            bridge,
+        }));
+        let server = Self::leak_new(host, app, debug, None);
         *LAST_STARTED.write() = Some(server);
         Ok(server)
     }
@@ -85,16 +95,22 @@ impl ServerContext {
     /// Makes the context of `app` mounted in this server. It uses the same event loop, and
     /// without a lifespan state of its own it sees the state of this server.
     #[must_use]
-    pub fn sibling(&'static self, py: Python<'_>, app: Py<PyAny>, debug: bool) -> EventLoop {
-        let event_loop = self.event_loop.clone_ref(py);
-        Self::leak_new(event_loop, Arc::clone(&self.bridge), app, debug, Some(self))
+    pub fn sibling(&'static self, app: Py<PyAny>, debug: bool) -> EventLoop {
+        Self::leak_new(self.host, app, debug, Some(self))
     }
 
     /// The asyncio event loop of the server.
     #[inline]
     #[must_use]
     pub fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny> {
-        self.event_loop.bind(py)
+        self.host.event_loop.bind(py)
+    }
+
+    /// The locals of a tokio task that awaits Python code on the event loop of the server.
+    #[inline]
+    #[must_use]
+    pub const fn locals(&self) -> &TaskLocals {
+        &self.host.locals
     }
 
     /// Runs `awaitable` as a task on the event loop of the server, in `context` when one is given.
@@ -105,12 +121,12 @@ impl ServerContext {
         awaitable: Py<PyAny>,
     ) -> CallFuture<Py<PyAny>> {
         match context {
-            Some(context) => self.bridge.call_in_shared(
+            Some(context) => self.host.bridge.call_in_shared(
                 context,
                 move |py| Ok(awaitable.into_bound(py)),
                 |obj| Ok(obj.unbind()),
             ),
-            None => self.bridge.call(
+            None => self.host.bridge.call(
                 move |py| Ok(awaitable.into_bound(py)),
                 |obj| Ok(obj.unbind()),
             ),

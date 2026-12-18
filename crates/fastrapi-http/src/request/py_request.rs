@@ -62,7 +62,6 @@ pub enum ReadBody {
 }
 
 /// How far user code read the body, as Starlette tracks it with `_body` and `_stream_consumed`.
-#[derive(Clone)]
 enum BodyRead {
     Unread,
     /// `stream()` gave the stream of this Starlette request. Once that stream ended, the body
@@ -92,8 +91,7 @@ pub fn create_middleware_request<'py>(
     input: &RequestInput<'_>,
     receive: Py<PyAny>,
 ) -> PyResult<Bound<'py, PyRequest>> {
-    let headers = Arc::new(input.headers.clone());
-    let scope_headers = Bound::new(py, PyScopeHeaders::new(Arc::clone(&headers)))?;
+    let scope_headers = Bound::new(py, PyScopeHeaders::new(input.python_headers()))?;
     let scope = http_scope(py, input, scope_headers.as_any())?;
     let conn = PyHTTPConnection::from_scope(scope.into_any().unbind(), receive)
         .with_server(input.server_addr());
@@ -101,7 +99,7 @@ pub fn create_middleware_request<'py>(
         send: py.None(),
         body_cache: Arc::new(OnceCell::new()),
         body_read: BodyRead::Unread,
-        raw_headers: Some(headers),
+        raw_headers: Some(scope_headers.unbind()),
     };
     Bound::new(py, PyClassInitializer::from(conn).add_subclass(request))
 }
@@ -111,8 +109,7 @@ pub fn create_py_request(
     input: &RequestInput<'_>,
     body: Option<ReadBody>,
 ) -> PyResult<Py<PyAny>> {
-    let headers = Arc::new(input.headers.clone());
-    let scope_headers = Bound::new(py, PyScopeHeaders::new(Arc::clone(&headers)))?;
+    let scope_headers = Bound::new(py, PyScopeHeaders::new(input.python_headers()))?;
     let scope = http_scope(py, input, scope_headers.as_any())?;
 
     scope.set_item(intern!(py, "path_params"), path_params(py, input)?)?;
@@ -120,7 +117,7 @@ pub fn create_py_request(
     let bound_req = PyRequest::create_bound(
         py,
         scope.into_any().unbind(),
-        Some(headers),
+        Some(scope_headers.unbind()),
         body,
         input.server_addr(),
     )?;
@@ -136,11 +133,11 @@ pub fn create_stub_request(py: Python<'_>) -> PyResult<Py<PyAny>> {
 }
 
 /// The Starlette `Headers` of `headers`, made once per connection.
-fn starlette_headers<'py>(
-    py: Python<'py>,
+fn starlette_headers(
+    py: Python<'_>,
     conn: &PyHTTPConnection,
     headers: &HeaderMap,
-) -> PyResult<Bound<'py, PyAny>> {
+) -> PyResult<Py<PyAny>> {
     conn.cached_headers(py, || {
         let raw_list = PyList::empty(py);
         for (key, value) in headers {
@@ -164,13 +161,13 @@ fn starlette_headers<'py>(
     module = "fastrapi.request",
     skip_from_py_object
 )]
-#[derive(Clone)]
 pub struct PyRequest {
     #[pyo3(get, set, name = "_send")]
     pub send: Py<PyAny>,
     pub(crate) body_cache: Arc<OnceCell<Bytes>>,
     body_read: BodyRead,
-    pub(crate) raw_headers: Option<Arc<HeaderMap>>,
+    /// the `headers` of the scope that the server made.
+    raw_headers: Option<Py<PyScopeHeaders>>,
 }
 
 impl PyRequest {
@@ -183,13 +180,13 @@ impl PyRequest {
             .now_or_never()
             .ok_or_else(|| PyRuntimeError::new_err("the form parser did not finish"))?
             .map_err(|message| http_exception(py, 400, Some(&message), None))?;
-        to_form_data(py, parsed).map(|value| value.bind(py).clone())
+        to_form_data(py, parsed).map(|value| value.into_bound(py))
     }
 
     pub fn create_bound(
         py: Python<'_>,
         scope: Py<PyAny>,
-        headers: Option<Arc<HeaderMap>>,
+        headers: Option<Py<PyScopeHeaders>>,
         body: Option<ReadBody>,
         server: Option<SocketAddr>,
     ) -> PyResult<Bound<'_, Self>> {
@@ -231,7 +228,9 @@ impl ReadyAwaitable {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Err(PyStopIteration::new_err((self.value.clone_ref(py),)))
+        py.get_type::<PyStopIteration>()
+            .call1((&self.value,))
+            .and_then(|stop| Err(PyErr::from_value(stop)))
     }
 
     #[pyo3(signature = (_value=None))]
@@ -324,17 +323,17 @@ impl PyRequest {
     }
 
     #[getter]
-    pub fn headers<'py>(self_: &Bound<'_, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    pub fn headers(self_: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let conn = self_.as_super().borrow();
         // a `Request` that user code makes from a scope reads the headers of the scope.
         match &self_.borrow().raw_headers {
-            Some(headers) => starlette_headers(py, &conn, headers),
-            None => conn.headers(py).map(|headers| headers.into_bound(py)),
+            Some(headers) => starlette_headers(py, &conn, headers.get().map()),
+            None => conn.headers(py),
         }
     }
 
     #[getter]
-    pub fn cookies<'py>(self_: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub fn cookies(self_: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let conn = self_.as_super().borrow();
         let request = self_.borrow();
         let Some(headers) = &request.raw_headers else {
@@ -344,6 +343,8 @@ impl PyRequest {
             cookie_dict(
                 py,
                 headers
+                    .get()
+                    .map()
                     .get_all(COOKIE)
                     .iter()
                     .filter_map(|value| value.to_str().ok()),
@@ -372,7 +373,7 @@ impl PyRequest {
         let locals = py_bridge::get_current_locals(py)?;
 
         py_bridge::future_into_py_with_locals(py, locals.clone(), async move {
-            let body: Bytes = body_cell
+            let body = body_cell
                 .get_or_try_init(|| async {
                     let mut full_body = content_length.map_or_else(Vec::new, |len| {
                         Vec::with_capacity(len.min(MAX_INITIAL_BODY_CAPACITY))
@@ -396,9 +397,8 @@ impl PyRequest {
                     }
                     Ok::<Bytes, PyErr>(full_body.into())
                 })
-                .await?
-                .clone();
-            Python::attach(|py| Ok(PyBytes::new(py, &body).into_any().unbind()))
+                .await?;
+            Python::attach(|py| Ok(PyBytes::new(py, body).into_any().unbind()))
         })
     }
 
@@ -472,19 +472,20 @@ impl PyRequest {
         let starlette = self_
             .as_super()
             .borrow()
-            .starlette_request(py, Some(receive), &send)?;
+            .starlette_request(py, Some(&receive), &send)?;
         let mut request = self_.borrow_mut();
         if let BodyRead::Cached = request.body_read {
             let body = request.body_cache.get().map_or(&b""[..], |body| body);
             starlette.setattr(intern!(py, "_body"), PyBytes::new(py, body))?;
-        } else {
-            if request.body_read.stream_ended(py)? {
-                starlette.setattr(intern!(py, "_stream_consumed"), true)?;
-            }
-            request.body_read = BodyRead::Streaming(starlette.clone().unbind());
+            return starlette.call_method0(intern!(py, "stream"));
         }
-        drop(request);
-        starlette.call_method0(intern!(py, "stream"))
+        if request.body_read.stream_ended(py)? {
+            starlette.setattr(intern!(py, "_stream_consumed"), true)?;
+        }
+        // starlette's `stream` is an async generator function, so no body code runs here.
+        let stream = starlette.call_method0(intern!(py, "stream"))?;
+        request.body_read = BodyRead::Streaming(starlette.unbind());
+        Ok(stream)
     }
 
     fn send_push_promise<'py>(

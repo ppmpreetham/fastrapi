@@ -196,14 +196,14 @@ pub(super) fn apply_form_body<'py>(
             resolve(py, param, raw, Loc::Source(&param.source), errors)?
         };
         if let Some(value) = value {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
         }
         return Ok(());
     }
     for param in params {
         if let Some(model) = param.form_model() {
             if let Some(value) = form_model_param(py, param, model, fields, errors)? {
-                kwargs.set(py, &param.name_py, value)?;
+                kwargs.set(py, param.name_py, value)?;
             }
             continue;
         }
@@ -213,12 +213,12 @@ pub(super) fn apply_form_body<'py>(
                 .map(SmallVec::as_slice)
         });
         if let Some(value) = values.and_then(|values| form_fast(py, param, values)) {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
             continue;
         }
         let raw = form_param_value(py, param, values)?;
         if let Some(value) = resolve(py, param, raw, loc, errors)? {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
         }
     }
     Ok(())

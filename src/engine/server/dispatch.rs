@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::responses::method_not_allowed_response;
 use crate::engine::exception_dispatch::resolve_pending_handler;
 use crate::engine::executor::{
-    build_request_input_from_parts, run_py_handler, run_py_handler_no_request,
+    RequestHead, build_request_input, run_py_handler, run_py_handler_no_request,
 };
 use crate::engine::handler_errors::python_error_to_response_in;
 use fastrapi_core::method::{HttpMethod, allow_header};
@@ -99,7 +99,7 @@ pub(crate) async fn dispatch_or_not_found(
         RouteMatch::Static(target) => (target, None),
         RouteMatch::Params(target, params) => (target, Some(params)),
     };
-    let handler: &'static RouteHandler = &target.handler;
+    let handler: &'static RouteHandler = target.handler;
     let pattern: &'static str = &target.pattern;
 
     let metrics_enabled = state.metrics_enabled;
@@ -164,7 +164,7 @@ pub(crate) async fn dispatch_or_not_found(
                 event_loop,
                 state.sync_to_threadpool,
                 handler,
-                Some(request_parts),
+                Some(RequestHead::new(request_parts, false)),
             )
             .await;
             return Ok(tag(resolve_pending_handler(response).await));
@@ -183,7 +183,7 @@ pub(crate) async fn dispatch_or_not_found(
             event_loop,
             state.sync_to_threadpool,
             handler,
-            request_parts,
+            RequestHead::new(request_parts, handler.payload.makes_request()),
             param_ranges,
             payload,
         )
@@ -222,8 +222,9 @@ pub(crate) async fn run_custom_handler(
         Err(err) => return body_read_error_response(&err),
     };
     let event_loop = state.event_loop;
-    let input = build_request_input_from_parts(
-        &parts,
+    let head = RequestHead::new(parts, true);
+    let input = build_request_input(
+        &head,
         &param_ranges,
         &handler.payload.path_param_names,
         event_loop,

@@ -20,11 +20,11 @@ use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::py_bridge::current_server;
 use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
+use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMemoryView, PyString};
 use pyo3::{Bound, intern};
-use pyo3_async_runtimes::TaskLocals;
 use std::io;
 use std::pin::pin;
 use tokio::time::timeout;
@@ -48,10 +48,8 @@ pub struct StreamFactory {
 
 #[pyclass(frozen, name = "_StreamItems", module = "fastrapi.responses")]
 pub struct StreamItems {
-    pub content: Py<PyAny>,
-    sse: bool,
-    adapter: Option<Py<PyAny>>,
-    options: Option<Py<PyDict>>,
+    content: Py<PyAny>,
+    factory: Py<StreamFactory>,
 }
 
 pub fn stream_factory(
@@ -91,47 +89,60 @@ pub fn stream_factory(
 #[pymethods]
 impl StreamFactory {
     fn __call__<'py>(
-        &self,
+        slf: Py<Self>,
         py: Python<'py>,
         generator: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let response_class = || {
-            self.response_class.as_ref().map_or_else(
-                || py.get_type::<PyStreamingResponse>().into_any(),
-                |class| class.bind(py).clone(),
-            )
-        };
-        if self.mode == StreamMode::Raw {
-            return response_class().call1((generator,));
+        if slf.get().mode == StreamMode::Raw {
+            return slf.get().respond(py, (generator,), None);
         }
         let items = Bound::new(
             py,
             StreamItems {
                 content: generator.unbind(),
-                sse: self.mode == StreamMode::Sse,
-                adapter: self.adapter.as_ref().map(|adapter| adapter.clone_ref(py)),
-                options: self.options.as_ref().map(|options| options.clone_ref(py)),
+                factory: slf,
             },
         )?;
+        let factory = items.get().factory.get();
         let kwargs = PyDict::new(py);
-        if let Some(status_code) = self.status_code {
+        if let Some(status_code) = factory.status_code {
             kwargs.set_item(intern!(py, "status_code"), status_code)?;
         }
-        if self.mode == StreamMode::Jsonl {
+        if factory.mode == StreamMode::Jsonl {
             kwargs.set_item(intern!(py, "media_type"), "application/jsonl")?;
             return py
                 .get_type::<PyStreamingResponse>()
-                .call((items,), Some(&kwargs));
+                .call((&items,), Some(&kwargs));
         }
         let headers = PyDict::new(py);
         headers.set_item("cache-control", "no-cache")?;
         headers.set_item("x-accel-buffering", "no")?;
         kwargs.set_item(intern!(py, "headers"), headers)?;
-        response_class().call((items,), Some(&kwargs))
+        factory.respond(py, (&items,), Some(&kwargs))
+    }
+}
+
+impl StreamFactory {
+    /// Makes the `response_class` of the route, or the native `StreamingResponse`.
+    fn respond<'py>(
+        &self,
+        py: Python<'py>,
+        args: impl PyCallArgs<'py>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match &self.response_class {
+            Some(class) => class.bind(py).call(args, kwargs),
+            None => py.get_type::<PyStreamingResponse>().call(args, kwargs),
+        }
     }
 }
 
 impl StreamItems {
+    /// The generator of the endpoint, as an iterator.
+    fn iterator<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        into_iterator(self.content.clone_ref(py).into_bound(py))
+    }
+
     fn dump_json<'py>(
         &self,
         py: Python<'py>,
@@ -149,33 +160,36 @@ impl StreamItems {
             .call_method(
                 intern!(py, "dump_json"),
                 (validated,),
-                self.options.as_ref().map(|options| options.bind(py)),
+                self.factory
+                    .get()
+                    .options
+                    .as_ref()
+                    .map(|options| options.bind(py)),
             )?
             .cast_into::<PyBytes>()
             .map_err(PyErr::from)
     }
 
     pub fn encode(&self, py: Python<'_>, item: &Bound<'_, PyAny>, sep: &str) -> PyResult<Bytes> {
-        if self.sse {
+        let factory = self.factory.get();
+        if factory.mode == StreamMode::Sse {
             if let Some(chunk) = event_chunk(py, item, sep) {
                 return chunk;
             }
-            let data = match &self.adapter {
+            let event = |data: &str| format_sse_event(Some(data), None, None, None, None, sep);
+            return Ok(match &factory.adapter {
                 Some(adapter) => {
                     let json = self.dump_json(py, adapter.bind(py), item)?;
-                    String::from_utf8_lossy(json.as_bytes()).into_owned()
+                    event(&String::from_utf8_lossy(json.as_bytes()))
                 }
-                None => json_dumps(item)?,
-            };
-            return Ok(format_sse_event(Some(&data), None, None, None, None, sep));
+                None => event(&json_dumps(item)?),
+            });
         }
-        let mut line = match &self.adapter {
-            Some(adapter) => self
-                .dump_json(py, adapter.bind(py), item)?
-                .as_bytes()
-                .to_vec(),
-            None => json_dumps(item)?.into_bytes(),
-        };
+        if let Some(adapter) = &factory.adapter {
+            let json = self.dump_json(py, adapter.bind(py), item)?;
+            return Ok(Bytes::from([json.as_bytes(), b"\n"].concat()));
+        }
+        let mut line = json_dumps(item)?.into_bytes();
         line.push(b'\n');
         Ok(Bytes::from(line))
     }
@@ -251,6 +265,30 @@ impl Drop for StreamGuard {
     }
 }
 
+/// The iterator of the content of a stream; content that is already an iterator stays as it is.
+fn into_iterator(content: Bound<'_, PyAny>) -> Bound<'_, PyAny> {
+    let py = content.py();
+    let has = |name| content.hasattr(name).unwrap_or(false);
+    let iterator = if has(intern!(py, "__anext__")) || has(intern!(py, "__next__")) {
+        None
+    } else if has(intern!(py, "__aiter__")) {
+        content.call_method0(intern!(py, "__aiter__")).ok()
+    } else {
+        content.try_iter().ok().map(Bound::into_any)
+    };
+    iterator.unwrap_or(content)
+}
+
+/// The next item of a sync iterator, or `None` at its end.
+fn next_item(iterator: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+    let py = iterator.py();
+    match iterator.call_method0(intern!(py, "__next__")) {
+        Ok(value) => Ok(Some(value.unbind())),
+        Err(error) if error.is_instance_of::<PyStopIteration>(py) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response {
     let background = result
         .getattr(intern!(py, "background"))
@@ -304,44 +342,30 @@ pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response
     };
     let ping_chunk = sse.then(|| format_sse_event(None, None, None, None, Some("ping"), &sep));
 
-    let (content, items) = match content.bind(py).cast::<StreamItems>() {
-        Ok(items) => (
-            items.get().content.clone_ref(py),
-            Some(items.clone().unbind()),
-        ),
-        Err(_) => (content, None),
+    let (content, items) = match content.into_bound(py).cast_into::<StreamItems>() {
+        Ok(items) => (items.get().iterator(py), Some(items.unbind())),
+        Err(err) => (into_iterator(err.into_inner()), None),
     };
-    let content = {
-        let bound = content.bind(py);
-        let is_iterator = bound.hasattr(intern!(py, "__anext__")).unwrap_or(false)
-            || bound.hasattr(intern!(py, "__next__")).unwrap_or(false);
-        let iterator = if is_iterator {
-            None
-        } else if bound.hasattr(intern!(py, "__aiter__")).unwrap_or(false) {
-            bound.call_method0(intern!(py, "__aiter__")).ok()
+    let (async_iterator, mut sync_iterator) =
+        if content.hasattr(intern!(py, "__anext__")).unwrap_or(false) {
+            (Some(content.unbind()), None)
         } else {
-            bound.try_iter().ok().map(Bound::into_any)
+            (None, Some(content.unbind()))
         };
-        iterator.map_or_else(|| bound.clone().unbind(), Bound::unbind)
-    };
-    let is_async = content
-        .bind(py)
-        .hasattr(intern!(py, "__anext__"))
-        .unwrap_or(false);
-    let locals = TaskLocals::new(request_loop.bind(py).clone());
     let mut guard = StreamGuard {
         background,
-        iterator: is_async.then(|| content.clone_ref(py)),
+        iterator: async_iterator,
         event_loop: request_loop,
     };
 
     let stream = async_stream::stream! {
         loop {
-            let next: PyResult<Option<Py<PyAny>>> = if is_async {
+            let next: PyResult<Option<Py<PyAny>>> = if let Some(iterator) = &guard.iterator {
                 let pending = Python::attach(|py| -> PyResult<Option<_>> {
-                    match content.bind(py).call_method0(intern!(py, "__anext__")) {
+                    match iterator.bind(py).call_method0(intern!(py, "__anext__")) {
                         Ok(awaitable) => {
-                            py_bridge::into_future_with_locals(&locals, awaitable).map(Some)
+                            py_bridge::into_future_with_locals(request_loop.locals(), awaitable)
+                                .map(Some)
                         }
                         Err(error) if error.is_instance_of::<PyStopAsyncIteration>(py) => Ok(None),
                         Err(error) => Err(error),
@@ -377,17 +401,18 @@ pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response
                     Err(error) => Err(error),
                 }
             } else {
-                let iterator = Python::attach(|py| content.clone_ref(py));
-                match run_python(move |py| -> PyResult<Option<Py<PyAny>>> {
-                    match iterator.bind(py).call_method0(intern!(py, "__next__")) {
-                        Ok(value) => Ok(Some(value.unbind())),
-                        Err(error) if error.is_instance_of::<PyStopIteration>(py) => Ok(None),
-                        Err(error) => Err(error),
-                    }
+                // the blocking pool owns the iterator while it runs, then gives it back.
+                let Some(iterator) = sync_iterator.take() else { break };
+                match run_python(move |py| {
+                    let next = next_item(iterator.bind(py));
+                    (iterator, next)
                 })
                 .await
                 {
-                    Ok(result) => result,
+                    Ok((iterator, next)) => {
+                        sync_iterator = Some(iterator);
+                        next
+                    }
                     Err(join_error) => Err(PyRuntimeError::new_err(join_error.to_string())),
                 }
             };

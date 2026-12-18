@@ -195,14 +195,8 @@ pub fn object_fields<'py>(
 
 #[cold]
 fn unencodable_error(py: Python<'_>, dict_error: PyErr, vars_error: PyErr) -> PyErr {
-    let error = PyList::new(
-        py,
-        [
-            dict_error.into_value(py),
-            vars_error.clone_ref(py).into_value(py),
-        ],
-    )
-    .map_or_else(
+    let dict_error = dict_error.into_value(py);
+    let error = PyList::new(py, [dict_error.bind(py), vars_error.value(py)]).map_or_else(
         |error| error,
         |errors| PyValueError::new_err((errors.unbind(),)),
     );

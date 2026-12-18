@@ -15,7 +15,7 @@ pub use classify::{
     PyJsonKind, SerializationHint, classify_py_value, dataclasses_asdict, is_enum_instance,
     object_fields,
 };
-pub use keys::cached_key;
+pub use keys::set_cached_item;
 pub use library::{JsonLibrary, library_json_bytes};
 pub use plain::{plain_json_bytes, write_dumps_object, write_plain_json};
 pub use response::{

@@ -17,6 +17,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFloat};
 use pyo3::{Bound, PyAny, intern};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -40,7 +41,7 @@ struct MimeTables {
 
 static MIME_TABLES: PyOnceLock<MimeTables> = PyOnceLock::new();
 
-fn mime_tables(py: Python<'_>) -> PyResult<&MimeTables> {
+fn mime_tables(py: Python<'_>) -> PyResult<&'static MimeTables> {
     MIME_TABLES.get_or_try_init(py, || {
         let mimetypes = py.import(intern!(py, "mimetypes"))?;
         if mimetypes.getattr(intern!(py, "_db"))?.is_none() {
@@ -90,18 +91,19 @@ fn has_url_scheme(path: &str) -> bool {
     })
 }
 
-pub(crate) fn guess_media_type(py: Python<'_>, path: &str) -> PyResult<Option<String>> {
+pub(crate) fn guess_media_type(py: Python<'_>, path: &str) -> PyResult<Option<Cow<'static, str>>> {
     if has_url_scheme(path) {
         return py
             .import(intern!(py, "mimetypes"))?
             .call_method1(intern!(py, "guess_type"), (path,))?
             .get_item(0)?
-            .extract();
+            .extract::<Option<String>>()
+            .map(|media_type| media_type.map(Cow::Owned));
     }
     let tables = mime_tables(py)?;
     let (base, ext) = splitext(path);
     if !tables.suffixes.contains_key(&ext.to_lowercase()) {
-        return Ok(lookup(tables, base, ext));
+        return Ok(lookup(tables, base, ext).map(Cow::Borrowed));
     }
     let (mut base, mut ext) = (base.to_owned(), ext.to_owned());
     while let Some(suffix) = tables.suffixes.get(&ext.to_lowercase()) {
@@ -109,16 +111,16 @@ pub(crate) fn guess_media_type(py: Python<'_>, path: &str) -> PyResult<Option<St
         let (next_base, next_ext) = splitext(&joined);
         (base, ext) = (next_base.to_owned(), next_ext.to_owned());
     }
-    Ok(lookup(tables, &base, &ext))
+    Ok(lookup(tables, &base, &ext).map(Cow::Borrowed))
 }
 
-fn lookup(tables: &MimeTables, base: &str, ext: &str) -> Option<String> {
+fn lookup(tables: &'static MimeTables, base: &str, ext: &str) -> Option<&'static str> {
     let ext = if tables.encodings.contains_key(ext) {
         splitext(base).1
     } else {
         ext
     };
-    tables.types.get(&ext.to_lowercase()).cloned()
+    tables.types.get(&ext.to_lowercase()).map(String::as_str)
 }
 
 /// A random 26-hex-digit boundary, the size of Starlette's `token_hex(13)`.

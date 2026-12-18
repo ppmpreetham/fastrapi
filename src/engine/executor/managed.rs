@@ -2,14 +2,13 @@
 //! It injects the dependencies, applies the response metadata and closes the dependency exit stacks.
 
 use super::inputs::{
-    dependency_request_input, inject_dependencies, kwargs_or_pending, request_object,
+    RequestHead, dependency_request_input, inject_dependencies, kwargs_or_pending, request_object,
 };
 use super::operation::Operation;
 use crate::engine::deferred::{Cleanup, finish_request, with_cleanup};
 use crate::engine::handler_errors::python_error_to_response_in;
 use crate::engine::pending_validation::dependency_failure;
 use axum::body::Body;
-use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use fastrapi_core::body::BodyPayload;
@@ -35,12 +34,12 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 pub(crate) async fn run_managed_handler(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    parts: Parts,
+    head: RequestHead,
     ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
     sync_to_threadpool: bool,
 ) -> Response {
-    let input = dependency_request_input(&parts, &ranges, handler, payload.as_ref(), event_loop);
+    let input = dependency_request_input(&head, &ranges, handler, payload.as_ref(), event_loop);
     let dependencies = Python::attach(|py| Operation::start(py, handler, "dependencies"));
     let setup = Python::attach(|py| -> Result<_, Response> {
         let (mut kwargs, pending) = kwargs_or_pending(py, handler, &input, payload.as_ref())?;
@@ -62,7 +61,7 @@ pub(crate) async fn run_managed_handler(
                 let response = py.get_type::<PyResponse>().call0()?;
                 response.setattr(intern!(py, "status_code"), 0u16)?;
                 response.setattr(intern!(py, "raw_headers"), PyList::empty(py))?;
-                if let Some(name) = &handler.payload.response_param {
+                if let Some(name) = handler.payload.response_param {
                     kwargs.set(py, name, &response)?;
                 }
                 Some(response.unbind())

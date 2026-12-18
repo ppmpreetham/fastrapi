@@ -2,8 +2,8 @@
 
 use pyo3::Bound;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
-use std::cell::RefCell;
+use pyo3::types::{PyDict, PyString};
+use std::cell::Cell;
 
 const KEY_CACHE_SLOTS: usize = 512;
 const KEY_CACHE_MAX_LEN: usize = 64;
@@ -11,8 +11,7 @@ const KEY_CACHE_MAX_LEN: usize = 64;
 type KeySlot = Option<(Box<str>, Py<PyString>)>;
 
 thread_local! {
-    static KEY_CACHE: RefCell<Box<[KeySlot]>> =
-        RefCell::new((0..KEY_CACHE_SLOTS).map(|_| None).collect());
+    static KEY_CACHE: Box<[Cell<KeySlot>]> = (0..KEY_CACHE_SLOTS).map(|_| Cell::default()).collect();
 }
 
 fn key_slot(key: &str) -> usize {
@@ -22,21 +21,26 @@ fn key_slot(key: &str) -> usize {
     (hash % KEY_CACHE_SLOTS as u64) as usize
 }
 
-#[must_use]
-pub fn cached_key<'py>(py: Python<'py>, key: &str) -> Bound<'py, PyString> {
+/// Sets the item `key` of `dict`, with the cached Python string of the key.
+///
+/// The slot is empty while the key is in use, so a nested call that needs the same slot makes
+/// its own string and the other slots stay cached.
+pub fn set_cached_item<'py>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+    value: impl IntoPyObject<'py>,
+) -> PyResult<()> {
     if key.len() > KEY_CACHE_MAX_LEN {
-        return PyString::new(py, key);
+        return dict.set_item(key, value);
     }
     KEY_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let slot = &mut cache[key_slot(key)];
-        if let Some((cached, value)) = slot.as_ref()
-            && **cached == *key
-        {
-            return value.bind(py).clone();
-        }
-        let value = PyString::new(py, key);
-        *slot = Some((key.into(), value.clone().unbind()));
-        value
+        let slot = &cache[key_slot(key)];
+        let entry = slot
+            .take()
+            .filter(|(cached, _)| **cached == *key)
+            .unwrap_or_else(|| (key.into(), PyString::new(dict.py(), key).unbind()));
+        let stored = dict.set_item(&entry.1, value);
+        slot.set(Some(entry));
+        stored
     })
 }

@@ -28,7 +28,7 @@ impl PyResponse {
             background: None,
             raw_headers: PyList::empty(py).unbind(),
             body: PyBytes::new(py, b"").into_any().unbind(),
-            charset: "utf-8".to_owned(),
+            charset: Cow::Borrowed("utf-8"),
         })
     }
 }
@@ -143,10 +143,8 @@ impl PyStreamingResponse {
     name = "RedirectResponse",
     module = "fastrapi.responses",
     extends = PyResponse,
-    subclass,
-    from_py_object
+    subclass
 )]
-#[derive(Clone)]
 pub struct PyRedirectResponse {
     #[pyo3(get, set)]
     pub url: String,
@@ -159,28 +157,23 @@ pub struct PyRedirectResponse {
     pub raw_headers: Py<PyList>,
     #[pyo3(get, set)]
     pub body: Py<PyAny>,
-    #[pyo3(get, set)]
-    pub charset: String,
-    #[pyo3(get, set)]
-    pub media_type: Option<String>,
+    pub charset: Cow<'static, str>,
+    pub media_type: Option<Cow<'static, str>>,
 }
 
 #[pyclass(
     name = "FileResponse",
     module = "fastrapi.responses",
     extends = PyResponse,
-    subclass,
-    from_py_object
+    subclass
 )]
-#[derive(Clone)]
 pub struct PyFileResponse {
     #[pyo3(get, set)]
     pub path: String,
     #[pyo3(get, set)]
     pub status_code: u16,
     pub headers: Option<Py<PyDict>>,
-    #[pyo3(get, set)]
-    pub media_type: Option<String>,
+    pub media_type: Option<Cow<'static, str>>,
     #[pyo3(get, set)]
     pub filename: Option<String>,
     #[pyo3(get, set)]
@@ -189,8 +182,7 @@ pub struct PyFileResponse {
     pub raw_headers: Py<PyList>,
     #[pyo3(get, set)]
     pub body: Py<PyAny>,
-    #[pyo3(get, set)]
-    pub charset: String,
+    pub charset: Cow<'static, str>,
     #[pyo3(get, set)]
     pub stat_result: Option<Py<PyAny>>,
     #[pyo3(get, set)]
@@ -245,9 +237,9 @@ impl PyFileResponse {
             .call1((path,))?
             .extract::<String>()?;
         let media_type = match media_type {
-            Some(media_type) => media_type,
+            Some(media_type) => Cow::Owned(media_type),
             None => guess_media_type(py, filename.as_deref().unwrap_or(&path))?
-                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                .unwrap_or(Cow::Borrowed("application/octet-stream")),
         };
         let raw_headers = init_headers(
             py,
@@ -286,7 +278,7 @@ impl PyFileResponse {
                 background,
                 raw_headers,
                 body: py.None(),
-                charset: "utf-8".to_owned(),
+                charset: Cow::Borrowed("utf-8"),
                 stat_result,
                 content_disposition_type,
             }),
@@ -335,7 +327,7 @@ impl PyRedirectResponse {
                 background,
                 raw_headers,
                 body,
-                charset: "utf-8".to_owned(),
+                charset: Cow::Borrowed("utf-8"),
                 media_type: None,
             }),
         )

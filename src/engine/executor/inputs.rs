@@ -3,6 +3,7 @@
 
 use crate::engine::handler_errors::python_error_to_response_in;
 use crate::engine::pending_validation::PendingValidation;
+use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
 use fastrapi_core::body::{BodyPayload, BodyView};
@@ -15,10 +16,32 @@ use fastrapi_routing::request_data::Rejection;
 use fastrapi_routing::route::RouteHandler;
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::prelude::*;
+use std::mem::take;
 use std::sync::Arc;
 
-pub(crate) fn build_request_input_from_parts<'a>(
-    parts: &'a Parts,
+/// The head of a request. The headers of a route that makes a Python `Request` are in a map of
+/// their own, which the `Request` shares without a copy.
+pub(crate) struct RequestHead {
+    parts: Parts,
+    shared_headers: Option<Arc<HeaderMap>>,
+}
+
+impl RequestHead {
+    /// The head of a request whose route makes a Python `Request` when `makes_request` is true.
+    pub(crate) fn new(mut parts: Parts, makes_request: bool) -> Self {
+        let shared_headers = makes_request.then(|| Arc::new(take(&mut parts.headers)));
+        Self {
+            parts,
+            shared_headers,
+        }
+    }
+}
+
+pub(crate) fn build_request_input<'a>(
+    RequestHead {
+        parts,
+        shared_headers,
+    }: &'a RequestHead,
     param_ranges: &[PathParamRange],
     names: &'a [Arc<str>],
     server: EventLoop,
@@ -34,24 +57,25 @@ pub(crate) fn build_request_input_from_parts<'a>(
     RequestInput::new(
         &parts.method,
         &parts.uri,
-        &parts.headers,
+        shared_headers.as_deref().unwrap_or(&parts.headers),
         &parts.extensions,
         Some(server),
     )
+    .with_shared_headers(shared_headers.as_ref())
     .with_path_params(path_params)
 }
 
 /// The request input of a route that runs dependencies: its dependencies read their body fields from it.
 #[inline(always)]
 pub(crate) fn dependency_request_input<'a>(
-    parts: &'a Parts,
+    head: &'a RequestHead,
     param_ranges: &[PathParamRange],
     handler: &'a RouteHandler,
     payload: Option<&'a BodyPayload>,
     server: EventLoop,
 ) -> RequestInput<'a> {
-    build_request_input_from_parts(
-        parts,
+    build_request_input(
+        head,
         param_ranges,
         &handler.payload.path_param_names,
         server,
@@ -119,10 +143,10 @@ pub(crate) fn request_object(
     request_input: &RequestInput<'_>,
     payload: Option<&BodyPayload>,
 ) -> PyResult<Py<PyAny>> {
-    if let Some(name) = &handler.payload.request_param
-        && let Some(existing) = kwargs.get(py, name)
+    if let Some(name) = handler.payload.request_param
+        && let Some(existing) = kwargs.get(name)
     {
-        return Ok(existing.unbind());
+        return Ok(existing.clone_ref(py));
     }
     create_py_request(py, request_input, handler.payload.request_body(payload))
 }
@@ -136,5 +160,5 @@ pub(crate) fn inject_dependencies(
 ) -> PyResult<()> {
     values
         .into_iter()
-        .try_for_each(|(name, value)| kwargs.set(py, &name, value.bind(py)))
+        .try_for_each(|(name, value)| kwargs.set(py, name, value))
 }

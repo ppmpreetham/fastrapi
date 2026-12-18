@@ -244,11 +244,12 @@ fn convert_response_value(
         ResponseType::Custom => match &formatter.response_class {
             Some(class) => {
                 // FastAPI gives the class the `jsonable_encoder` form of a value without a model.
-                let content = match model {
-                    Some(_) => final_result.clone(),
-                    None => JSONABLE_ENCODER.get(py)?.call1((final_result,))?,
+                let encoded = match model {
+                    Some(_) => None,
+                    None => Some(JSONABLE_ENCODER.get(py)?.call1((final_result,))?),
                 };
-                custom_class_response(py, class, &content, formatter.default_status)?
+                let content = encoded.as_ref().unwrap_or(final_result);
+                custom_class_response(py, class, content, formatter.default_status)?
             }
             None => py_json_response_with_status(py, default_status, final_result)?,
         },

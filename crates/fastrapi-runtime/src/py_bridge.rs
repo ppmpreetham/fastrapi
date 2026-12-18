@@ -3,7 +3,6 @@
 //! and schedules Python awaitables on the event loop of a server.
 //! When a `PyTaskFuture` is dropped before it completes, the module cancels the Python task.
 
-use std::cell::RefCell;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
@@ -14,6 +13,7 @@ use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio as par;
 
 use crate::server_state::{EventLoop, last_started};
+pub use pyo3_async_runtimes::tokio::{future_into_py, future_into_py_with_locals};
 pub use pyo3_async_runtimes::{TaskLocals, into_future_with_locals};
 
 /// The `contextvars.Context` a middleware handed to the rest of the stack, as FastAPI copies the
@@ -84,32 +84,18 @@ pub fn current_server() -> Option<EventLoop> {
     request_loop().or_else(last_started)
 }
 
-thread_local! {
-    static JOB_CONTEXT: RefCell<Option<ContextCell>> = const { RefCell::new(None) };
-}
-
 /// The request context cell of the running task, or of the blocking job this thread runs.
 #[must_use]
 pub(crate) fn current_context_cell() -> Option<ContextCell> {
-    REQUEST_CONTEXT
-        .try_with(Arc::clone)
-        .ok()
-        .or_else(|| JOB_CONTEXT.with_borrow(Clone::clone))
+    REQUEST_CONTEXT.try_with(Arc::clone).ok()
 }
 
 /// Runs `job` on this thread as part of the request that owns `cell`.
 pub(crate) fn with_job_context<R>(cell: Option<ContextCell>, job: impl FnOnce() -> R) -> R {
-    /// Puts the previous job context back even when `job` panics.
-    struct Restore(Option<ContextCell>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            JOB_CONTEXT.set(self.0.take());
-        }
+    match cell {
+        Some(cell) => REQUEST_CONTEXT.sync_scope(cell, job),
+        None => job(),
     }
-
-    let _restore = Restore(JOB_CONTEXT.replace(cell));
-    job()
 }
 
 fn new_context(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -158,47 +144,28 @@ pub(crate) fn enter_copy<'py>(
     Ok(EnteredContext(context))
 }
 
-/// `enter_copy` with the request context of the running task.
 /// The `contextvars.Context` of the running request, which every Python call of the request copies.
 pub fn request_context(py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-    current_context_cell()
-        .map(|cell| resolve(py, &cell).map(|context| context.clone_ref(py)))
+    REQUEST_CONTEXT
+        .try_with(|cell| resolve(py, cell).map(|context| context.clone_ref(py)))
+        .ok()
         .transpose()
 }
 
+/// `enter_copy` with the request context of the running task.
 pub fn enter_request_copy(py: Python<'_>) -> PyResult<EnteredContext<'_>> {
-    enter_copy(py, current_context_cell().as_ref())
+    REQUEST_CONTEXT
+        .try_with(|cell| enter_copy(py, Some(cell)))
+        .unwrap_or_else(|_| enter_copy(py, None))
 }
 
 #[inline]
 pub fn get_current_locals(py: Python<'_>) -> PyResult<TaskLocals> {
     par::get_current_locals(py).or_else(|_| {
         request_loop()
-            .map(|event_loop| TaskLocals::new(event_loop.bind(py).clone()))
+            .map(|event_loop| event_loop.locals().clone())
             .ok_or_else(|| PyRuntimeError::new_err("no running event loop"))
     })
-}
-
-#[inline]
-pub fn future_into_py_with_locals<F, T>(
-    py: Python<'_>,
-    locals: TaskLocals,
-    fut: F,
-) -> PyResult<Bound<'_, PyAny>>
-where
-    F: Future<Output = PyResult<T>> + Send + 'static,
-    T: for<'py> IntoPyObject<'py> + Send + 'static,
-{
-    par::future_into_py_with_locals(py, locals, fut)
-}
-
-#[inline]
-pub fn future_into_py<F, T>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
-where
-    F: Future<Output = PyResult<T>> + Send + 'static,
-    T: for<'py> IntoPyObject<'py> + Send + 'static,
-{
-    par::future_into_py(py, fut)
 }
 
 pub type PyTaskFuture = pyaio_faq::CallFuture<Py<PyAny>>;
@@ -210,11 +177,7 @@ pub fn schedule_task(
 ) -> PyResult<PyTaskFuture> {
     let py = awaitable.py();
     // Async code runs in the request context itself, as FastAPI awaits it in the request's task.
-    let context = match current_context_cell() {
-        Some(cell) => Some(resolve(py, &cell)?.clone_ref(py)),
-        None => None,
-    };
-    Ok(event_loop.schedule(context, awaitable.unbind()))
+    Ok(event_loop.schedule(request_context(py)?, awaitable.unbind()))
 }
 
 /// A value taken out of a shared slot for one Python `await`. Dropping the lease puts the value

@@ -17,7 +17,6 @@ use futures_util::{Stream, StreamExt, stream};
 use pyo3::prelude::*;
 use smart_default::SmartDefault;
 use std::io::{self, Write};
-use std::sync::Arc;
 
 const DEFAULT_EXCLUDED_CONTENT_TYPES: [&str; 14] = [
     "application/grpc",
@@ -40,8 +39,8 @@ fn default_excluded() -> Vec<String> {
     DEFAULT_EXCLUDED_CONTENT_TYPES.map(str::to_owned).to_vec()
 }
 
-#[pyclass(frozen, name = "GZipMiddleware", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
+#[pyclass(frozen, name = "GZipMiddleware", get_all, eq)]
+#[derive(SmartDefault, Debug, PartialEq, Eq)]
 pub struct GZipMiddleware {
     pub app: AsgiApp,
     #[default(500)]
@@ -62,7 +61,7 @@ impl GZipMiddleware {
         text_signature = "(app=None, minimum_size=500, compresslevel=9, thread_minimum_size=131072, *, exclude_content_types=...)"
     )]
     fn new(
-        app: Option<&Bound<'_, PyAny>>,
+        app: Option<Bound<'_, PyAny>>,
         minimum_size: usize,
         compresslevel: u32,
         thread_minimum_size: usize,
@@ -213,7 +212,7 @@ async fn first_message(response: Response) -> (Response, Option<u64>) {
 }
 
 pub async fn compress(
-    State(config): State<Arc<GZipMiddleware>>,
+    State(config): State<&'static GZipMiddleware>,
     request: Request,
     next: Next,
 ) -> Response {

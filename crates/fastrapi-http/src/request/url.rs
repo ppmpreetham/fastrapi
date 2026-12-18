@@ -4,6 +4,7 @@
 //! Rust code makes a URL from an ASGI scope and changes the query string.
 
 use fastrapi_pyutil::cached_py_import;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -27,48 +28,47 @@ struct SplitUrl {
     password: Option<String>,
 }
 
-impl Clone for SplitUrl {
-    fn clone(&self) -> Self {
-        Self {
-            scheme: self.scheme.clone(),
-            netloc: self.netloc.clone(),
-            path: self.path.clone(),
-            query: self.query.clone(),
-            fragment: self.fragment.clone(),
-            hostname: self.hostname.clone(),
-            port: self.port,
-            username: self.username.clone(),
-            password: self.password.clone(),
+impl SplitUrl {
+    /// The parts that make the URL string, borrowed from this URL.
+    fn parts(&self) -> UrlParts<'_> {
+        UrlParts {
+            scheme: self.scheme.as_deref().map(Cow::Borrowed),
+            netloc: self.netloc.as_deref().map(Cow::Borrowed),
+            path: Cow::Borrowed(&self.path),
+            query: self.query.as_deref().map(Cow::Borrowed),
+            fragment: self.fragment.as_deref().map(Cow::Borrowed),
         }
     }
 }
 
-impl SplitUrl {
-    fn from_netloc(
-        parts: (
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        ),
-    ) -> Self {
-        let (scheme, netloc, path, query, fragment) = parts;
-        let (hostname, port, username, password) = match &netloc {
-            Some(netloc) => parse_netloc(netloc),
-            None => (None, None, None, None),
-        };
-        Self {
-            scheme,
-            netloc,
-            path,
-            query,
-            fragment,
-            hostname,
-            port,
-            username,
-            password,
+/// The parts of a URL string. The parts of a URL that stay the same in a changed URL are borrowed.
+struct UrlParts<'a> {
+    scheme: Option<Cow<'a, str>>,
+    netloc: Option<Cow<'a, str>>,
+    path: Cow<'a, str>,
+    query: Option<Cow<'a, str>>,
+    fragment: Option<Cow<'a, str>>,
+}
+
+impl UrlParts<'_> {
+    /// Changes the parts that `changes` names, as keyword arguments of `URL` and `URL.replace` do.
+    fn change(&mut self, changes: &Bound<'_, PyDict>) -> PyResult<()> {
+        for (key, value) in changes.iter() {
+            let part = match key.extract()? {
+                "scheme" => &mut self.scheme,
+                "netloc" => &mut self.netloc,
+                "query" => &mut self.query,
+                "fragment" => &mut self.fragment,
+                "path" => {
+                    self.path = Cow::Owned(value.str()?.to_string());
+                    continue;
+                }
+                other => return Err(invalid_component(other)),
+            };
+            let text = value.str()?.to_string();
+            *part = (!text.is_empty()).then_some(Cow::Owned(text));
         }
+        Ok(())
     }
 
     /// Makes the URL string, as `SplitResult.geturl()` does.
@@ -83,23 +83,17 @@ impl SplitUrl {
             out.push_str(netloc);
         }
         out.push_str(&self.path);
-        if let Some(query) = &self.query
-            && !query.is_empty()
-        {
-            out.push('?');
-            out.push_str(query);
-        }
-        if let Some(fragment) = &self.fragment
-            && !fragment.is_empty()
-        {
-            out.push('#');
-            out.push_str(fragment);
+        for (mark, part) in [('?', &self.query), ('#', &self.fragment)] {
+            if let Some(part) = part.as_deref().filter(|part| !part.is_empty()) {
+                out.push(mark);
+                out.push_str(part);
+            }
         }
         out
     }
 }
 
-fn split_cached(url: &str) -> PyResult<SplitUrl> {
+fn split_url(url: &str) -> PyResult<SplitUrl> {
     Python::attach(|py| {
         let parts = py
             .import("urllib.parse")?
@@ -109,14 +103,21 @@ fn split_cached(url: &str) -> PyResult<SplitUrl> {
             let text: String = parts.getattr(name)?.extract()?;
             Ok((!text.is_empty()).then_some(text))
         };
-        let scheme = get("scheme")?;
         let netloc = get("netloc")?;
-        let path: String = parts.getattr(pyo3::intern!(py, "path"))?.extract()?;
-        let query = get("query")?;
-        let fragment = get("fragment")?;
-        Ok(SplitUrl::from_netloc((
-            scheme, netloc, path, query, fragment,
-        )))
+        let (hostname, port, username, password) = netloc
+            .as_deref()
+            .map_or((None, None, None, None), parse_netloc);
+        Ok(SplitUrl {
+            scheme: get("scheme")?,
+            netloc,
+            path: parts.getattr(pyo3::intern!(py, "path"))?.extract()?,
+            query: get("query")?,
+            fragment: get("fragment")?,
+            hostname,
+            port,
+            username,
+            password,
+        })
     })
 }
 
@@ -160,36 +161,31 @@ fn parse_netloc(netloc: &str) -> (Option<String>, Option<u16>, Option<String>, O
 
 /// A port of `starlette._utils.parse_host_header`.
 /// It validates the character set instead of the regular expression of the module.
-/// It returns `(authority, port_is_valid)`.
-fn parse_host_header(header: &str) -> Option<(String, bool)> {
-    let (host, port) = if let Some(rest) = header.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let inner = &rest[..end];
-        let after = &rest[end + 1..];
-        let port = match after.strip_prefix(':') {
-            Some(port) => Some(port),
-            None if after.is_empty() => None,
-            None => return None,
-        };
-        (inner, port)
-    } else {
-        match header.rsplit_once(':') {
+/// Whether the header is a host with a valid port, or without one.
+fn is_host_header(header: &str) -> bool {
+    split_host_header(header).is_some_and(|(host, port)| {
+        !host.is_empty() && host.bytes().all(is_host_byte) && port.is_none_or(is_port)
+    })
+}
+
+fn is_port(port: &str) -> bool {
+    port.bytes().all(|b| b.is_ascii_digit())
+        && port.trim_start_matches('0').len() <= 5
+        && port.parse::<u32>().unwrap_or(u32::MAX) <= 65535
+}
+
+/// The host without its ip literal brackets and the port of a `Host` header.
+fn split_host_header(header: &str) -> Option<(&str, Option<&str>)> {
+    let Some(rest) = header.strip_prefix('[') else {
+        return Some(match header.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (header, None),
-        }
+        });
     };
-    if host.is_empty() || !host.bytes().all(is_host_byte) {
-        return None;
+    match rest.split_once(']')? {
+        (host, "") => Some((host, None)),
+        (host, after) => Some((host, Some(after.strip_prefix(':')?))),
     }
-    let valid_port = match port {
-        None => true,
-        Some(port) if !port.bytes().all(|b| b.is_ascii_digit()) => false,
-        Some(port) => {
-            port.trim_start_matches('0').len() <= 5
-                && port.parse::<u32>().unwrap_or(u32::MAX) <= 65535
-        }
-    };
-    Some((header.to_string(), valid_port))
 }
 
 const fn is_host_byte(b: u8) -> bool {
@@ -229,8 +225,8 @@ fn url_from_scope(scope: &Bound<'_, PyAny>) -> PyResult<String> {
             .map(|value| value.extract())
             .transpose()
     };
-    let scheme: String = get_scope_str("scheme")?.unwrap_or_else(|| "http".to_string());
-    let path: String = get_scope_str("path")?.unwrap_or_else(|| "/".to_string());
+    let scheme = get_scope_str("scheme")?.map_or(Cow::Borrowed("http"), Cow::Owned);
+    let path = get_scope_str("path")?.map_or(Cow::Borrowed("/"), Cow::Owned);
     let query_string: Vec<u8> = get_scope_item("query_string")?
         .and_then(|value| {
             value
@@ -252,8 +248,12 @@ fn url_from_scope(scope: &Bound<'_, PyAny>) -> PyResult<String> {
     } else if let Ok(headers) = scope.get_item(pyo3::intern!(scope.py(), "headers")) {
         for pair in headers.try_iter()? {
             let pair = pair?;
-            let key: Vec<u8> = pair.get_item(0)?.extract()?;
-            if key.as_slice() == b"host" {
+            let key = pair.get_item(0)?;
+            let is_host = match key.cast::<PyBytes>() {
+                Ok(key) => key.as_bytes() == b"host",
+                Err(_) => key.extract::<Vec<u8>>()? == b"host",
+            };
+            if is_host {
                 let value: Vec<u8> = pair.get_item(1)?.extract()?;
                 host_header = Some(String::from_utf8_lossy(&value).into_owned());
                 break;
@@ -261,48 +261,39 @@ fn url_from_scope(scope: &Bound<'_, PyAny>) -> PyResult<String> {
         }
     }
 
-    let netloc = if let Some((authority, true)) = host_header.as_deref().and_then(parse_host_header)
-    {
-        Some(authority)
-    } else {
-        let server: Option<(String, u16)> =
-            get_scope_item("server")?.and_then(|value| value.extract().ok());
-        server.map(|(host, port)| {
-            let default_port = match scheme.as_str() {
-                "https" | "wss" => 443,
-                _ => 80,
-            };
-            let host = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host
-            };
-            if port == default_port {
-                host
-            } else {
-                format!("{host}:{port}")
-            }
-        })
+    let netloc = match host_header.filter(|header| is_host_header(header)) {
+        Some(host) => Some(Cow::Owned(host)),
+        None => get_scope_item("server")?
+            .and_then(|value| value.extract::<(String, u16)>().ok())
+            .map(|(host, port)| Cow::Owned(server_netloc(host, port, &scheme))),
     };
+    let query = String::from_utf8_lossy(&query_string);
+    Ok(UrlParts {
+        scheme: netloc.is_some().then_some(scheme),
+        netloc,
+        path,
+        query: Some(query),
+        fragment: None,
+    }
+    .geturl())
+}
 
-    let query = String::from_utf8_lossy(&query_string).into_owned();
-    Ok(match netloc {
-        Some(netloc) => SplitUrl::from_netloc((
-            Some(scheme),
-            Some(netloc),
-            path,
-            (!query.is_empty()).then_some(query),
-            None,
-        ))
-        .geturl(),
-        None => {
-            if query.is_empty() {
-                path
-            } else {
-                format!("{path}?{query}")
-            }
-        }
-    })
+/// The netloc of the `server` of a scope. The default port of `scheme` is left out.
+fn server_netloc(host: String, port: u16, scheme: &str) -> String {
+    let default_port = match scheme {
+        "https" | "wss" => 443,
+        _ => 80,
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 #[pyclass(name = "URL", module = "fastrapi.datastructures", frozen)]
@@ -326,12 +317,12 @@ impl PyURL {
         Ok(Self::from_string(url_from_scope(scope)?))
     }
 
-    fn components(&self) -> PyResult<SplitUrl> {
+    fn components(&self) -> PyResult<&SplitUrl> {
         if let Some(parts) = self.parts.get() {
-            return Ok(parts.clone());
+            return Ok(parts);
         }
-        let parsed = split_cached(&self.url)?;
-        Ok(self.parts.get_or_init(|| parsed).clone())
+        let parsed = split_url(&self.url)?;
+        Ok(self.parts.get_or_init(|| parsed))
     }
 }
 
@@ -352,13 +343,12 @@ impl PyURL {
     #[getter(components)]
     fn split_result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let parts = self.components()?;
-        let text = |value: Option<String>| value.unwrap_or_default();
         SPLIT_RESULT.get(py)?.call1((
-            text(parts.scheme),
-            text(parts.netloc),
-            parts.path,
-            text(parts.query),
-            text(parts.fragment),
+            parts.scheme.as_deref().unwrap_or_default(),
+            parts.netloc.as_deref().unwrap_or_default(),
+            &parts.path,
+            parts.query.as_deref().unwrap_or_default(),
+            parts.fragment.as_deref().unwrap_or_default(),
         ))
     }
 
@@ -376,27 +366,16 @@ impl PyURL {
             }
             return Self::from_scope(&scope);
         }
-        let base = Self::from_string(url.to_string());
-        let mut parts = base.components()?;
-        for (key, value) in components.iter() {
-            let key: String = key.extract()?;
-            let text: String = value.str()?.to_string();
-            match key.as_str() {
-                "scheme" => parts.scheme = (!text.is_empty()).then_some(text),
-                "netloc" => parts.netloc = (!text.is_empty()).then_some(text),
-                "path" => parts.path = text,
-                "query" => parts.query = (!text.is_empty()).then_some(text),
-                "fragment" => parts.fragment = (!text.is_empty()).then_some(text),
-                _ => return Err(invalid_component(&key)),
-            }
-        }
+        let base = split_url(url)?;
+        let mut parts = base.parts();
+        parts.change(components)?;
         Ok(Self::from_string(parts.geturl()))
     }
 
     #[getter]
     fn py_components(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let parts = slf.borrow().components()?;
+        let parts = slf.get().components()?;
         let namedtuple = py
             .import("collections")?
             .getattr(pyo3::intern!(py, "namedtuple"))?
@@ -406,32 +385,32 @@ impl PyURL {
             ))?;
         Ok(namedtuple
             .call1((
-                parts.scheme.unwrap_or_default(),
-                parts.netloc.unwrap_or_default(),
-                parts.path,
-                parts.query.unwrap_or_default(),
-                parts.fragment.unwrap_or_default(),
-                parts.hostname,
+                parts.scheme.as_deref().unwrap_or_default(),
+                parts.netloc.as_deref().unwrap_or_default(),
+                &parts.path,
+                parts.query.as_deref().unwrap_or_default(),
+                parts.fragment.as_deref().unwrap_or_default(),
+                &parts.hostname,
                 parts.port,
-                parts.username,
-                parts.password,
+                &parts.username,
+                &parts.password,
             ))?
             .unbind())
     }
 
     #[getter]
-    fn scheme(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.scheme)
+    fn scheme(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.scheme.as_deref())
     }
 
     #[getter]
-    fn netloc(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.netloc)
+    fn netloc(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.netloc.as_deref())
     }
 
     #[getter]
-    fn hostname(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.hostname)
+    fn hostname(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.hostname.as_deref())
     }
 
     #[getter]
@@ -440,28 +419,28 @@ impl PyURL {
     }
 
     #[getter]
-    fn username(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.username)
+    fn username(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.username.as_deref())
     }
 
     #[getter]
-    fn password(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.password)
+    fn password(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.password.as_deref())
     }
 
     #[getter]
-    fn path(&self) -> PyResult<String> {
-        Ok(self.components()?.path)
+    fn path(&self) -> PyResult<&str> {
+        Ok(&self.components()?.path)
     }
 
     #[getter]
-    fn query(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.query)
+    fn query(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.query.as_deref())
     }
 
     #[getter]
-    fn fragment(&self) -> PyResult<Option<String>> {
-        Ok(self.components()?.fragment)
+    fn fragment(&self) -> PyResult<Option<&str>> {
+        Ok(self.components()?.fragment.as_deref())
     }
 
     #[getter]
@@ -479,18 +458,18 @@ impl PyURL {
     }
 
     #[getter]
-    fn original_url(&self) -> String {
-        self.url.clone()
+    fn original_url(&self) -> &str {
+        &self.url
     }
 
-    fn __str__(&self) -> String {
-        self.url.clone()
+    fn __str__(&self) -> &str {
+        &self.url
     }
 
     fn __repr__(&self) -> PyResult<String> {
         let url = match &self.components()?.password {
-            Some(_) => "********".to_string(),
-            None => self.url.clone(),
+            Some(_) => "********",
+            None => self.url.as_str(),
         };
         Ok(format!("URL('{url}')"))
     }
@@ -503,13 +482,13 @@ impl PyURL {
     }
 
     fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<bool> {
-        let other_str = match other.cast::<Self>() {
-            Ok(other) => other.borrow().url.clone(),
-            Err(_) => other.str()?.to_string(),
+        let equal = match other.cast::<Self>() {
+            Ok(other) => self.url == other.get().url,
+            Err(_) => self.url == *other.str()?.to_string_lossy(),
         };
         Ok(match op {
-            CompareOp::Eq => self.url == other_str,
-            CompareOp::Ne => self.url != other_str,
+            CompareOp::Eq => equal,
+            CompareOp::Ne => !equal,
             _ => false,
         })
     }
@@ -519,100 +498,15 @@ impl PyURL {
         slf: &Bound<'a, Self>,
         kwargs: Option<&Bound<'a, PyDict>>,
     ) -> PyResult<Bound<'a, Self>> {
-        let mut parts = slf.borrow().components()?;
-        let mut kwargs = kwargs;
-        let netloc_dict: Option<Bound<'a, PyDict>>;
-        if let Some(dict) = kwargs
-            && (dict
-                .get_item(pyo3::intern!(slf.py(), "username"))?
-                .is_some()
-                || dict
-                    .get_item(pyo3::intern!(slf.py(), "password"))?
-                    .is_some()
-                || dict
-                    .get_item(pyo3::intern!(slf.py(), "hostname"))?
-                    .is_some()
-                || dict.get_item(pyo3::intern!(slf.py(), "port"))?.is_some())
-        {
-            let get = |name: &str| -> PyResult<Option<String>> {
-                match dict.get_item(name)? {
-                    Some(v) if !v.is_none() => Ok(Some(v.extract::<String>()?)),
-                    _ => Ok(None),
-                }
-            };
-            let hostname = get("hostname")?;
-            let port = dict
-                .get_item(pyo3::intern!(slf.py(), "port"))?
-                .filter(|v| !v.is_none())
-                .map(|v| v.extract::<u16>())
-                .transpose()?
-                .or(parts.port);
-            let username = match get("username")? {
-                Some(username) => Some(username),
-                None => parts.username.clone(),
-            };
-            let password = match get("password")? {
-                Some(password) => Some(password),
-                None => parts.password.clone(),
-            };
-            let hostname = match hostname {
-                Some(hostname) => hostname,
-                None => parts
-                    .netloc
-                    .as_deref()
-                    .and_then(|netloc| netloc.rsplit_once('@').map(|(_, h)| h))
-                    .unwrap_or_default()
-                    .rsplit_once(':')
-                    .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
-                    .map_or_else(
-                        || {
-                            parts
-                                .netloc
-                                .as_deref()
-                                .and_then(|netloc| netloc.rsplit_once('@').map(|(_, h)| h))
-                                .unwrap_or_default()
-                                .to_string()
-                        },
-                        |(host, _)| host.to_string(),
-                    ),
-            };
-            let mut netloc = hostname;
-            if let Some(port) = port {
-                let _ = write!(netloc, ":{port}");
-            }
-            if let Some(username) = username {
-                match password {
-                    Some(password) => netloc = format!("{username}:{password}@{netloc}"),
-                    None => netloc = format!("{username}@{netloc}"),
-                }
-            }
-            let merged = PyDict::new(slf.py());
-            for (key, value) in dict.iter() {
-                let key: String = key.extract()?;
-                if matches!(key.as_str(), "username" | "password" | "hostname" | "port") {
-                    continue;
-                }
-                merged.set_item(key, value)?;
-            }
-            merged.set_item(pyo3::intern!(merged.py(), "netloc"), netloc)?;
-            netloc_dict = Some(merged);
-            kwargs = netloc_dict.as_ref();
-        }
-        if let Some(dict) = kwargs {
-            for (key, value) in dict.iter() {
-                let key: String = key.extract()?;
-                let text: String = value.str()?.to_string();
-                match key.as_str() {
-                    "scheme" => parts.scheme = (!text.is_empty()).then_some(text),
-                    "netloc" => parts.netloc = (!text.is_empty()).then_some(text),
-                    "path" => parts.path = text,
-                    "query" => parts.query = (!text.is_empty()).then_some(text),
-                    "fragment" => parts.fragment = (!text.is_empty()).then_some(text),
-                    _ => return Err(invalid_component(&key)),
-                }
+        let split = slf.get().components()?;
+        let mut parts = split.parts();
+        if let Some(changes) = kwargs {
+            match replaced_netloc(split, changes)? {
+                Some(changes) => parts.change(&changes)?,
+                None => parts.change(changes)?,
             }
         }
-        Py::new(slf.py(), Self::from_string(parts.geturl())).map(|obj| obj.into_bound(slf.py()))
+        Bound::new(slf.py(), Self::from_string(parts.geturl()))
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -621,8 +515,8 @@ impl PyURL {
         kwargs: Option<&Bound<'a, PyDict>>,
     ) -> PyResult<Bound<'a, Self>> {
         let py = slf.py();
-        let existing = slf.borrow().components()?.query.unwrap_or_default();
-        let mut pairs: Vec<(String, String)> = parse_qsl_pairs(&existing);
+        let existing = slf.get().components()?.query.as_deref().unwrap_or_default();
+        let mut pairs: Vec<(String, String)> = parse_qsl_pairs(existing);
         if let Some(kwargs) = kwargs {
             let updates = urlencode_pairs(kwargs)?;
             let keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
@@ -653,9 +547,9 @@ impl PyURL {
         keys: &Bound<'a, PyTuple>,
     ) -> PyResult<Bound<'a, Self>> {
         let py = slf.py();
-        let existing = slf.borrow().components()?.query.unwrap_or_default();
+        let existing = slf.get().components()?.query.as_deref().unwrap_or_default();
         let remove: Vec<String> = keys.iter().map(|k| k.extract()).collect::<PyResult<_>>()?;
-        let pairs: Vec<(String, String)> = parse_qsl_pairs(&existing)
+        let pairs: Vec<(String, String)> = parse_qsl_pairs(existing)
             .into_iter()
             .filter(|(key, _)| !remove.contains(key))
             .collect();
@@ -663,23 +557,19 @@ impl PyURL {
         Self::replace(slf, Some(&replace_kwargs(py, &query)?))
     }
 
-    fn make_absolute_url<'a>(slf: &Bound<'a, Self>, base_url: &str) -> PyResult<Bound<'a, Self>> {
-        let this = slf.borrow();
-        let parts = this.components()?;
+    fn make_absolute_url<'a>(slf: Bound<'a, Self>, base_url: &str) -> PyResult<Bound<'a, Self>> {
+        let parts = slf.get().components()?;
         if parts.netloc.is_some() {
-            drop(this);
-            return Ok(slf.clone());
+            return Ok(slf);
         }
-        let base = Self::from_string(base_url.to_string());
-        let b = base.components()?;
+        let base = split_url(base_url)?;
         let absolute = format!(
             "{}://{}{}",
-            b.scheme.as_deref().unwrap_or("http"),
-            b.netloc.as_deref().unwrap_or_default(),
+            base.scheme.as_deref().unwrap_or("http"),
+            base.netloc.as_deref().unwrap_or_default(),
             parts.path,
         );
-        drop(this);
-        Py::new(slf.py(), Self::from_string(absolute)).map(|obj| obj.into_bound(slf.py()))
+        Bound::new(slf.py(), Self::from_string(absolute))
     }
 
     fn __truediv__(&self, other: &str) -> String {
@@ -689,6 +579,65 @@ impl PyURL {
             other.trim_start_matches('/')
         )
     }
+}
+
+/// The changes of `URL.replace` with a new `netloc` in place of the parts of the netloc, or
+/// `None` when the changes name no part of the netloc.
+fn replaced_netloc<'py>(
+    url: &SplitUrl,
+    changes: &Bound<'py, PyDict>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let py = changes.py();
+    let merged = changes.copy()?;
+    for name in ["username", "password", "hostname", "port"] {
+        if merged.contains(name)? {
+            merged.del_item(name)?;
+        }
+    }
+    if merged.len() == changes.len() {
+        return Ok(None);
+    }
+    merged.set_item(pyo3::intern!(py, "netloc"), changed_netloc(url, changes)?)?;
+    Ok(Some(merged))
+}
+
+/// The netloc of `url` with the parts that `changes` names.
+fn changed_netloc(url: &SplitUrl, changes: &Bound<'_, PyDict>) -> PyResult<String> {
+    let part = |name: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+        Ok(changes.get_item(name)?.filter(|value| !value.is_none()))
+    };
+    let text = |name: &str| -> PyResult<Option<String>> {
+        part(name)?.map(|value| value.extract()).transpose()
+    };
+    let (hostname, username, password) = (text("hostname")?, text("username")?, text("password")?);
+    let port: Option<u16> = part("port")?.map(|port| port.extract()).transpose()?;
+
+    let mut netloc = String::new();
+    if let Some(username) = username.as_deref().or(url.username.as_deref()) {
+        netloc.push_str(username);
+        if let Some(password) = password.as_deref().or(url.password.as_deref()) {
+            netloc.push(':');
+            netloc.push_str(password);
+        }
+        netloc.push('@');
+    }
+    netloc.push_str(hostname.as_deref().unwrap_or_else(|| kept_host(url)));
+    if let Some(port) = port.or(url.port) {
+        let _ = write!(netloc, ":{port}");
+    }
+    Ok(netloc)
+}
+
+/// The host that `URL.replace` keeps when the changes name no `hostname`.
+fn kept_host(url: &SplitUrl) -> &str {
+    let host = url
+        .netloc
+        .as_deref()
+        .and_then(|netloc| netloc.rsplit_once('@'))
+        .map_or("", |(_, host)| host);
+    host.rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(host, _)| host)
 }
 
 /// Parses a query string, as `urllib.parse.parse_qsl` with `keep_blank_values=True` does.

@@ -12,7 +12,7 @@ use pyo3::class::basic::CompareOp;
 use pyo3::exceptions::PyKeyError;
 
 /// An immutable multidict, containing both file uploads and text input.
-#[pyclass(name = "FormData", module = "fastrapi.datastructures", get_all)]
+#[pyclass(frozen, name = "FormData", module = "fastrapi.datastructures", get_all)]
 pub struct PyFormData {
     /// The key-value pairs in the order of insertion, with duplicates.
     items: Vec<(String, Py<PyAny>)>,
@@ -65,7 +65,7 @@ impl PyFormData {
             self.items
                 .iter()
                 .filter(|(item_key, _)| item_key == key)
-                .map(|(_, value)| value.bind(py).clone()),
+                .map(|(_, value)| value),
         )
     }
 
@@ -147,7 +147,7 @@ impl PyFormData {
         op: CompareOp,
     ) -> PyResult<bool> {
         let eq = match other.cast::<Self>() {
-            Ok(other) => self.sorted_eq(py, &other.borrow())?,
+            Ok(other) => self.sorted_eq(py, other.get())?,
             Err(_) => false,
         };
         Ok(match op {
@@ -157,39 +157,18 @@ impl PyFormData {
         })
     }
 
-    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let uploads: Vec<Py<PyAny>> = self
-            .items
-            .iter()
-            .filter(|(_, value)| Self::is_upload(value.bind(py)))
-            .map(|(_, value)| value.clone())
-            .collect();
-        let locals = py_bridge::get_current_locals(py).ok();
+    fn close(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         py_bridge::future_into_py(py, async move {
-            for upload in uploads {
-                let awaitable = Python::attach(|py| -> PyResult<Option<Py<PyAny>>> {
-                    let value = upload.bind(py);
-                    if value.cast::<PyUploadFile>().is_ok() {
-                        value.call_method0(pyo3::intern!(py, "close"))?;
-                        Ok(None)
-                    } else {
-                        value
-                            .call_method0(pyo3::intern!(py, "close"))
-                            .map(|a| Some(a.unbind()))
-                    }
-                })?;
-                let Some(awaitable) = awaitable else {
-                    continue;
-                };
-                let Some(locals) = &locals else {
-                    continue;
-                };
-                let fut = Python::attach(|py| {
-                    pyo3_async_runtimes::into_future_with_locals(locals, awaitable.bind(py).clone())
-                })?;
-                fut.await?;
-            }
-            Ok(())
+            Python::attach(|py| {
+                slf.get()
+                    .items
+                    .iter()
+                    .map(|(_, value)| value.bind(py))
+                    .filter(|value| Self::is_upload(value))
+                    .try_for_each(|upload| {
+                        upload.call_method0(pyo3::intern!(py, "close")).map(drop)
+                    })
+            })
         })
     }
 }
@@ -199,11 +178,14 @@ impl PyFormData {
     /// starlette compares `sorted(self._list)`. This method sorts by key and value `repr`.
     /// This order is always the same, and it does not raise an error for mixed value types.
     fn sorted_eq(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
-        fn sorted_keys(form: &PyFormData, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
-            let mut reprs: Vec<(String, String)> = form
+        fn sorted_keys<'a>(
+            form: &'a PyFormData,
+            py: Python<'_>,
+        ) -> PyResult<Vec<(&'a str, String)>> {
+            let mut reprs: Vec<(&str, String)> = form
                 .items
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), value.bind(py).repr()?.to_string())))
+                .map(|(key, value)| Ok((key.as_str(), value.bind(py).repr()?.to_string())))
                 .collect::<PyResult<_>>()?;
             reprs.sort();
             Ok(reprs)
@@ -218,9 +200,8 @@ fn append_from(
     value: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
     if let Ok(existing) = value.cast::<PyFormData>() {
-        for (key, item) in &existing.borrow().items {
-            items.push((key.clone(), item.bind(py).clone().unbind()));
-        }
+        let copied = existing.get().items.iter();
+        items.extend(copied.map(|(key, item)| (key.clone(), item.clone())));
         return Ok(());
     }
     if let Ok(mapping) = value.cast::<PyDict>() {
@@ -231,9 +212,8 @@ fn append_from(
     }
     let pairs = value
         .call_method0(pyo3::intern!(py, "multi_items"))
-        .or_else(|_| value.call_method0(pyo3::intern!(py, "items")))
-        .unwrap_or_else(|_| value.clone());
-    for pair in pairs.try_iter()? {
+        .or_else(|_| value.call_method0(pyo3::intern!(py, "items")));
+    for pair in pairs.as_ref().unwrap_or(value).try_iter()? {
         let pair = pair?;
         let key: String = pair.get_item(0)?.extract()?;
         items.push((key, pair.get_item(1)?.unbind()));

@@ -21,7 +21,6 @@ use std::mem::take;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tracing::error;
 
 cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
 
@@ -50,10 +49,9 @@ cached_py_import!(IS_ASYNC_CALLABLE, "starlette._utils", "is_async_callable");
 ///     background_tasks.add_task(write_notification, email, message="some notification")
 ///     return {"message": "Notification sent in the background"}
 /// ```
-#[pyclass(name = "BackgroundTasks", subclass, skip_from_py_object)]
-#[derive(Clone)]
+#[pyclass(frozen, name = "BackgroundTasks", subclass)]
 pub struct PyBackgroundTasks {
-    tasks: Arc<Mutex<Vec<Task>>>,
+    tasks: Mutex<Vec<Task>>,
 }
 
 impl Default for PyBackgroundTasks {
@@ -75,7 +73,7 @@ impl PyBackgroundTasks {
             None => Vec::new(),
         };
         Ok(Self {
-            tasks: Arc::new(Mutex::new(stored)),
+            tasks: Mutex::new(stored),
         })
     }
 
@@ -243,9 +241,9 @@ impl PyBackgroundTasks {
     }
 
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            tasks: Arc::new(Mutex::new(Vec::new())),
+            tasks: Mutex::new(Vec::new()),
         }
     }
 
@@ -285,18 +283,9 @@ pub enum BackgroundJob {
 impl BackgroundJob {
     pub async fn run(self, event_loop: EventLoop) {
         let pending = Python::attach(|py| match self {
-            Self::Tasks(tasks) => match tasks.try_borrow(py) {
-                Ok(tasks) => tasks.execute_all(event_loop),
-                Err(err) => {
-                    error!("Failed to borrow BackgroundTasks: {}", err);
-                    PendingTasks {
-                        event_loop,
-                        tasks: Vec::new(),
-                    }
-                }
-            },
+            Self::Tasks(tasks) => tasks.get().execute_all(event_loop),
             Self::Value(background) => match background.bind(py).cast::<PyBackgroundTasks>() {
-                Ok(tasks) => tasks.borrow().execute_all(event_loop),
+                Ok(tasks) => tasks.get().execute_all(event_loop),
                 Err(_) => PendingTasks {
                     event_loop,
                     tasks: Task::new(background.into_bound(py), Vec::new(), None)

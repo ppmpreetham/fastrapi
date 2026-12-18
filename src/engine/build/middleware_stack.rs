@@ -3,7 +3,6 @@
 //! It also adds the Python, ASGI and decorator middleware.
 
 use fastrapi_runtime::server_state::EventLoop;
-use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Request;
@@ -12,7 +11,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self as axum_middleware, Next};
 use axum::response::{IntoResponse, Response};
 use pyo3::prelude::PyResult;
-use pyo3::types::{PyAnyMethods as _, PyTuple, PyTupleMethods as _};
+use pyo3::types::{PyAnyMethods as _, PyTuple};
 use pyo3::{Bound, Py, PyAny, Python};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -28,30 +27,30 @@ use fastrapi_core::path::{is_url_host, parse_host_header};
 use fastrapi_http::middleware::PyMiddlewareKind;
 use fastrapi_http::middleware::debug::debug_page;
 use fastrapi_http::middleware::{
-    CorsPolicy, DeclaredLayer, GZipMiddleware, MiddlewareContainer, PreparedMiddlewares,
-    PyMiddleware, SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
-    execute_py_middlewares, session,
+    CorsPolicy, DeclaredLayer, GZipMiddleware, MiddlewareContainer, PyMiddleware, PythonLayer,
+    SessionMiddleware, SessionPolicy, TrustedHostMiddleware, asgi, compress, cors,
+    run_python_layer, session,
 };
 use fastrapi_http::request::input::{AsgiCaller, CallerScheme};
 use std::borrow::Cow;
+use std::iter::once;
 use std::time;
 use tower_http::catch_panic::CatchPanicLayer;
 
 pub(super) fn build_stack(
     app: Router,
     blueprint: &AppBlueprint,
-    container: &MiddlewareContainer,
+    container: MiddlewareContainer,
     event_loop: EventLoop,
 ) -> PyResult<Router> {
     let settings = &blueprint.settings;
     let max_body_size = settings.max_body_size.unwrap_or(usize::MAX);
     let threadpool = settings.sync_to_threadpool;
+    let runs_python = has_python_middleware(&container);
     let mut app = apply_declared(app, container, event_loop, max_body_size, threadpool)?;
     if blueprint.debug {
         app = app.layer(axum_middleware::from_fn(debug_page));
-    } else if has_python_middleware(container)
-        && Python::attach(|py| has_server_error_handler(py, event_loop))
-    {
+    } else if runs_python && Python::attach(|py| has_server_error_handler(py, event_loop)) {
         app = app.layer(axum_middleware::from_fn_with_state(
             event_loop,
             handle_server_error,
@@ -72,26 +71,24 @@ fn has_python_middleware(container: &MiddlewareContainer) -> bool {
 
 fn apply_declared(
     mut app: Router,
-    container: &MiddlewareContainer,
+    container: MiddlewareContainer,
     event_loop: EventLoop,
     max_body_size: usize,
     threadpool: bool,
 ) -> PyResult<Router> {
-    for layer in &container.order {
+    for layer in container.order {
         app = match layer {
             DeclaredLayer::Session(config) => session_layer(app, config),
             DeclaredLayer::GZip(config) => gzip_layer(app, config),
             DeclaredLayer::Cors(policy) => cors_layer(app, policy),
             DeclaredLayer::TrustedHost(config) => trusted_host_layer(app, config),
             DeclaredLayer::HttpsRedirect => https_redirect_layer(app),
-            DeclaredLayer::Custom(mw) => {
-                if mw.kind == PyMiddlewareKind::Asgi {
-                    asgi_layer(app, mw, event_loop, max_body_size)?
-                } else {
-                    custom_layer(app, mw.clone(), event_loop, threadpool)
-                }
+            DeclaredLayer::Custom(mw) if mw.kind == PyMiddlewareKind::Asgi => {
+                asgi_layer(app, &mw, event_loop, max_body_size)?
             }
-            DeclaredLayer::Decorator(mw) => decorator_layer(app, mw, event_loop, threadpool),
+            DeclaredLayer::Custom(mw) | DeclaredLayer::Decorator(mw) => {
+                python_layer(app, mw, event_loop, threadpool)
+            }
         };
     }
     Ok(app)
@@ -142,27 +139,19 @@ fn apply_config_layers(mut app: Router, blueprint: &AppBlueprint) -> Router {
     app
 }
 
-fn session_layer(app: Router, config: &SessionMiddleware) -> Router {
-    app.layer(axum_middleware::from_fn_with_state(
-        Arc::new(SessionPolicy::new(config)),
-        session,
-    ))
+fn session_layer(app: Router, config: &'static SessionMiddleware) -> Router {
+    let policy: &'static SessionPolicy = Box::leak(Box::new(SessionPolicy::new(config)));
+    app.layer(axum_middleware::from_fn_with_state(policy, session))
 }
 
-fn gzip_layer(app: Router, config: &GZipMiddleware) -> Router {
-    app.layer(axum_middleware::from_fn_with_state(
-        Arc::new(config.clone()),
-        compress,
-    ))
+fn gzip_layer(app: Router, config: &'static GZipMiddleware) -> Router {
+    app.layer(axum_middleware::from_fn_with_state(config, compress))
 }
 
-fn cors_layer(app: Router, policy: &Arc<CorsPolicy>) -> Router {
+fn cors_layer(app: Router, policy: &'static CorsPolicy) -> Router {
     Router::new()
         .fallback_service(app)
-        .layer(axum_middleware::from_fn_with_state(
-            Arc::clone(policy),
-            cors,
-        ))
+        .layer(axum_middleware::from_fn_with_state(policy, cors))
 }
 
 fn host_matches(allowed: &[String], host: &str) -> bool {
@@ -186,17 +175,13 @@ fn redirect_to(req: &Request, scheme: &str, netloc: &str) -> Response {
     }
 }
 
-fn trusted_host_layer(app: Router, config: &TrustedHostMiddleware) -> Router {
+fn trusted_host_layer(app: Router, config: &'static TrustedHostMiddleware) -> Router {
     if config.allowed_hosts.iter().any(|host| host == "*") {
         return app;
     }
 
-    let allowed: Arc<[String]> = Arc::from(config.allowed_hosts.as_slice());
-    let redirect = config.www_redirect;
-
-    app.layer(axum_middleware::from_fn(move |req: Request, next: Next| {
-        let allowed = allowed.clone();
-        async move {
+    app.layer(axum_middleware::from_fn(
+        move |req: Request, next: Next| async move {
             let authority = req
                 .headers()
                 .get(header::HOST)
@@ -206,12 +191,13 @@ fn trusted_host_layer(app: Router, config: &TrustedHostMiddleware) -> Router {
             let Some((host, _)) = parse_host_header(authority) else {
                 return with_outcome(invalid_host_header(), WebSocketOutcome::Denied);
             };
-            if host_matches(&allowed, host) {
+            if host_matches(&config.allowed_hosts, host) {
                 return next.run(req).await;
             }
 
-            if redirect
-                && allowed
+            if config.www_redirect
+                && config
+                    .allowed_hosts
                     .iter()
                     .any(|pattern| pattern.strip_prefix("www.") == Some(host))
             {
@@ -219,8 +205,8 @@ fn trusted_host_layer(app: Router, config: &TrustedHostMiddleware) -> Router {
                 return redirect_to(&req, scheme, &format!("www.{authority}"));
             }
             with_outcome(invalid_host_header(), WebSocketOutcome::Denied)
-        }
-    }))
+        },
+    ))
 }
 
 fn invalid_host_header() -> Response {
@@ -303,19 +289,16 @@ fn secure_netloc(netloc: &str) -> Cow<'_, str> {
     }
 }
 
-fn decorator_layer(
+fn python_layer(
     app: Router,
-    middleware: &Arc<PyMiddleware>,
+    middleware: PyMiddleware,
     event_loop: EventLoop,
     sync_to_threadpool: bool,
 ) -> Router {
-    let prepared = Arc::new(PreparedMiddlewares::new(
-        std::slice::from_ref(middleware),
-        sync_to_threadpool,
-    ));
+    let layer: &'static PythonLayer =
+        Box::leak(Box::new(PythonLayer::new(middleware, sync_to_threadpool)));
     app.layer(axum_middleware::from_fn(move |req, next| {
-        let prepared = prepared.clone();
-        async move { execute_py_middlewares(prepared, req, next, event_loop).await }
+        run_python_layer(layer, req, next, event_loop)
     }))
 }
 
@@ -328,33 +311,19 @@ fn asgi_layer(
     let instance = Python::attach(|py| -> PyResult<Py<PyAny>> {
         let downstream = Py::new(py, asgi::PyScopeDownstream)?.into_any();
         let cls = mw.func.bind(py);
-        let mut args = vec![downstream.bind(py).clone()];
-        args.extend(mw.init_args.bind(py).iter());
+        let args: Vec<_> = once(downstream.into_bound(py))
+            .chain(mw.init_args.bind(py))
+            .collect();
         let args = PyTuple::new(py, args)?;
         cls.call(args, mw.init_kwargs.as_ref().map(|kwargs| kwargs.bind(py)))
             .map(Bound::unbind)
     })?;
 
     info!("Applying raw ASGI middleware");
-    let instance = Arc::new(instance);
+    let instance: &'static Py<PyAny> = Box::leak(Box::new(instance));
     Ok(app.layer(axum_middleware::from_fn(move |req, next| {
-        let instance = instance.clone();
-        async move { asgi::run_asgi_request(instance, req, next, event_loop, max_body_size).await }
+        asgi::run_asgi_request(instance, req, next, event_loop, max_body_size)
     })))
-}
-
-fn custom_layer(
-    app: Router,
-    mw: Arc<PyMiddleware>,
-    event_loop: EventLoop,
-    sync_to_threadpool: bool,
-) -> Router {
-    let prepared = Arc::new(PreparedMiddlewares::new(&[mw], sync_to_threadpool));
-    app.layer(axum_middleware::from_fn(move |req, next| {
-        let prepared = prepared.clone();
-        let loop_ = event_loop;
-        async move { execute_py_middlewares(prepared, req, next, loop_).await }
-    }))
 }
 
 fn parse_header_name(value: &str) -> Option<HeaderName> {

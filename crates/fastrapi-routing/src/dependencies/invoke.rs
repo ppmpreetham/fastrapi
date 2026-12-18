@@ -46,7 +46,7 @@ impl Resolution {
         self.results.extend(
             node.bindings
                 .iter()
-                .map(|name| (name.clone_ref(py), value.clone_ref(py))),
+                .map(|name| (*name, value.clone_ref(py))),
         );
         self.registry[node.index] = Some(value);
     }
@@ -65,7 +65,7 @@ pub(super) fn dependency_args(
     let mut final_kwargs = CallArgs::new();
     let mut errors = Errors::new(py);
 
-    for (arg_name, injection_type) in &dep.injection_plan {
+    for &(arg_name, ref injection_type) in &dep.injection_plan {
         match injection_type {
             InjectionType::Dependency(target_idx) => {
                 if let Some(cached_val) = &results_registry[*target_idx] {

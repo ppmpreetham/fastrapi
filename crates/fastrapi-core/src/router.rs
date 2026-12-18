@@ -9,7 +9,6 @@ use std::array::from_fn;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::mem::take;
-use std::sync::Arc;
 use strum::IntoEnumIterator;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,8 +60,8 @@ impl PathConvertor {
     }
 }
 
-pub struct RouteTarget<H> {
-    pub handler: Arc<H>,
+pub struct RouteTarget<H: 'static> {
+    pub handler: &'static H,
     pub pattern: Box<str>,
     pub convertors: Box<[(String, PathConvertor)]>,
     pub host: Option<Box<str>>,
@@ -79,7 +78,7 @@ pub struct RouteTarget<H> {
     next: Option<Box<Self>>,
 }
 
-impl<H> std::fmt::Debug for RouteTarget<H> {
+impl<H: 'static> std::fmt::Debug for RouteTarget<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RouteTarget")
             .field("pattern", &self.pattern)
@@ -92,7 +91,7 @@ impl<H> std::fmt::Debug for RouteTarget<H> {
     }
 }
 
-impl<H> RouteTarget<H> {
+impl<H: 'static> RouteTarget<H> {
     /// Adds `target` after the last route in this chain, so the first registered route wins.
     fn push(&mut self, target: Self) {
         let mut slot = &mut self.next;
@@ -107,12 +106,12 @@ impl<H> RouteTarget<H> {
     }
 }
 
-pub enum RouteMatch<'r, 'p, H> {
+pub enum RouteMatch<'r, 'p, H: 'static> {
     Static(&'r RouteTarget<H>),
     Params(&'r RouteTarget<H>, matchit::Params<'r, 'p>),
 }
 
-impl<'r, H> RouteMatch<'r, '_, H> {
+impl<'r, H: 'static> RouteMatch<'r, '_, H> {
     #[must_use]
     pub const fn target(&self) -> &'r RouteTarget<H> {
         match self {
@@ -125,13 +124,13 @@ impl<'r, H> RouteMatch<'r, '_, H> {
     clippy::struct_field_names,
     reason = "Fields categorize routes by type: static_routes, param_routes"
 )]
-pub struct FrozenRouter<H> {
+pub struct FrozenRouter<H: 'static> {
     static_routes: [AHashMap<Box<str>, RouteTarget<H>>; HTTP_METHOD_COUNT],
     param_routes: [Option<matchit::Router<RouteTarget<H>>>; HTTP_METHOD_COUNT],
     has_host_routes: bool,
 }
 
-impl<H> std::fmt::Debug for FrozenRouter<H> {
+impl<H: 'static> std::fmt::Debug for FrozenRouter<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let static_routes: usize = self.static_routes.iter().map(|routes| routes.len()).sum();
         f.debug_struct("FrozenRouter")
@@ -141,7 +140,7 @@ impl<H> std::fmt::Debug for FrozenRouter<H> {
     }
 }
 
-impl<H> FrozenRouter<H> {
+impl<H: 'static> FrozenRouter<H> {
     #[inline]
     #[must_use]
     pub const fn has_host_routes(&self) -> bool {
@@ -188,14 +187,14 @@ impl<H> FrozenRouter<H> {
     }
 }
 
-pub struct FrozenRouterBuilder<H> {
+pub struct FrozenRouterBuilder<H: 'static> {
     static_routes: [AHashMap<Box<str>, RouteTarget<H>>; HTTP_METHOD_COUNT],
     param_entries: [Vec<(String, RouteTarget<H>)>; HTTP_METHOD_COUNT],
     has_host_routes: bool,
     route_count: usize,
 }
 
-impl<H> FrozenRouterBuilder<H> {
+impl<H: 'static> FrozenRouterBuilder<H> {
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -212,7 +211,7 @@ impl<H> FrozenRouterBuilder<H> {
         &mut self,
         method: HttpMethod,
         path: &str,
-        handler: &Arc<H>,
+        handler: &'static H,
         host: Option<&str>,
         allow: u8,
     ) {
@@ -221,7 +220,7 @@ impl<H> FrozenRouterBuilder<H> {
         let order = self.route_count;
         self.route_count += 1;
         let target = |empty_tail| RouteTarget {
-            handler: Arc::clone(handler),
+            handler,
             pattern: normalized.as_ref().into(),
             convertors: convertors.as_slice().into(),
             host: host.map(Into::into),
@@ -235,7 +234,8 @@ impl<H> FrozenRouterBuilder<H> {
         if let Some((head, index)) = without_path_tail(&normalized, &convertors) {
             self.insert(method, head.to_owned(), index > 0, target(Some(index)));
         }
-        self.insert(method, normalized.to_string(), has_params, target(None));
+        let target = target(None);
+        self.insert(method, normalized.into_owned(), has_params, target);
     }
 
     fn insert(
@@ -292,7 +292,7 @@ impl<H> FrozenRouterBuilder<H> {
     }
 }
 
-impl<H> Default for FrozenRouterBuilder<H> {
+impl<H: 'static> Default for FrozenRouterBuilder<H> {
     fn default() -> Self {
         Self::new()
     }

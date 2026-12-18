@@ -2,6 +2,8 @@
 //! gives, and the slot that loads it from the session cookie on first use.
 
 use fastrapi_pyutil::json::json_value_to_py;
+use pyo3::call::PyCallArgs;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use std::iter::once;
@@ -24,17 +26,14 @@ pub struct PySession {
 fn dict_method<'py>(
     slf: &Bound<'py, PySession>,
     name: &str,
-    args: &Bound<'py, PyTuple>,
+    args: impl PyCallArgs<'py>,
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = slf.py();
-    let call_args = PyTuple::new(
-        py,
-        once(slf.as_any().clone()).chain(args).collect::<Vec<_>>(),
-    )?;
     py.get_type::<PyDict>()
         .getattr(name)?
-        .call(call_args, kwargs)
+        .call_method1(intern!(py, "__get__"), (slf,))?
+        .call(args, kwargs)
 }
 
 #[pymethods]
@@ -105,21 +104,18 @@ impl PySession {
     #[pyo3(signature = (key, *default))]
     fn pop<'py>(
         slf: &Bound<'py, Self>,
-        key: &Bound<'py, PyAny>,
+        key: Bound<'py, PyAny>,
         default: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if slf.as_super().contains(key)? {
+        if slf.as_super().contains(&key)? {
             slf.get().mark_modified();
         }
-        let args = PyTuple::new(
-            slf.py(),
-            once(key.clone()).chain(default).collect::<Vec<_>>(),
-        )?;
-        dict_method(slf, "pop", &args, None)
+        let args: Vec<_> = once(key).chain(default).collect();
+        dict_method(slf, "pop", PyTuple::new(slf.py(), args)?, None)
     }
 
     fn popitem<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let item = dict_method(slf, "popitem", &PyTuple::empty(slf.py()), None)?;
+        let item = dict_method(slf, "popitem", (), None)?;
         slf.get().mark_modified();
         Ok(item)
     }
@@ -133,14 +129,7 @@ impl PySession {
         if !slf.as_super().contains(key)? {
             slf.get().mark_modified();
         }
-        let args = PyTuple::new(
-            slf.py(),
-            [
-                key.clone(),
-                default.map_or_else(|| slf.py().None().into_bound(slf.py()), Clone::clone),
-            ],
-        )?;
-        dict_method(slf, "setdefault", &args, None)
+        dict_method(slf, "setdefault", (key, default), None)
     }
 
     #[pyo3(signature = (*args, **kwargs))]
@@ -155,7 +144,7 @@ impl PySession {
 
     fn __ior__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
         slf.get().mark_modified();
-        dict_method(slf, "__ior__", &PyTuple::new(slf.py(), [other])?, None).map(drop)
+        dict_method(slf, "__ior__", (other,), None).map(drop)
     }
 }
 
@@ -185,21 +174,18 @@ impl SessionSlot {
     }
 
     /// The session of the request, which is loaded from the cookie payload on first use.
-    pub fn session<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PySession>> {
+    pub fn session<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PySession>> {
         if let Some(session) = self.session.get() {
-            return Ok(session.bind(py).clone());
+            return Ok(session.bind(py));
         }
         let session = Bound::new(py, PySession::default())?;
+        // the parser writes in its input, and the slot still tells whether there was a cookie.
         if let Some(mut json) = self.initial.clone()
             && let Ok(value) = simd_json::to_owned_value(&mut json)
             && let Ok(decoded) = json_value_to_py(py, &value)?.cast_into::<PyDict>()
         {
             session.as_super().update(decoded.as_mapping())?;
         }
-        Ok(self
-            .session
-            .get_or_init(|| session.unbind())
-            .bind(py)
-            .clone())
+        Ok(self.session.get_or_init(|| session.unbind()).bind(py))
     }
 }

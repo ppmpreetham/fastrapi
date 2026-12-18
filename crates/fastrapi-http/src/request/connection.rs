@@ -48,14 +48,13 @@ pub struct PyClientInfo {
     module = "fastrapi.request",
     skip_from_py_object
 )]
-#[derive(Clone)]
 pub struct PyHTTPConnection {
     pub scope: Py<PyAny>,
     #[pyo3(get, set, name = "_receive")]
     pub receive: Py<PyAny>,
     headers_cache: OnceLock<Py<PyAny>>,
     query_params_cache: OnceLock<Py<PyAny>>,
-    cookies_cache: OnceLock<Py<PyAny>>,
+    cookies_cache: OnceLock<Py<PyDict>>,
     scope_complete: OnceLock<()>,
     server: Option<SocketAddr>,
 }
@@ -82,8 +81,7 @@ impl PyHTTPConnection {
 
     /// The `receive` callable of the connection, or `None` when it has none.
     pub(crate) fn asgi_receive(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let receive = self.receive.bind(py);
-        (!receive.is_none()).then(|| receive.clone().unbind())
+        (!self.receive.is_none(py)).then(|| self.receive.clone())
     }
 
     /// The `receive` callable that the request body comes from, with the declared content length.
@@ -121,16 +119,16 @@ impl PyHTTPConnection {
     pub(crate) fn starlette_request<'py>(
         &self,
         py: Python<'py>,
-        receive: Option<Bound<'py, PyAny>>,
+        receive: Option<&Bound<'py, PyAny>>,
         send: &Py<PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
-        let receive = receive.unwrap_or_else(|| self.receive.bind(py).clone());
+        let receive = receive.unwrap_or_else(|| self.receive.bind(py));
         kwargs.set_item(intern!(py, "receive"), receive)?;
         kwargs.set_item(intern!(py, "send"), send.bind(py))?;
         STARLETTE_REQUEST
             .get(py)?
-            .call((self.scope.clone_ref(py),), Some(&kwargs))
+            .call((&self.scope,), Some(&kwargs))
     }
 
     /// The `Headers` object of the connection, which `build` makes on first use.
@@ -138,16 +136,8 @@ impl PyHTTPConnection {
         &self,
         py: Python<'py>,
         build: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(headers) = self.headers_cache.get() {
-            return Ok(headers.bind(py).clone());
-        }
-        let headers = build()?;
-        Ok(self
-            .headers_cache
-            .get_or_init(|| headers.unbind())
-            .bind(py)
-            .clone())
+    ) -> PyResult<Py<PyAny>> {
+        cached(&self.headers_cache, build).map(|headers| headers.clone_ref(py))
     }
 
     /// The cookies of the connection, which `build` reads on first use.
@@ -155,14 +145,21 @@ impl PyHTTPConnection {
         &self,
         py: Python<'py>,
         build: impl FnOnce() -> PyResult<Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        if let Some(cookies) = self.cookies_cache.get() {
-            return Ok(cookies.bind(py).clone().cast_into()?);
-        }
-        let cookies = build()?;
-        _ = self.cookies_cache.set(cookies.clone().into_any().unbind());
-        Ok(cookies)
+    ) -> PyResult<Py<PyDict>> {
+        cached(&self.cookies_cache, build).map(|cookies| cookies.clone_ref(py))
     }
+}
+
+/// The object in `cell`, which `build` makes on first use.
+fn cached<'a, 'py, T>(
+    cell: &'a OnceLock<Py<T>>,
+    build: impl FnOnce() -> PyResult<Bound<'py, T>>,
+) -> PyResult<&'a Py<T>> {
+    if let Some(object) = cell.get() {
+        return Ok(object);
+    }
+    let object = build()?.unbind();
+    Ok(cell.get_or_init(|| object))
 }
 
 #[pymethods]
@@ -191,13 +188,13 @@ impl PyHTTPConnection {
     }
 
     #[getter(scope)]
-    fn get_scope<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn get_scope<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyAny>> {
         let scope = self.scope.bind(py);
         if self.scope_complete.get().is_none() {
             complete_scope(scope, self.server)?;
             _ = self.scope_complete.set(());
         }
-        Ok(scope.clone())
+        Ok(scope)
     }
 
     #[setter(scope)]
@@ -225,9 +222,9 @@ impl PyHTTPConnection {
             let root_path = scope
                 .get_item(intern!(py, "app_root_path"))
                 .or_else(|_| scope.get_item(intern!(py, "root_path")))
-                .unwrap_or_else(|_| intern!(py, "").clone().into_any());
+                .ok();
             // like Starlette, the base path is the root path with a trailing slash.
-            let root: &str = root_path.extract()?;
+            let root: &str = root_path.as_ref().map_or(Ok(""), PyAnyMethods::extract)?;
             let path = if root.ends_with('/') {
                 Cow::Borrowed(root)
             } else {
@@ -235,7 +232,7 @@ impl PyHTTPConnection {
             };
             _ = base_scope.set_item(intern!(py, "path"), path);
             _ = base_scope.set_item(intern!(py, "query_string"), PyBytes::new(py, b""));
-            _ = base_scope.set_item(intern!(py, "root_path"), root_path);
+            _ = base_scope.set_item(intern!(py, "root_path"), root);
             let url = PyURL::from_scope(&base_scope)?;
             Py::new(py, url).map(Py::into_any)
         } else {
@@ -246,42 +243,25 @@ impl PyHTTPConnection {
 
     #[getter]
     pub fn headers(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let scope = self.scope.bind(py);
-        if let Some(headers) = self.headers_cache.get() {
-            return Ok(headers.clone_ref(py));
-        }
-        if let Ok(headers_cls) = STARLETTE_HEADERS.get(py) {
+        self.cached_headers(py, || {
             let kwargs = PyDict::new(py);
             kwargs.set_item(intern!(py, "scope"), &self.scope)?;
             // like Starlette, a scope without `headers` raises `KeyError`.
-            let headers = headers_cls.call((), Some(&kwargs))?;
-            return Ok(self
-                .headers_cache
-                .get_or_init(|| headers.unbind())
-                .clone_ref(py));
-        }
-        match scope.get_item(intern!(py, "headers")) {
-            Ok(h) => Ok(h.into()),
-            Err(_) => Ok(PyDict::new(py).into()),
-        }
+            STARLETTE_HEADERS.get(py)?.call((), Some(&kwargs))
+        })
     }
 
     #[getter]
     pub fn query_params(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let scope = self.scope.bind(py);
-        if let Some(params) = self.query_params_cache.get() {
-            return Ok(params.clone_ref(py));
-        }
-        if let Ok(qp_cls) = STARLETTE_QUERY_PARAMS.get(py) {
+        let params = cached(&self.query_params_cache, || {
             let query_string = scope
                 .get_item(intern!(py, "query_string"))
                 .unwrap_or_else(|_| PyBytes::new(py, b"").into_any());
-            if let Ok(qp) = qp_cls.call1((query_string,)) {
-                return Ok(self
-                    .query_params_cache
-                    .get_or_init(|| qp.unbind())
-                    .clone_ref(py));
-            }
+            STARLETTE_QUERY_PARAMS.get(py)?.call1((query_string,))
+        });
+        if let Ok(params) = params {
+            return Ok(params.clone_ref(py));
         }
         match scope.get_item(intern!(py, "query_params")) {
             Ok(params) => Ok(params.into()),
@@ -298,24 +278,19 @@ impl PyHTTPConnection {
     }
 
     #[getter]
-    pub fn cookies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let scope = self.scope.bind(py);
-
-        if let Some(cookies) = self.cookies_cache.get() {
-            return Ok(cookies.bind(py).clone().cast_into()?);
+    pub fn cookies(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        if self.cookies_cache.get().is_none()
+            && let Ok(cookies) = self.scope.bind(py).get_item(intern!(py, "cookies"))
+        {
+            return Ok(cookies.cast_into()?.unbind());
         }
-
-        if let Ok(cookies) = scope.get_item(intern!(py, "cookies")) {
-            return Ok(cookies.cast_into()?);
-        }
-
-        let cookie = self
-            .headers(py)?
-            .bind(py)
-            .call_method1(intern!(py, "get"), (intern!(py, "cookie"),))?;
-        let dict = cookie_dict(py, cookie.extract::<Option<&str>>()?)?;
-        _ = self.cookies_cache.set(dict.clone().into_any().unbind());
-        Ok(dict)
+        self.cached_cookies(py, || {
+            let cookie = self
+                .headers(py)?
+                .bind(py)
+                .call_method1(intern!(py, "get"), (intern!(py, "cookie"),))?;
+            cookie_dict(py, cookie.extract::<Option<&str>>()?)
+        })
     }
 
     #[getter]

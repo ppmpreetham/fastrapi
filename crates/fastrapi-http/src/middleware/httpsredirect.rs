@@ -6,8 +6,8 @@ use pyo3::types::PyDict;
 
 use super::{AsgiApp, asgi_middleware};
 
-#[pyclass(frozen, name = "HTTPSRedirectMiddleware", get_all, from_py_object, eq)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[pyclass(frozen, name = "HTTPSRedirectMiddleware", get_all, eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct HTTPSRedirectMiddleware {
     pub app: AsgiApp,
 }
@@ -16,7 +16,7 @@ pub struct HTTPSRedirectMiddleware {
 impl HTTPSRedirectMiddleware {
     #[new]
     #[pyo3(signature = (app=None))]
-    fn new(app: Option<&Bound<'_, PyAny>>) -> Self {
+    fn new(app: Option<Bound<'_, PyAny>>) -> Self {
         Self {
             app: AsgiApp::new(app),
         }

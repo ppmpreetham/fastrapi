@@ -97,6 +97,12 @@ impl PayloadSpec {
         self.refresh_body_rules();
     }
 
+    /// Whether the endpoint or a dependency of the route gets a Python `Request`.
+    #[must_use]
+    pub const fn makes_request(&self) -> bool {
+        self.request_param.is_some() || self.dependency_needs_request
+    }
+
     /// The body that the server read, as the `Request` gets it. FastAPI reads the body itself only for body fields.
     #[must_use]
     pub fn request_body(&self, payload: Option<&BodyPayload>) -> Option<ReadBody> {
@@ -319,9 +325,9 @@ impl RouteHandler {
             request_input.get_all_query_params();
         }
 
-        if let Some(name) = &spec.request_param {
+        if let Some(name) = spec.request_param {
             let request = create_py_request(py, request_input, spec.request_body(payload))?;
-            if let Some(connection) = &spec.connection_param {
+            if let Some(connection) = spec.connection_param {
                 kwargs.set(py, connection, request.bind(py))?;
             }
             kwargs.set(py, name, request)?;
@@ -331,7 +337,7 @@ impl RouteHandler {
         for &index in &spec.request_param_indices {
             let param = &spec.parsed_params[index];
             if let Some(value) = request_param_value(py, param, request_input, &mut errors)? {
-                kwargs.set(py, &param.name_py, value)?;
+                kwargs.set(py, param.name_py, value)?;
             }
         }
 
@@ -364,9 +370,7 @@ impl RouteHandler {
     }
 
     pub const fn assign_execution_mode(&mut self) {
-        self.payload.needs_body = self.payload.reads_body_fields
-            || self.payload.request_param.is_some()
-            || self.payload.dependency_needs_request;
+        self.payload.needs_body = self.payload.reads_body_fields || self.payload.makes_request();
         let payload = &self.payload;
         if payload.response_param.is_some()
             || payload.dependency_needs_response

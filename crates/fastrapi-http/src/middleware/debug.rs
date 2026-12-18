@@ -21,11 +21,11 @@ cached_py_import!(
 /// request accepts `text/html`.
 pub async fn debug_page(request: Request, next: Next) -> Response {
     let html = accepts_html(request.headers());
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     if !html {
         return response;
     }
-    let Some(UnhandledError(err)) = response.extensions().get::<UnhandledError>().cloned() else {
+    let Some(UnhandledError(err)) = response.extensions_mut().remove() else {
         return response;
     };
     Python::attach(|py| match traceback_page(py, &err) {
@@ -44,6 +44,7 @@ pub async fn debug_page(request: Request, next: Next) -> Response {
         }
         Err(page_err) => {
             page_err.print(py);
+            response.extensions_mut().insert(UnhandledError(err));
             response
         }
     })

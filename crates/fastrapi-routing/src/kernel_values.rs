@@ -2,7 +2,7 @@
 //! The kernel modules share these conversions in both directions.
 
 use fastrapi_pyutil::cached_py_import;
-use fastrapi_pyutil::json::cached_key;
+use fastrapi_pyutil::json::set_cached_item;
 use pydantic_core_kernel::{Int, Value};
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -71,8 +71,7 @@ pub(crate) fn value_to_py(py: Python<'_>, value: &Value) -> Option<Py<PyAny>> {
         Value::Object(entries) => {
             let dict = PyDict::new(py);
             for (key, item) in entries {
-                dict.set_item(cached_key(py, key), value_to_py(py, item)?)
-                    .ok()?;
+                set_cached_item(&dict, key, value_to_py(py, item)?).ok()?;
             }
             dict.unbind().into_any()
         }

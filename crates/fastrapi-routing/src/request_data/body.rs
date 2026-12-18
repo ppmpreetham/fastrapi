@@ -146,7 +146,7 @@ fn apply_python_document<'py>(
             object.and_then(|object| object.get_item(name).ok().flatten())
         });
         if let Some(value) = resolve(py, param, value, loc, errors)? {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
         }
     }
     Ok(())
@@ -174,7 +174,7 @@ fn apply_json_body<'py>(
             JsonBody::Absent => resolve(py, param, None, Loc::Source(&param.source), errors)?,
         };
         if let Some(value) = value {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
         }
         return Ok(());
     }
@@ -198,12 +198,12 @@ fn apply_json_body<'py>(
     for param in params {
         let (found, loc) = choose(param, |name| object.and_then(|object| object.get(name)));
         if let Some(converted) = found.and_then(|value| fast_json(py, param, value)) {
-            kwargs.set(py, &param.name_py, converted)?;
+            kwargs.set(py, param.name_py, converted)?;
             continue;
         }
         let raw = found.map(|value| json_value_to_py(py, value)).transpose()?;
         if let Some(value) = resolve(py, param, raw, loc, errors)? {
-            kwargs.set(py, &param.name_py, value)?;
+            kwargs.set(py, param.name_py, value)?;
         }
     }
     Ok(())

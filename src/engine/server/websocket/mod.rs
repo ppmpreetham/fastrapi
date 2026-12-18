@@ -8,7 +8,7 @@ pub(crate) use asgi::AsgiSocket;
 use transport::{NativeSocket, Pumped, SessionIo, SocketPumpError};
 
 use crate::engine::exception_dispatch::find_handler;
-use crate::engine::executor::{build_request_input_from_parts, schedule_python_coroutine};
+use crate::engine::executor::{RequestHead, build_request_input, schedule_python_coroutine};
 use axum::extract::State;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::StatusCode;
@@ -144,8 +144,9 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
     let (decision_tx, mut decision_rx) = oneshot::channel();
 
     let param_ranges = match_path_params(&route, parts.uri.path());
+    let head = RequestHead::new(parts, false);
     let request_input =
-        build_request_input_from_parts(&parts, &param_ranges, &route.param_names, route.event_loop);
+        build_request_input(&head, &param_ranges, &route.param_names, route.event_loop);
 
     let plan = match Python::attach(|py| {
         dependencies::request_plan(
@@ -172,12 +173,12 @@ async fn ws_session(route: Arc<WsRouteState>, request: Request) -> Response {
             py,
             PyClassInitializer::from(connection).add_subclass(PyWebSocket {
                 tx: tx_to_rust,
-                rx: Arc::new(Mutex::new(Some(rx_from_rust))),
-                is_connected: Arc::new(AtomicBool::new(true)),
-                decision: Arc::new(Mutex::new(Some(decision_tx))),
-                handshake_state: Arc::new(AtomicU8::new(0)),
-                connect_delivered: Arc::new(AtomicBool::new(false)),
-                denial: Arc::new(Mutex::new(None)),
+                rx: Mutex::new(Some(rx_from_rust)),
+                is_connected: AtomicBool::new(true),
+                decision: Mutex::new(Some(decision_tx)),
+                handshake_state: AtomicU8::new(0),
+                connect_delivered: AtomicBool::new(false),
+                denial: Mutex::new(None),
             }),
         )
     }) {

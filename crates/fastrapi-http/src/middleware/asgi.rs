@@ -41,7 +41,7 @@ const DOWNSTREAM_KEY: &str = "_fastrapi_downstream";
 pub struct PyDownstreamASGI {
     next: Next,
     head: Parts,
-    locals: py_bridge::TaskLocals,
+    event_loop: EventLoop,
     max_body_size: usize,
 }
 
@@ -60,10 +60,10 @@ pub struct PyScopeDownstream;
     skip_from_py_object
 )]
 pub struct PyAsgiReceive {
-    body: Arc<Mutex<Option<Bytes>>>,
-    finished: watch::Receiver<bool>,
-    /// Closes when the client disconnects, as `pump` then closes its receiving end.
-    responses: Sender<Py<PyAny>>,
+    body: Mutex<Option<Bytes>>,
+    /// the `send` of the same app. Its channel closes when the client disconnects, as `pump`
+    /// then closes its receiving end.
+    send: Py<PyAsgiSend>,
 }
 
 #[pyclass(
@@ -83,12 +83,12 @@ impl PyScopeDownstream {
         &self,
         py: Python<'py>,
         scope: &Bound<'py, PyDict>,
-        receive: &Bound<'py, PyAny>,
-        send: &Bound<'py, PyAny>,
+        receive: Py<PyAny>,
+        send: Py<PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let handle = scope
             .get_item(intern!(py, DOWNSTREAM_KEY))?
-            .and_then(|item| item.cast::<PyDownstreamASGI>().ok().cloned());
+            .and_then(|item| item.cast_into::<PyDownstreamASGI>().ok());
 
         let Some(handle) = handle else {
             return py_bridge::future_into_py(py, async move {
@@ -98,18 +98,17 @@ impl PyScopeDownstream {
             });
         };
 
-        let borrowed = handle.borrow();
-        let mut head = borrowed.head.clone();
+        // the middleware may call the app again, so the handle keeps its request.
+        let handle = handle.get();
+        let mut head = handle.head.clone();
         head.extensions
             .insert(py_bridge::RequestContext::capture(py)?);
         let downstream = PyDownstreamASGI {
-            next: borrowed.next.clone(),
+            next: handle.next.clone(),
             head,
-            locals: borrowed.locals.clone(),
-            max_body_size: borrowed.max_body_size,
+            event_loop: handle.event_loop,
+            max_body_size: handle.max_body_size,
         };
-        let receive = receive.clone().unbind();
-        let send = send.clone().unbind();
 
         py_bridge::future_into_py(py, async move {
             run_downstream(downstream, receive, send).await
@@ -128,33 +127,34 @@ async fn run_downstream(
     let PyDownstreamASGI {
         next,
         head,
-        locals,
+        event_loop,
         max_body_size,
     } = downstream;
+    let locals = event_loop.locals();
 
-    let Some(body) = drain_receive(&locals, &receive, max_body_size).await? else {
-        return send_response(&locals, &send, payload_too_large()).await;
+    let Some(body) = drain_receive(locals, &receive, max_body_size).await? else {
+        return send_response(locals, &send, payload_too_large()).await;
     };
     let req = Request::from_parts(head, Body::from(body));
     let resp = next.run(req).await;
-    send_response(&locals, &send, resp).await
+    send_response(locals, &send, resp).await
 }
 
 #[pymethods]
 impl PyAsgiReceive {
-    fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let body = self.body.clone();
-        let mut finished = self.finished.clone();
-        let responses = self.responses.clone();
+    fn __call__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        let body = slf.get().body.lock().take();
         py_bridge::future_into_py(py, async move {
-            let body = body.lock().take();
             if body.is_none() {
+                let send = slf.get().send.get();
+                let mut finished = send.finished.subscribe();
                 tokio::select! {
                     _ = finished.wait_for(|finished| *finished) => {}
-                    () = responses.closed() => {}
+                    () = send.tx.closed() => {}
                 }
             }
             Python::attach(|py| {
+                drop(slf);
                 let msg = PyDict::new(py);
                 match body {
                     Some(body) => {
@@ -175,24 +175,21 @@ impl PyAsgiReceive {
 #[pymethods]
 impl PyAsgiSend {
     fn __call__<'py>(
-        &self,
+        slf: Py<Self>,
         py: Python<'py>,
-        message: &Bound<'py, PyAny>,
+        message: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let tx = self.tx.clone();
-        let completes = matches!(
-            parse_response_message(py, message),
-            ResponseMessage::Body(_, false)
-        );
-        let finished = self.finished.clone();
-        let message = message.clone().unbind();
+        let completes = ends_response(&message);
+        let message = message.unbind();
         py_bridge::future_into_py(py, async move {
             // Like uvicorn's `ClientDisconnected`, an `OSError` that Starlette turns into `ClientDisconnect`.
-            tx.send(message)
+            let this = slf.get();
+            this.tx
+                .send(message)
                 .await
                 .map_err(|_| PyOSError::new_err("the client disconnected"))?;
             if completes {
-                finished.send_replace(true);
+                this.finished.send_replace(true);
             }
             Ok(())
         })
@@ -201,13 +198,13 @@ impl PyAsgiSend {
 
 /// A parsed `http.response.*` message that the middleware sent.
 enum ResponseMessage {
-    Start(u16, Vec<(Bytes, Bytes)>),
-    Body(Bytes, bool),
+    Start(Head),
+    Body(Bytes),
     Other,
 }
 
 pub async fn run_asgi_request(
-    instance: Arc<Py<PyAny>>,
+    instance: &'static Py<PyAny>,
     req: Request,
     next: Next,
     event_loop: EventLoop,
@@ -222,7 +219,7 @@ pub async fn run_asgi_request(
 }
 
 async fn run_asgi_app(
-    instance: Arc<Py<PyAny>>,
+    instance: &'static Py<PyAny>,
     req: Request,
     next: Next,
     event_loop: EventLoop,
@@ -233,21 +230,20 @@ async fn run_asgi_app(
         return payload_too_large();
     };
     let scope = Python::attach(|py| -> PyResult<_> {
-        let locals = py_bridge::TaskLocals::new(event_loop.bind(py).clone());
         let scope = request_scope(py, &parts, event_loop)?;
         let handle = Py::new(
             py,
             PyDownstreamASGI {
                 next,
                 head: parts,
-                locals,
+                event_loop,
                 max_body_size,
             },
         )?;
         scope.set_item(intern!(py, DOWNSTREAM_KEY), handle)?;
         Ok(scope.unbind())
     });
-    drive_asgi(&instance, scope, body_bytes, event_loop)
+    drive_asgi(instance, scope, body_bytes, event_loop)
         .await
         .unwrap_or_else(|err| server_error(&err, event_loop))
 }
@@ -260,7 +256,7 @@ pub async fn mounted_asgi(
     max_body_size: usize,
 ) -> Response {
     let (mut parts, body) = req.into_parts();
-    if let Some(OriginalUri(uri)) = parts.extensions.get::<OriginalUri>().cloned() {
+    if let Some(OriginalUri(uri)) = parts.extensions.remove() {
         parts.uri = uri;
     }
     let Ok(body_bytes) = to_bytes(body, max_body_size).await else {
@@ -308,31 +304,24 @@ async fn drive_asgi(
     event_loop: EventLoop,
 ) -> PyResult<Response> {
     let (send_tx, send_rx) = channel::<Py<PyAny>>(16);
-    let (finished_tx, finished_rx) = watch::channel(false);
+    let (finished, _) = watch::channel(false);
 
     let outcome = Python::attach(|py| -> PyResult<_> {
         let scope = scope?;
-        let receive = Py::new(
+        let send = PyAsgiSend {
+            tx: send_tx,
+            finished,
+        };
+        let receive = Bound::new(
             py,
             PyAsgiReceive {
-                body: Arc::new(Mutex::new(Some(body_bytes))),
-                finished: finished_rx,
-                responses: send_tx.clone(),
+                body: Mutex::new(Some(body_bytes)),
+                send: Py::new(py, send)?,
             },
-        )?
-        .into_any();
-        let send = Py::new(
-            py,
-            PyAsgiSend {
-                tx: send_tx,
-                finished: finished_tx,
-            },
-        )?
-        .into_any();
-
+        )?;
         let coro = instance
             .bind(py)
-            .call1((scope.bind(py), receive.bind(py), send.bind(py)))?;
+            .call1((scope, &receive, &receive.get().send))?;
         py_bridge::schedule_task(py, event_loop, coro)
     });
 
@@ -348,7 +337,7 @@ async fn drive_asgi(
     Ok(build_response(status, headers, Body::from_stream(body)))
 }
 
-type Head = (u16, Vec<(Bytes, Bytes)>);
+type Head = (u16, Vec<(Vec<u8>, Vec<u8>)>);
 type BodyChunk = Result<Bytes, std::io::Error>;
 
 async fn pump(
@@ -393,23 +382,33 @@ async fn forward(
     msg: Py<PyAny>,
 ) -> bool {
     match Python::attach(|py| parse_response_message(py, msg.bind(py))) {
-        ResponseMessage::Start(status, headers) => head
+        ResponseMessage::Start(start) => head
             .take()
-            .is_none_or(|head_tx| head_tx.send(Ok((status, headers))).is_ok()),
-        ResponseMessage::Body(chunk, _) if !chunk.is_empty() => {
-            body_tx.send(Ok(chunk)).await.is_ok()
-        }
+            .is_none_or(|head_tx| head_tx.send(Ok(start)).is_ok()),
+        ResponseMessage::Body(chunk) if !chunk.is_empty() => body_tx.send(Ok(chunk)).await.is_ok(),
         _ => true,
     }
 }
 
+/// The text of the `type` value of an ASGI message, empty when it is not a string.
+fn message_type<'a>(kind: Option<&'a Bound<'_, PyAny>>) -> &'a str {
+    kind.and_then(|kind| kind.extract().ok())
+        .unwrap_or_default()
+}
+
+/// Whether `message` is the last body message of a response.
+fn ends_response(message: &Bound<'_, PyAny>) -> bool {
+    let py = message.py();
+    let kind = message.get_item(intern!(py, "type")).ok();
+    message_type(kind.as_ref()) == "http.response.body"
+        && !message
+            .get_item(intern!(py, "more_body"))
+            .is_ok_and(|more| more.is_truthy().unwrap_or(false))
+}
+
 fn parse_response_message(py: Python<'_>, msg: &Bound<'_, PyAny>) -> ResponseMessage {
-    let kind = msg
-        .get_item(intern!(py, "type"))
-        .ok()
-        .and_then(|value| value.extract::<String>().ok())
-        .unwrap_or_default();
-    match kind.as_str() {
+    let kind = msg.get_item(intern!(py, "type")).ok();
+    match message_type(kind.as_ref()) {
         "http.response.start" => {
             let status = msg
                 .get_item(intern!(py, "status"))
@@ -420,34 +419,23 @@ fn parse_response_message(py: Python<'_>, msg: &Bound<'_, PyAny>) -> ResponseMes
                 .get_item(intern!(py, "headers"))
                 .ok()
                 .and_then(|value| value.extract::<Vec<(Vec<u8>, Vec<u8>)>>().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, value)| (Bytes::from(name), Bytes::from(value)))
-                .collect();
-            ResponseMessage::Start(status, headers)
+                .unwrap_or_default();
+            ResponseMessage::Start((status, headers))
         }
-        "http.response.body" => {
-            let body = msg
-                .get_item(intern!(py, "body"))
+        "http.response.body" => ResponseMessage::Body(
+            msg.get_item(intern!(py, "body"))
                 .ok()
                 .and_then(|raw| python_bytes(py, &raw))
-                .unwrap_or_default();
-            let more_body = msg
-                .get_item(intern!(py, "more_body"))
-                .is_ok_and(|more| more.is_truthy().unwrap_or(false));
-            ResponseMessage::Body(body, more_body)
-        }
+                .unwrap_or_default(),
+        ),
         _ => ResponseMessage::Other,
     }
 }
 
-fn build_response(status: u16, headers: Vec<(Bytes, Bytes)>, body: Body) -> Response {
+fn build_response(status: u16, headers: Vec<(Vec<u8>, Vec<u8>)>, body: Body) -> Response {
     let mut header_map = HeaderMap::new();
     for (name, value) in headers {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::try_from(name.as_ref()),
-            HeaderValue::try_from(value.as_ref()),
-        ) {
+        if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) {
             header_map.append(name, value);
         } else {
             error!("the ASGI app sent an invalid response header");

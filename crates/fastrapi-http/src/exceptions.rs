@@ -8,6 +8,7 @@ use crate::status::body_allowed;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use fastrapi_pyutil::body::bytes_body;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::imports::{python_source_module, register_module};
 use fastrapi_pyutil::json::{plain_json_response_with_status, py_json_response_with_status};
@@ -18,7 +19,7 @@ use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyUserWarning};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyCFunction, PyDict, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyCFunction, PyDict, PyModule, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
 const HANDLERS_SOURCE: &str = include_str!("py/exception_handlers.py");
@@ -120,6 +121,7 @@ impl PyFastAPIDeprecationWarning {
 }
 
 #[pyclass(
+    frozen,
     extends = PyException,
     subclass,
     name = "ValidationException",
@@ -209,19 +211,18 @@ impl PyValidationException {
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
         let py = slf.py();
         let kwargs = PyDict::new(py);
-        kwargs.set_item(intern!(py, "endpoint_ctx"), &slf.borrow().endpoint_ctx)?;
+        kwargs.set_item(intern!(py, "endpoint_ctx"), &slf.get().endpoint_ctx)?;
         if slf.hasattr(intern!(py, "body"))? {
             kwargs.set_item(intern!(py, "body"), slf.getattr(intern!(py, "body"))?)?;
         }
-        let errors = slf.borrow().errors.clone_ref(py);
         let rebuild = PARTIAL
             .get(py)?
-            .call((slf.get_type(), errors), Some(&kwargs))?;
+            .call((slf.get_type(), &slf.get().errors), Some(&kwargs))?;
         Ok((rebuild, PyTuple::empty(py)))
     }
 
-    fn errors(&self, py: Python<'_>) -> Py<PyAny> {
-        self.errors.clone_ref(py)
+    const fn errors(&self) -> &Py<PyAny> {
+        &self.errors
     }
 
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
@@ -237,7 +238,8 @@ impl PyValidationException {
             message.push('\n');
         }
         message.push_str(&self.endpoint_context(py)?);
-        Ok(message.trim_end().to_owned())
+        message.truncate(message.trim_end().len());
+        Ok(message)
     }
 }
 
@@ -322,7 +324,7 @@ struct RustMethod {
 #[pymethods]
 impl RustMethod {
     fn __get__<'py>(
-        slf: &Bound<'py, Self>,
+        slf: Bound<'py, Self>,
         instance: Option<&Bound<'py, PyAny>>,
         _owner: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -331,7 +333,7 @@ impl RustMethod {
             Some(instance) => METHOD_TYPE
                 .get(py)?
                 .call1((slf.get().function.bind(py), instance)),
-            None => Ok(slf.clone().into_any()),
+            None => Ok(slf.into_any()),
         }
     }
 
@@ -530,19 +532,22 @@ pub fn exception_handlers_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule
         .map(|module| module.bind(py))
 }
 
-fn default_handlers(py: Python<'_>) -> PyResult<[(Bound<'_, PyAny>, Bound<'_, PyAny>); 3]> {
+/// FastAPI's default exception handlers, each with the exception class that it handles.
+type DefaultHandlers<'py> = [(&'py Bound<'py, PyAny>, Bound<'py, PyAny>); 3];
+
+fn default_handlers(py: Python<'_>) -> PyResult<DefaultHandlers<'_>> {
     let module = exception_handlers_module(py)?;
     Ok([
         (
-            STARLETTE_HTTP_EXCEPTION.get(py)?.clone(),
+            STARLETTE_HTTP_EXCEPTION.get(py)?,
             module.getattr(intern!(py, "http_exception_handler"))?,
         ),
         (
-            request_validation_error_type(py).clone().into_any(),
+            request_validation_error_type(py).as_any(),
             module.getattr(intern!(py, "request_validation_exception_handler"))?,
         ),
         (
-            websocket_validation_error_type(py).clone().into_any(),
+            websocket_validation_error_type(py).as_any(),
             module.getattr(intern!(
                 py,
                 "websocket_request_validation_exception_handler"
@@ -711,7 +716,7 @@ fn unusual_status_response(value: &Bound<'_, PyAny>, code: u16) -> Option<Respon
 #[cold]
 fn dumped_json_response(status: StatusCode, content: &Bound<'_, PyAny>) -> Option<Response> {
     let rendered = render(content.py(), content, "JSONResponse", "utf-8").ok()?;
-    let body = rendered.cast::<PyBytes>().ok()?.as_bytes().to_vec();
+    let body = bytes_body(rendered.cast().ok()?);
     Some(
         (
             status,
@@ -741,10 +746,8 @@ pub fn validation_error_response(value: &Bound<'_, PyAny>) -> Option<Response> {
 #[pyclass(
     extends = PyException,
     name = "WebSocketDisconnect",
-    get_all,
-    from_py_object
+    get_all
 )]
-#[derive(Clone)]
 pub struct PyWebSocketDisconnect {
     pub code: u16,
     pub reason: String,

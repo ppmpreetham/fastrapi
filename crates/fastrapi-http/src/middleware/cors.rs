@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 use regex::Regex;
 use smart_default::SmartDefault;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::mem::take;
 
 const ALL_METHODS: [&str; 8] = [
     "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
@@ -38,8 +38,8 @@ fn default_methods() -> Vec<String> {
     vec!["GET".into()]
 }
 
-#[pyclass(frozen, name = "CORSMiddleware", get_all, from_py_object, eq)]
-#[derive(SmartDefault, Clone, Debug, PartialEq, Eq)]
+#[pyclass(frozen, name = "CORSMiddleware", get_all, eq)]
+#[derive(SmartDefault, Debug, PartialEq, Eq)]
 pub struct CORSMiddleware {
     pub app: AsgiApp,
     pub allow_origins: Vec<String>,
@@ -72,7 +72,7 @@ impl CORSMiddleware {
         text_signature = "(app=None, allow_origins=(), allow_methods=('GET',), allow_headers=(), allow_credentials=False, allow_origin_regex=None, allow_private_network=False, expose_headers=(), max_age=600)"
     )]
     fn new(
-        app: Option<&Bound<'_, PyAny>>,
+        app: Option<Bound<'_, PyAny>>,
         allow_origins: Vec<String>,
         allow_methods: Vec<String>,
         allow_headers: Vec<String>,
@@ -117,14 +117,12 @@ asgi_middleware!(
     reason = "each flag is one independent option of the CORS policy"
 )]
 pub struct CorsPolicy {
-    origins: Box<[String]>,
+    config: &'static CORSMiddleware,
     origin_regex: Option<Regex>,
-    methods: Box<[String]>,
     headers: Box<[String]>,
     allow_all_origins: bool,
+    allow_all_methods: bool,
     allow_all_headers: bool,
-    allow_credentials: bool,
-    allow_private_network: bool,
     explicit_preflight_origin: bool,
     simple: HeaderMap,
     preflight: HeaderMap,
@@ -136,12 +134,13 @@ fn header_value(value: &str) -> PyResult<HeaderValue> {
 }
 
 impl CorsPolicy {
-    pub fn new(config: &CORSMiddleware) -> PyResult<Self> {
+    pub(super) fn new(config: &'static CORSMiddleware) -> PyResult<Self> {
         let wildcard = |values: &[String]| values.iter().any(|value| value == "*");
-        let methods: Box<[String]> = if wildcard(&config.allow_methods) {
-            ALL_METHODS.map(str::to_owned).into()
+        let allow_all_methods = wildcard(&config.allow_methods);
+        let methods = if allow_all_methods {
+            ALL_METHODS.join(", ")
         } else {
-            config.allow_methods.clone().into()
+            config.allow_methods.join(", ")
         };
         let allow_all_origins = wildcard(&config.allow_origins);
         let allow_all_headers = wildcard(&config.allow_headers);
@@ -156,14 +155,16 @@ impl CorsPolicy {
             .into_iter()
             .chain(config.allow_headers.iter().map(String::as_str))
             .collect();
-        let credentials = HeaderValue::from_static("true");
 
         let mut simple = HeaderMap::new();
         if allow_all_origins {
             simple.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         }
         if config.allow_credentials {
-            simple.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, credentials.clone());
+            simple.insert(
+                ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
         }
         if !config.expose_headers.is_empty() {
             simple.insert(
@@ -177,31 +178,29 @@ impl CorsPolicy {
         if !explicit_preflight_origin {
             preflight.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         }
-        preflight.insert(
-            ACCESS_CONTROL_ALLOW_METHODS,
-            header_value(&methods.join(", "))?,
-        );
+        preflight.insert(ACCESS_CONTROL_ALLOW_METHODS, header_value(&methods)?);
         preflight.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from(config.max_age));
         if !allow_all_headers {
             let joined = headers.iter().copied().collect::<Vec<_>>().join(", ");
             preflight.insert(ACCESS_CONTROL_ALLOW_HEADERS, header_value(&joined)?);
         }
         if config.allow_credentials {
-            preflight.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, credentials);
+            preflight.insert(
+                ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
         }
 
         Ok(Self {
-            origins: config.allow_origins.clone().into(),
+            config,
             origin_regex,
-            methods,
             headers: headers
                 .iter()
                 .map(|header| header.to_ascii_lowercase())
                 .collect(),
             allow_all_origins,
+            allow_all_methods,
             allow_all_headers,
-            allow_credentials: config.allow_credentials,
-            allow_private_network: config.allow_private_network,
             explicit_preflight_origin,
             simple,
             preflight,
@@ -214,8 +213,22 @@ impl CorsPolicy {
                 self.origin_regex
                     .as_ref()
                     .is_some_and(|regex| regex.is_match(origin))
-                    || self.origins.iter().any(|allowed| allowed == origin)
+                    || self
+                        .config
+                        .allow_origins
+                        .iter()
+                        .any(|allowed| allowed == origin)
             })
+    }
+
+    fn allows_method(&self, requested: &HeaderValue) -> bool {
+        if self.allow_all_methods {
+            return ALL_METHODS.iter().any(|allowed| requested == allowed);
+        }
+        self.config
+            .allow_methods
+            .iter()
+            .any(|allowed| requested == allowed)
     }
 
     fn allows_headers(&self, requested: &HeaderValue) -> bool {
@@ -228,31 +241,29 @@ impl CorsPolicy {
         })
     }
 
-    fn preflight(&self, request: &HeaderMap, origin: &HeaderValue) -> Response {
+    fn preflight(&self, mut request: HeaderMap, origin: HeaderValue) -> Response {
         let mut headers = self.preflight.clone();
         let mut failures = Vec::new();
-        if !self.is_allowed_origin(origin) {
+        if !self.is_allowed_origin(&origin) {
             failures.push("origin");
         } else if self.explicit_preflight_origin {
-            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         }
-        let method = request.get(ACCESS_CONTROL_REQUEST_METHOD);
-        if !method.is_some_and(|method| {
-            self.methods
-                .iter()
-                .any(|allowed| allowed.as_bytes() == method.as_bytes())
-        }) {
+        if !request
+            .get(ACCESS_CONTROL_REQUEST_METHOD)
+            .is_some_and(|method| self.allows_method(method))
+        {
             failures.push("method");
         }
-        match request.get(ACCESS_CONTROL_REQUEST_HEADERS) {
+        match request.remove(ACCESS_CONTROL_REQUEST_HEADERS) {
             Some(requested) if self.allow_all_headers => {
-                headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, requested.clone());
+                headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, requested);
             }
-            Some(requested) if !self.allows_headers(requested) => failures.push("headers"),
+            Some(requested) if !self.allows_headers(&requested) => failures.push("headers"),
             _ => {}
         }
         if request.contains_key(REQUEST_PRIVATE_NETWORK) {
-            if self.allow_private_network {
+            if self.config.allow_private_network {
                 headers.insert(ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
             } else {
                 failures.push("private-network");
@@ -270,35 +281,42 @@ impl CorsPolicy {
         }
     }
 
-    fn simple(&self, headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
+    fn simple(&self, headers: &mut HeaderMap, origin: Option<HeaderValue>) {
         if let Some(origin) = origin {
             for (name, value) in &self.simple {
                 headers.insert(name, value.clone());
             }
-            if self.allow_all_origins && self.allow_credentials
-                || !self.allow_all_origins && self.is_allowed_origin(origin)
+            if self.allow_all_origins && self.config.allow_credentials
+                || !self.allow_all_origins && self.is_allowed_origin(&origin)
             {
-                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
             }
         }
         add_vary(headers, "Origin");
     }
 }
 
-pub async fn cors(State(policy): State<Arc<CorsPolicy>>, request: Request, next: Next) -> Response {
+pub async fn cors(
+    State(policy): State<&'static CorsPolicy>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let origin = request.headers().get(ORIGIN).cloned();
-    if let Some(origin) = &origin
-        && request.method() == Method::OPTIONS
-        && request
-            .headers()
-            .contains_key(ACCESS_CONTROL_REQUEST_METHOD)
-    {
-        return policy.preflight(request.headers(), origin);
-    }
+    let origin = match origin {
+        Some(origin)
+            if request.method() == Method::OPTIONS
+                && request
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_REQUEST_METHOD) =>
+        {
+            return policy.preflight(take(request.headers_mut()), origin);
+        }
+        origin => origin,
+    };
     let mut response = next.run(request).await;
     // starlette's server error response comes from outside the CORS middleware, without its headers.
     if response.extensions().get::<UnhandledError>().is_none() {
-        policy.simple(response.headers_mut(), origin.as_ref());
+        policy.simple(response.headers_mut(), origin);
     }
     response
 }

@@ -10,7 +10,6 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::Arc;
 
 pub mod asgi;
 pub mod call_next;
@@ -27,25 +26,22 @@ pub use call_next::PyDownstreamResponse;
 pub use cors::{CORSMiddleware, CorsPolicy, cors};
 pub use gzip::{GZipMiddleware, compress};
 pub use httpsredirect::{HTTPSRedirectMiddleware, parse_https_redirect_params};
-pub use python::{PreparedMiddlewares, PyLazyHeaders, execute_py_middlewares};
+pub use python::{PyLazyHeaders, PythonLayer, run_python_layer};
 pub use registry::{DeclaredLayer, MiddlewareContainer, PyMiddleware, PyMiddlewareKind};
 pub use session::{SessionMiddleware, SessionPolicy, session};
 pub use trustedhost::TrustedHostMiddleware;
 
-#[derive(Clone)]
 pub struct AsgiApp {
     app: Option<Py<PyAny>>,
-    delegate: Arc<PyOnceLock<Py<PyAny>>>,
+    delegate: PyOnceLock<Py<PyAny>>,
 }
 
 impl AsgiApp {
     #[must_use]
-    pub fn new(app: Option<&Bound<'_, PyAny>>) -> Self {
+    pub fn new(app: Option<Bound<'_, PyAny>>) -> Self {
         Self {
-            app: app
-                .filter(|app| !app.is_none())
-                .map(|app| app.clone().unbind()),
-            delegate: Arc::new(PyOnceLock::new()),
+            app: app.filter(|app| !app.is_none()).map(Bound::unbind),
+            delegate: PyOnceLock::new(),
         }
     }
 
@@ -100,10 +96,7 @@ impl<'py> IntoPyObject<'py> for &AsgiApp {
     type Error = Infallible;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        Ok(self
-            .app
-            .as_ref()
-            .map_or_else(|| py.None().into_bound(py), |app| app.bind(py).clone()))
+        self.app.as_ref().into_pyobject(py)
     }
 }
 

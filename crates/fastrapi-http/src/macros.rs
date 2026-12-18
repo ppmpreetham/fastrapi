@@ -6,24 +6,21 @@
 macro_rules! define_response_class {
     (@struct [$($pyclass:tt)*] $(#[$meta:meta])* $struct_name:ident, $py_name:literal) => {
         $(#[$meta])*
-        #[pyo3::prelude::pyclass(name = $py_name, module = "fastrapi.responses", $($pyclass)* subclass, from_py_object)]
-        #[derive(Clone)]
+        #[pyo3::prelude::pyclass(name = $py_name, module = "fastrapi.responses", $($pyclass)* subclass)]
         pub struct $struct_name {
             #[pyo3(get, set)]
             pub content: pyo3::Py<pyo3::PyAny>,
             #[pyo3(get, set)]
             pub status_code: u16,
             pub headers: Option<pyo3::prelude::Py<pyo3::types::PyDict>>,
-            #[pyo3(get, set)]
-            pub media_type: Option<String>,
+            pub media_type: Option<std::borrow::Cow<'static, str>>,
             #[pyo3(get, set)]
             pub background: Option<pyo3::prelude::Py<pyo3::prelude::PyAny>>,
             #[pyo3(get, set)]
             pub raw_headers: pyo3::Py<pyo3::types::PyList>,
             #[pyo3(get, set)]
             pub body: pyo3::Py<pyo3::PyAny>,
-            #[pyo3(get, set)]
-            pub charset: String,
+            pub charset: std::borrow::Cow<'static, str>,
         }
 
         impl $struct_name {
@@ -126,6 +123,22 @@ macro_rules! response_api_methods {
         #[pyo3::pymethods]
         impl $struct_name {
             #[getter]
+            fn media_type(&self) -> Option<&str> {
+                self.media_type.as_deref()
+            }
+            #[setter]
+            fn set_media_type(&mut self, media_type: Option<String>) {
+                self.media_type = media_type.map(std::borrow::Cow::Owned);
+            }
+            #[getter]
+            fn charset(&self) -> &str {
+                &self.charset
+            }
+            #[setter]
+            fn set_charset(&mut self, charset: String) {
+                self.charset = std::borrow::Cow::Owned(charset);
+            }
+            #[getter]
             fn headers<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
                 $crate::render::headers(py, &self.raw_headers)
             }
@@ -138,17 +151,17 @@ macro_rules! response_api_methods {
                 Ok(())
             }
             #[pyo3(
-                signature = (key, value=$crate::render::CookieValue::default(), max_age=None, expires=None, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+                signature = (key, value=$crate::render::CookieValue::default(), max_age=None, expires=None, path=Some("/"), domain=None, secure=false, httponly=false, samesite=Some("lax"), partitioned=false),
                 text_signature = "($self, key, value='', max_age=None, expires=None, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
             )]
-            fn set_cookie(&self, py: pyo3::Python<'_>, key: &str, value: $crate::render::CookieValue, max_age: Option<i64>, expires: Option<&pyo3::Bound<'_, pyo3::PyAny>>, path: Option<String>, domain: Option<String>, secure: bool, httponly: bool, samesite: Option<String>, partitioned: bool) -> pyo3::PyResult<()> {
+            fn set_cookie(&self, py: pyo3::Python<'_>, key: &str, value: $crate::render::CookieValue, max_age: Option<i64>, expires: Option<&pyo3::Bound<'_, pyo3::PyAny>>, path: Option<&str>, domain: Option<&str>, secure: bool, httponly: bool, samesite: Option<&str>, partitioned: bool) -> pyo3::PyResult<()> {
                 $crate::render::set_cookie(py, &self.raw_headers, key, value, max_age, expires, path, domain, secure, httponly, samesite, partitioned)
             }
             #[pyo3(
-                signature = (key, path=Some("/".to_owned()), domain=None, secure=false, httponly=false, samesite=Some("lax".to_owned()), partitioned=false),
+                signature = (key, path=Some("/"), domain=None, secure=false, httponly=false, samesite=Some("lax"), partitioned=false),
                 text_signature = "($self, key, path='/', domain=None, secure=False, httponly=False, samesite='lax', partitioned=False)"
             )]
-            fn delete_cookie(&self, py: pyo3::Python<'_>, key: &str, path: Option<String>, domain: Option<String>, secure: bool, httponly: bool, samesite: Option<String>, partitioned: bool) -> pyo3::PyResult<()> {
+            fn delete_cookie(&self, py: pyo3::Python<'_>, key: &str, path: Option<&str>, domain: Option<&str>, secure: bool, httponly: bool, samesite: Option<&str>, partitioned: bool) -> pyo3::PyResult<()> {
                 let expires = pyo3::types::PyInt::new(py, 0);
                 $crate::render::set_cookie(py, &self.raw_headers, key, $crate::render::CookieValue::default(), Some(0), Some(expires.as_any()), path, domain, secure, httponly, samesite, partitioned)
             }

@@ -6,7 +6,7 @@ mod inputs;
 mod managed;
 mod operation;
 
-pub(crate) use inputs::build_request_input_from_parts;
+pub(crate) use inputs::{RequestHead, build_request_input};
 use inputs::{
     dependency_request_input, inject_dependencies, kwargs_or_pending, prepare_kwargs_and_payload,
     request_object,
@@ -18,7 +18,6 @@ use super::handler_errors::{
 };
 use super::pending_validation::{PendingValidation, dependency_failure};
 use axum::http::StatusCode;
-use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use fastrapi_core::body::BodyPayload;
 use fastrapi_core::params::PathParamRange;
@@ -324,17 +323,12 @@ fn into_asyncio_future(
 async fn core_sync_no_args(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Option<Parts>,
+    head: Option<RequestHead>,
     sync_to_threadpool: bool,
 ) -> Response {
     let run = move |py: Python<'_>| {
-        let input = request_parts.as_ref().map(|parts| {
-            build_request_input_from_parts(
-                parts,
-                &[],
-                &handler.payload.path_param_names,
-                event_loop,
-            )
+        let input = head.as_ref().map(|head| {
+            build_request_input(head, &[], &handler.payload.path_param_names, event_loop)
         });
         call_handler_and_convert(py, handler, None, input.as_ref(), event_loop)
             .unwrap_or_else(|err| error_response(py, &err, input.as_ref(), event_loop))
@@ -354,19 +348,14 @@ async fn core_sync_no_args(
 async fn core_async_no_args(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Option<Parts>,
+    head: Option<RequestHead>,
     param_ranges: Option<SmallVec<[PathParamRange; 4]>>,
 ) -> Response {
-    let request_input = request_parts
+    let request_input = head
         .as_ref()
         .zip(param_ranges.as_ref())
-        .map(|(parts, ranges)| {
-            build_request_input_from_parts(
-                parts,
-                ranges,
-                &handler.payload.path_param_names,
-                event_loop,
-            )
+        .map(|(head, ranges)| {
+            build_request_input(head, ranges, &handler.payload.path_param_names, event_loop)
         });
     let future_res = Python::attach(|py| -> Result<_, Response> {
         let coroutine = handler
@@ -453,7 +442,7 @@ fn overrides_active(py: Python<'_>, handler: &RouteHandler) -> bool {
 async fn core_sync<const NEEDS_REQ: bool>(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Parts,
+    head: RequestHead,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
     sync_to_threadpool: bool,
@@ -466,7 +455,7 @@ async fn core_sync<const NEEDS_REQ: bool>(
                     py,
                     event_loop,
                     handler,
-                    &request_parts,
+                    &head,
                     &param_ranges,
                     payload.as_ref(),
                 )
@@ -478,7 +467,7 @@ async fn core_sync<const NEEDS_REQ: bool>(
                 Box::pin(run_managed_handler(
                     event_loop,
                     handler,
-                    request_parts,
+                    head,
                     param_ranges,
                     payload,
                     false,
@@ -490,13 +479,13 @@ async fn core_sync<const NEEDS_REQ: bool>(
 
     let handled = blocking::run_python(move |py| {
         if overrides_active(py, handler) {
-            return Err((request_parts, param_ranges, payload));
+            return Err((head, param_ranges, payload));
         }
         Ok(run_sync_route::<NEEDS_REQ>(
             py,
             event_loop,
             handler,
-            &request_parts,
+            &head,
             &param_ranges,
             payload.as_ref(),
         ))
@@ -504,11 +493,11 @@ async fn core_sync<const NEEDS_REQ: bool>(
     .await;
     match handled {
         Ok(Ok(response)) => response,
-        Ok(Err((request_parts, param_ranges, payload))) => {
+        Ok(Err((head, param_ranges, payload))) => {
             Box::pin(run_managed_handler(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 true,
@@ -523,12 +512,11 @@ fn run_sync_route<const NEEDS_REQ: bool>(
     py: Python<'_>,
     event_loop: EventLoop,
     handler: &RouteHandler,
-    request_parts: &Parts,
+    head: &RequestHead,
     param_ranges: &[PathParamRange],
     payload: Option<&BodyPayload>,
 ) -> Response {
-    let request_input =
-        dependency_request_input(request_parts, param_ranges, handler, payload, event_loop);
+    let request_input = dependency_request_input(head, param_ranges, handler, payload, event_loop);
     let section = GilSection {
         handler,
         request_input: &request_input,
@@ -548,12 +536,12 @@ fn run_sync_route<const NEEDS_REQ: bool>(
 async fn core_async_no_deps(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Parts,
+    head: RequestHead,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
 ) -> Response {
-    let request_input = build_request_input_from_parts(
-        &request_parts,
+    let request_input = build_request_input(
+        &head,
         &param_ranges,
         &handler.payload.path_param_names,
         event_loop,
@@ -572,18 +560,13 @@ async fn core_async_no_deps(
 async fn core_async_sync_deps<const NEEDS_REQ: bool>(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Parts,
+    head: RequestHead,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
     sync_to_threadpool: bool,
 ) -> Response {
-    let request_input = dependency_request_input(
-        &request_parts,
-        &param_ranges,
-        handler,
-        payload.as_ref(),
-        event_loop,
-    );
+    let request_input =
+        dependency_request_input(&head, &param_ranges, handler, payload.as_ref(), event_loop);
     let setup = Python::attach(|py| -> Option<Result<HandlerRun, Response>> {
         if overrides_active(py, handler) {
             return None;
@@ -611,7 +594,7 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
         return Box::pin(run_managed_handler(
             event_loop,
             handler,
-            request_parts,
+            head,
             param_ranges,
             payload,
             sync_to_threadpool,
@@ -645,18 +628,13 @@ type AsyncDepsPrep = (Option<Py<PyAny>>, CallArgs, Option<PendingValidation>);
 async fn core_async_async_deps<const NEEDS_REQ: bool>(
     event_loop: EventLoop,
     handler: &'static RouteHandler,
-    request_parts: Parts,
+    head: RequestHead,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
     sync_to_threadpool: bool,
 ) -> Response {
-    let request_input = dependency_request_input(
-        &request_parts,
-        &param_ranges,
-        handler,
-        payload.as_ref(),
-        event_loop,
-    );
+    let request_input =
+        dependency_request_input(&head, &param_ranges, handler, payload.as_ref(), event_loop);
     let prep = Python::attach(|py| -> Option<Result<AsyncDepsPrep, Response>> {
         if overrides_active(py, handler) {
             return None;
@@ -684,7 +662,7 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
             return Box::pin(run_managed_handler(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -766,7 +744,7 @@ pub(crate) async fn run_py_handler(
     event_loop: EventLoop,
     sync_to_threadpool: bool,
     handler: &'static RouteHandler,
-    request_parts: Parts,
+    head: RequestHead,
     param_ranges: SmallVec<[PathParamRange; 4]>,
     payload: Option<BodyPayload>,
 ) -> Response {
@@ -776,7 +754,7 @@ pub(crate) async fn run_py_handler(
             run_managed_handler(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -784,17 +762,17 @@ pub(crate) async fn run_py_handler(
             .await
         }
         ExecutionMode::SyncNoArgs => {
-            core_sync_no_args(event_loop, handler, Some(request_parts), sync_to_threadpool).await
+            core_sync_no_args(event_loop, handler, Some(head), sync_to_threadpool).await
         }
         ExecutionMode::AsyncNoArgs => {
-            core_async_no_args(event_loop, handler, Some(request_parts), Some(param_ranges)).await
+            core_async_no_args(event_loop, handler, Some(head), Some(param_ranges)).await
         }
 
         ExecutionMode::SyncNoDeps | ExecutionMode::SyncDepsNoReq => {
             core_sync::<false>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -805,7 +783,7 @@ pub(crate) async fn run_py_handler(
             core_sync::<true>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -813,13 +791,13 @@ pub(crate) async fn run_py_handler(
             .await
         }
         ExecutionMode::AsyncNoDeps => {
-            core_async_no_deps(event_loop, handler, request_parts, param_ranges, payload).await
+            core_async_no_deps(event_loop, handler, head, param_ranges, payload).await
         }
         ExecutionMode::AsyncSyncDepsNoReq => {
             core_async_sync_deps::<false>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -830,7 +808,7 @@ pub(crate) async fn run_py_handler(
             core_async_sync_deps::<true>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -841,7 +819,7 @@ pub(crate) async fn run_py_handler(
             core_async_async_deps::<false>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -852,7 +830,7 @@ pub(crate) async fn run_py_handler(
             core_async_async_deps::<true>(
                 event_loop,
                 handler,
-                request_parts,
+                head,
                 param_ranges,
                 payload,
                 sync_to_threadpool,
@@ -867,16 +845,14 @@ pub(crate) async fn run_py_handler_no_request(
     event_loop: EventLoop,
     sync_to_threadpool: bool,
     handler: &'static RouteHandler,
-    request_parts: Option<Parts>,
+    head: Option<RequestHead>,
 ) -> Response {
     hold_thread_state(handler, sync_to_threadpool);
     match handler.execution.execution_mode {
         ExecutionMode::SyncNoArgs => {
-            core_sync_no_args(event_loop, handler, request_parts, sync_to_threadpool).await
+            core_sync_no_args(event_loop, handler, head, sync_to_threadpool).await
         }
-        ExecutionMode::AsyncNoArgs => {
-            core_async_no_args(event_loop, handler, request_parts, None).await
-        }
+        ExecutionMode::AsyncNoArgs => core_async_no_args(event_loop, handler, head, None).await,
         _ => plain_server_error(),
     }
 }
