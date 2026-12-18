@@ -11,6 +11,7 @@ use fastrapi_http::request::input::RaisedError;
 use fastrapi_http::response::classes::PyResponse;
 use fastrapi_routing::route::{RouteEntry, RouteHandler};
 use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::server_state::on_caller_loop;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -87,22 +88,28 @@ impl PyOriginalHandler {
         )?;
         let request = request.clone().unbind();
         let (router, state) = (self.router, self.state);
-        py_bridge::future_into_py_with_locals(py, locals, async move {
-            let body = body.await?;
-            let raised = RaisedError::default();
-            let request = Python::attach(|py| {
-                let body = Bytes::from(body.bind(py).extract::<Vec<u8>>()?);
-                axum_request(request.bind(py), body, raised.clone())
-            })?;
-            let response = match dispatch_or_not_found(router, state, request).await {
-                Ok(response) => response,
-                Err(_) => StatusCode::NOT_FOUND.into_response(),
-            };
-            if let Some(err) = raised.take() {
-                return Err(err);
-            }
-            python_response(response).await
-        })
+        // under an ASGI server, the route runs on the loop of the caller, as FastAPI runs it.
+        let caller = (!locals.event_loop(py).is(state.event_loop.bind(py))).then(|| locals.clone());
+        py_bridge::future_into_py_with_locals(
+            py,
+            locals,
+            on_caller_loop(caller, async move {
+                let body = body.await?;
+                let raised = RaisedError::default();
+                let request = Python::attach(|py| {
+                    let body = Bytes::from(body.bind(py).extract::<Vec<u8>>()?);
+                    axum_request(request.bind(py), body, raised.clone())
+                })?;
+                let response = match dispatch_or_not_found(router, state, request).await {
+                    Ok(response) => response,
+                    Err(_) => StatusCode::NOT_FOUND.into_response(),
+                };
+                if let Some(err) = raised.take() {
+                    return Err(err);
+                }
+                python_response(response).await
+            }),
+        )
     }
 }
 

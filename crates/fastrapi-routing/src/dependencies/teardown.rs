@@ -254,7 +254,7 @@ fn close_async_from_sync(
     };
     RUN_COROUTINE_THREADSAFE
         .get(py)?
-        .call1((coroutine, event_loop.bind(py)))
+        .call1((coroutine, event_loop.locals().event_loop(py)))
         .map(drop)
 }
 

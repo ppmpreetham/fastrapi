@@ -163,7 +163,7 @@ pub fn enter_request_copy(py: Python<'_>) -> PyResult<EnteredContext<'_>> {
 pub fn get_current_locals(py: Python<'_>) -> PyResult<TaskLocals> {
     par::get_current_locals(py).or_else(|_| {
         request_loop()
-            .map(|event_loop| event_loop.locals().clone())
+            .map(|event_loop| event_loop.locals().into_owned())
             .ok_or_else(|| PyRuntimeError::new_err("no running event loop"))
     })
 }
@@ -177,7 +177,7 @@ pub fn schedule_task(
 ) -> PyResult<PyTaskFuture> {
     let py = awaitable.py();
     // Async code runs in the request context itself, as FastAPI awaits it in the request's task.
-    Ok(event_loop.schedule(request_context(py)?, awaitable.unbind()))
+    event_loop.schedule(py, request_context(py)?, awaitable.unbind())
 }
 
 /// A value taken out of a shared slot for one Python `await`. Dropping the lease puts the value

@@ -18,8 +18,7 @@ use fastrapi_pyutil::json::write_py_json;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::py_bridge::current_server;
-use fastrapi_runtime::server_state::EventLoop;
-use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
+use fastrapi_runtime::server_state::{EventLoop, spawn_in_call};
 use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
@@ -257,7 +256,7 @@ impl Drop for StreamGuard {
             if let Ok(closing) = closing {
                 // An `__anext__` still running makes `aclose()` raise; asyncio's
                 // async-generator finalizer closes it once that call finishes.
-                PYTHON_RUNTIME.spawn(async move {
+                spawn_in_call(async move {
                     _ = closing.await;
                 });
             }
@@ -364,7 +363,7 @@ pub fn convert_streaming_response(py: Python, result: &Bound<PyAny>) -> Response
                 let pending = Python::attach(|py| -> PyResult<Option<_>> {
                     match iterator.bind(py).call_method0(intern!(py, "__anext__")) {
                         Ok(awaitable) => {
-                            py_bridge::into_future_with_locals(request_loop.locals(), awaitable)
+                            py_bridge::into_future_with_locals(&request_loop.locals(), awaitable)
                                 .map(Some)
                         }
                         Err(error) if error.is_instance_of::<PyStopAsyncIteration>(py) => Ok(None),

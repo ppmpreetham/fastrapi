@@ -9,8 +9,7 @@ use fastrapi_pyutil::subclass::NativeSubclass;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::py_bridge::current_server;
-use fastrapi_runtime::server_state::EventLoop;
-use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
+use fastrapi_runtime::server_state::{EventLoop, spawn_in_call};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
@@ -271,7 +270,7 @@ pub fn spawn_response_background(py: Python<'_>, result: &Bound<'_, PyAny>) {
 
 pub fn spawn_response_background_value(background: Py<PyAny>) {
     if let Some(event_loop) = current_server() {
-        PYTHON_RUNTIME.spawn(BackgroundJob::Value(background).run(event_loop));
+        spawn_in_call(BackgroundJob::Value(background).run(event_loop));
     }
 }
 
@@ -303,9 +302,9 @@ pub trait AfterResponse: Send + Sized + 'static {
     fn run(self) -> impl Future<Output = PyResult<()>> + Send;
 
     /// Starts the work when the response body has ended. By default the work runs later,
-    /// on the Python runtime.
+    /// on the Python runtime, as part of the ASGI call when there is one.
     fn start(self) {
-        PYTHON_RUNTIME.spawn(async move {
+        spawn_in_call(async move {
             if let Err(err) = self.run().await {
                 Python::attach(|py| err.print(py));
             }

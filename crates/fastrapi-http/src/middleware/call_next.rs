@@ -2,7 +2,7 @@
 //! It runs the next layers of the middleware stack and gives the result to Python as a `DownstreamResponse` object.
 
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::server_state::{self, EventLoop};
 use std::sync::Arc;
 
 use super::registry::PyMiddleware;
@@ -267,6 +267,8 @@ impl PyDownstreamReceive {
 struct Downstream {
     request: Request,
     next: Next,
+    /// the loop of the ASGI call, which the rest of the stack keeps.
+    caller: Option<py_bridge::TaskLocals>,
 }
 
 #[pymethods]
@@ -276,7 +278,12 @@ impl PyCallNext {
         py: Python<'py>,
         _request: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let Some(Downstream { mut request, next }) = self.downstream.lock().take() else {
+        let Some(Downstream {
+            mut request,
+            next,
+            caller,
+        }) = self.downstream.lock().take()
+        else {
             return Err(PyRuntimeError::new_err("call_next was already called"));
         };
         let context = py_bridge::RequestContext::capture(py)?;
@@ -290,7 +297,14 @@ impl PyCallNext {
             let (parts, body) = split_response(response);
             Python::attach(|py| Ok(parts_to_py(py, &parts, body)?.unbind()))
         };
-        py_bridge::future_into_py_with_locals(py, self.event_loop.locals().clone(), bridged)
+        let locals = caller
+            .as_ref()
+            .map_or_else(|| self.event_loop.locals().into_owned(), Clone::clone);
+        py_bridge::future_into_py_with_locals(
+            py,
+            locals,
+            server_state::on_caller_loop(caller, bridged),
+        )
     }
 }
 
@@ -397,7 +411,11 @@ pub(crate) async fn run_call_next(
         .extensions()
         .get::<py_bridge::RequestContext>()
         .cloned();
-    let downstream = Downstream { request, next };
+    let downstream = Downstream {
+        request,
+        next,
+        caller: server_state::caller(),
+    };
     let call = move |py: Python<'_>| invoke(py, middleware, downstream, event_loop);
     py_bridge::scoped_request_context(context, async move {
         let outcome = if middleware.is_async {

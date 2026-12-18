@@ -2,7 +2,7 @@
 //! Each pool thread keeps one Python thread state for its life and flushes it before it idles,
 //! so the pool never creates or destroys thread states after warm-up.
 
-use crate::{py_bridge, thread_state};
+use crate::{py_bridge, server_state, thread_state};
 use parking_lot::{Condvar, Mutex};
 use pyo3::Python;
 use std::any::Any;
@@ -130,6 +130,7 @@ where
 {
     let (tx, rx) = oneshot::channel();
     let context = py_bridge::current_context_cell();
+    let caller = server_state::caller();
     POOL.submit(Box::new(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
             Python::attach(|py| {
@@ -137,7 +138,9 @@ where
                 let _entered = py_bridge::enter_copy(py, context.as_ref()).map_err(|err| {
                     Panicked::message(format!("could not enter the request context: {err}"))
                 })?;
-                Ok(py_bridge::with_job_context(context, || task(py)))
+                Ok(server_state::with_caller(caller, || {
+                    py_bridge::with_job_context(context, || task(py))
+                }))
             })
         }));
         _ = tx.send(result.map_err(Panicked).and_then(|result| result));

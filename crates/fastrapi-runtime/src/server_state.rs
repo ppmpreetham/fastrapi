@@ -1,6 +1,8 @@
 //! The state of each running server.
 //! Every server keeps its event loop, application object, lifespan state, and exception handlers in its own context.
 //! A context lives for the rest of the process, so code passes a server around as a plain `EventLoop` reference.
+//! During an ASGI call the coroutines of the app run on the loop of the ASGI server instead, as
+//! FastAPI runs them on the loop that calls the app.
 
 use parking_lot::RwLock;
 use pyaio_faq::tokio as pyaio_tokio;
@@ -9,7 +11,9 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_async_runtimes::{TaskLocals, tokio as par};
+use std::borrow::Cow;
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use crate::tokio_runtime::PYTHON_RUNTIME;
@@ -18,6 +22,40 @@ use crate::tokio_runtime::PYTHON_RUNTIME;
 pub type EventLoop = &'static ServerContext;
 
 static LAST_STARTED: RwLock<Option<EventLoop>> = RwLock::new(None);
+
+tokio::task_local! {
+    /// The loop of the ASGI server whose call runs now.
+    static CALLER: TaskLocals;
+}
+
+/// Runs `call` as part of the ASGI call of `caller`'s loop, when there is one: the coroutines of
+/// the app run on that loop.
+pub async fn on_caller_loop<F: Future>(caller: Option<TaskLocals>, call: F) -> F::Output {
+    match caller {
+        Some(caller) => CALLER.scope(caller, call).await,
+        None => call.await,
+    }
+}
+
+/// Starts `work` on the fastrapi runtime as part of the running ASGI call, when there is one,
+/// as FastAPI runs the work after a response on the loop of the call.
+pub fn spawn_in_call(work: impl Future<Output = ()> + Send + 'static) {
+    PYTHON_RUNTIME.spawn(on_caller_loop(caller(), work));
+}
+
+/// The loop of the running ASGI call, for work of the call that runs outside this task.
+#[must_use]
+pub fn caller() -> Option<TaskLocals> {
+    CALLER.try_with(TaskLocals::clone).ok()
+}
+
+/// Runs `job` on this thread as part of the ASGI call of `caller`, when there is one.
+pub(crate) fn with_caller<R>(caller: Option<TaskLocals>, job: impl FnOnce() -> R) -> R {
+    match caller {
+        Some(caller) => CALLER.sync_scope(caller, job),
+        None => job(),
+    }
+}
 
 /// The server that started last.
 pub(crate) fn last_started() -> Option<EventLoop> {
@@ -106,31 +144,41 @@ impl ServerContext {
         self.host.event_loop.bind(py)
     }
 
-    /// The locals of a tokio task that awaits Python code on the event loop of the server.
+    /// The locals of a tokio task that awaits Python code: the loop of the running ASGI call,
+    /// else the event loop of the server.
     #[inline]
     #[must_use]
-    pub const fn locals(&self) -> &TaskLocals {
-        &self.host.locals
+    pub fn locals(&self) -> Cow<'_, TaskLocals> {
+        CALLER
+            .try_with(TaskLocals::clone)
+            .map_or(Cow::Borrowed(&self.host.locals), Cow::Owned)
     }
 
-    /// Runs `awaitable` as a task on the event loop of the server, in `context` when one is given.
+    /// Runs `awaitable` as a task on the loop of the running ASGI call, else on the event loop of
+    /// the server, in `context` when one is given.
     #[inline]
     pub(crate) fn schedule(
         &self,
+        py: Python<'_>,
         context: Option<Py<PyAny>>,
         awaitable: Py<PyAny>,
-    ) -> CallFuture<Py<PyAny>> {
-        match context {
-            Some(context) => self.host.bridge.call_in_shared(
+    ) -> PyResult<CallFuture<Py<PyAny>>> {
+        let caller = CALLER
+            .try_with(|caller| Bridge::for_loop(py, &caller.event_loop(py)))
+            .ok()
+            .transpose()?;
+        let bridge = caller.as_ref().unwrap_or(&self.host.bridge);
+        Ok(match context {
+            Some(context) => bridge.call_in_shared(
                 context,
                 move |py| Ok(awaitable.into_bound(py)),
                 |obj| Ok(obj.unbind()),
             ),
-            None => self.host.bridge.call(
+            None => bridge.call(
                 move |py| Ok(awaitable.into_bound(py)),
                 |obj| Ok(obj.unbind()),
             ),
-        }
+        })
     }
 
     /// Sets the app of the server as `app` in an ASGI scope.

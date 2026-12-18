@@ -18,6 +18,7 @@ use fastrapi_http::request::input::{
 };
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge::{self, TaskLocals};
+use fastrapi_runtime::server_state::on_caller_loop;
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -25,7 +26,8 @@ use pyo3::types::{PyBytes, PyDict, PySequence, PyString};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-/// Serves one ASGI call with the ASGI app of an app.
+/// Serves one ASGI call with the ASGI app of an app. Like FastAPI, the coroutines of the call run on
+/// the loop of the caller.
 pub(crate) fn call<'py>(
     asgi: Arc<AsgiApp>,
     scope: &Bound<'py, PyDict>,
@@ -45,7 +47,10 @@ pub(crate) fn call<'py>(
             py_bridge::future_into_py_with_locals(
                 py,
                 locals.clone(),
-                http(asgi, locals, request, receive, send),
+                on_caller_loop(
+                    Some(locals.clone()),
+                    http(asgi, locals, request, receive, send),
+                ),
             )
         }
         "websocket" => {
@@ -58,15 +63,15 @@ pub(crate) fn call<'py>(
             let (socket, caller) = AsgiSocket::new(locals.clone(), receive, send);
             let session = py_bridge::future_into_py_with_locals(
                 py,
-                locals,
-                websocket(asgi, socket, request, denials),
+                locals.clone(),
+                on_caller_loop(Some(locals), websocket(asgi, socket, request, denials)),
             )?;
             caller.shield(session)
         }
         "lifespan" => py_bridge::future_into_py_with_locals(
             py,
             locals.clone(),
-            lifespan(asgi, locals, receive, send),
+            on_caller_loop(Some(locals.clone()), lifespan(asgi, locals, receive, send)),
         ),
         _ => Err(PyAssertionError::new_err(())),
     }

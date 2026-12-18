@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use bytes::Bytes;
 use fastrapi_runtime::py_bridge;
-use fastrapi_runtime::server_state::EventLoop;
+use fastrapi_runtime::server_state::{self, EventLoop};
 use fastrapi_runtime::tokio_runtime::PYTHON_RUNTIME;
 use futures_util::stream::unfold;
 use parking_lot::Mutex;
@@ -43,6 +43,8 @@ pub struct PyDownstreamASGI {
     head: Parts,
     event_loop: EventLoop,
     max_body_size: usize,
+    /// the loop of the ASGI call, which the rest of the stack keeps.
+    caller: Option<py_bridge::TaskLocals>,
 }
 
 #[pyclass(
@@ -108,11 +110,13 @@ impl PyScopeDownstream {
             head,
             event_loop: handle.event_loop,
             max_body_size: handle.max_body_size,
+            caller: None,
         };
-
-        py_bridge::future_into_py(py, async move {
-            run_downstream(downstream, receive, send).await
-        })
+        let caller = handle.caller.clone();
+        py_bridge::future_into_py(
+            py,
+            server_state::on_caller_loop(caller, run_downstream(downstream, receive, send)),
+        )
     }
 }
 
@@ -129,15 +133,16 @@ async fn run_downstream(
         head,
         event_loop,
         max_body_size,
+        caller: _,
     } = downstream;
     let locals = event_loop.locals();
 
-    let Some(body) = drain_receive(locals, &receive, max_body_size).await? else {
-        return send_response(locals, &send, payload_too_large()).await;
+    let Some(body) = drain_receive(&locals, &receive, max_body_size).await? else {
+        return send_response(&locals, &send, payload_too_large()).await;
     };
     let req = Request::from_parts(head, Body::from(body));
     let resp = next.run(req).await;
-    send_response(locals, &send, resp).await
+    send_response(&locals, &send, resp).await
 }
 
 #[pymethods]
@@ -238,6 +243,7 @@ async fn run_asgi_app(
                 head: parts,
                 event_loop,
                 max_body_size,
+                caller: server_state::caller(),
             },
         )?;
         scope.set_item(intern!(py, DOWNSTREAM_KEY), handle)?;
