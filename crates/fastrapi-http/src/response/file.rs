@@ -466,9 +466,16 @@ pub fn convert_file_response(
     let (size, defaults) = file_stat(py, result, &path)?;
     let mut response = Response::new(Body::empty());
     *response.status_mut() = response_status(result, StatusCode::OK);
-    *response.headers_mut() = defaults;
-    // like `setdefault`: the response's own headers replace the stat defaults.
     let mut response = apply_raw_headers(response, result, RawHeaders::All);
+    // Like Starlette's `setdefault`: a stat header the response did not set goes after its own.
+    let headers = response.headers_mut();
+    for (name, value) in defaults {
+        if let Some(name) = name
+            && !headers.contains_key(&name)
+        {
+            headers.insert(name, value);
+        }
+    }
     let ranges = match request_headers {
         Some(request) => requested_ranges(result, request, response.headers(), size),
         None => Ok(Vec::new()),

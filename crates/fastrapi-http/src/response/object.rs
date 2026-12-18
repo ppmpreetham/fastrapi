@@ -150,13 +150,15 @@ pub fn apply_response_metadata(
         }
     }
 
+    // The supplied headers go first and `content-type` after them, in Starlette's order.
+    let supplied_type = supplied.contains_key(CONTENT_TYPE);
+    res.headers_mut().extend(supplied);
     if let Some(media_type) = media_type
-        && !supplied.contains_key(CONTENT_TYPE)
+        && !supplied_type
         && let Ok(hval) = HeaderValue::try_from(media_type)
     {
         res.headers_mut().insert(CONTENT_TYPE, hval);
     }
-    res.headers_mut().extend(supplied);
 
     res
 }
@@ -224,11 +226,7 @@ pub(crate) fn apply_raw_headers(
             supplied.append(name, value);
         }
     }
-    if res.headers().is_empty() {
-        *res.headers_mut() = supplied;
-    } else {
-        res.headers_mut().extend(supplied);
-    }
+    res.headers_mut().extend(supplied);
     res
 }
 
