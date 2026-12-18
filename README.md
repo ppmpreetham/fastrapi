@@ -27,9 +27,9 @@ You change your code by directly replacing one character (`fastapi` -> `fasterap
 
 #### Is it as fast as claimed?
 
-Yes. Powered by Rust and Axum, FastrAPI outperforms FastAPI by up to 6x in real-world benchmarks, with no compromises on usability. Check it out [here](https://github.com/ppmpreetham/fastrapi?tab=readme-ov-file#performance)
+Yes. Powered by Rust and Axum, FastrAPI serves 1.3–5x more requests than FastAPI on regular Python and 10–14x more on free-threaded Python 3.14t, using 5–6x less memory, with no compromises on usability. Check it out [here](https://github.com/ppmpreetham/fastrapi?tab=readme-ov-file#performance)
 
-![FastRAPI vs other frameworks comparision](readme/BenchMark0_2_1.jpg)
+![FastRAPI vs FastAPI requests per second, on Python 3.14 and free-threaded 3.14t](readme/bench_rps.png)
 
 #### Do I need to know Rust?
 
@@ -295,7 +295,36 @@ def hello():
 
 ## Performance
 
-Benchmarks using [k6](https://k6.io/) show it outperforms FastAPI + Guvicorn across multiple worker configurations.
+### FastAPI vs FastrAPI (2026-12-18)
+
+The same app on both frameworks: a sync `GET /`, an async `GET /items/{item_id}` with a query parameter, and a `POST /items` with a pydantic body. FastrAPI 0.4.0 and FastAPI 0.168.3 (uvicorn 0.58 with uvloop and httptools) were installed from PyPI with `uv`.
+
+- **Machine:** Linux VM (Ubuntu 26.04, 12 vCPUs, 16 GB RAM). Servers pinned to 10 cores; the load generator pinned to the other 2.
+- **Load:** [wrk](https://github.com/wg/wrk), 2 threads, 128 connections, 10 s per route. No errors in any run.
+- **Columns:** requests per second; memory is PSS, which counts memory shared between processes once.
+
+![Requests per second, FastRAPI vs FastAPI](readme/bench_rps.png)
+
+![Memory under load, FastRAPI vs FastAPI](readme/bench_memory.png)
+
+**Regular Python 3.14 (with the GIL)**
+
+| Setup | `GET /` | `GET /items/3?q=x` | `POST /items` | Memory |
+| ----- | ------: | -----------------: | ------------: | -----: |
+| FastAPI, 1 worker (1 core) | 9,347 | 8,303 | 7,547 | 57 MB |
+| FastAPI, 10 workers | 44,396 | 68,723 | 41,020 | 431 MB |
+| **FastrAPI, 1 process, 2 threads** | **221,323** | **106,673** | **52,136** | **66 MB** |
+| FastrAPI, 1 process, default threads | 93,319 | 67,474 | 50,107 | 98 MB |
+
+**Free-threaded Python 3.14t (no GIL)**
+
+| Setup | `GET /` | `GET /items/3?q=x` | `POST /items` | Memory |
+| ----- | ------: | -----------------: | ------------: | -----: |
+| FastAPI, 1 worker (1 core) | 7,106 | 8,066 | 6,158 | 109 MB |
+| FastAPI, 10 workers | 43,023 | 66,848 | 37,132 | 679 MB |
+| **FastrAPI, 1 process, 6 threads** | **419,744** | **693,222** | **485,074** | **115 MB** |
+
+On one core FastrAPI serves 3.5–5x more requests than FastAPI. On regular Python, a single FastrAPI process is fastest with few threads, because every thread waits for the same GIL: set `FASTRAPI_WORKER_THREADS=2`. On free-threaded Python the threads run in parallel, so FastrAPI keeps scaling with cores while FastAPI does not. These numbers come from one shared VM; re-run them on your own hardware before relying on them.
 
 ### Benchmarking Locally
 
@@ -307,23 +336,6 @@ python benchmarks/run_benchmark.py --benchmark const --framework both
 ```
 
 If you benchmark a debug build, Rust-side overhead will be much higher and the numbers will be misleading.
-
-### 🖥️ Test Environment
-
-- **Kernel:** 6.16.8-arch3-1
-- **CPU:** AMD Ryzen 7 7735HS (16 cores, 4.83 GHz)
-- **Memory:** 15 GB
-- **Load Test:** 20 Virtual Users (VUs), 30s
-
-### ⚡ Benchmark Results
-
-| Framework                        | Avg Latency (ms) | Median Latency (ms) | Requests/sec | P95 Latency (ms) | P99 Latency (ms) |
-| -------------------------------- | ---------------- | ------------------- | ------------ | ---------------- | ---------------- |
-| **FASTRAPI**                     | **0.59**         | **0.00**            | **31360**    | **2.39**         | **11.12**        |
-| FastAPI + Guvicorn (workers: 1)  | 21.08            | 19.67               | 937          | 38.47            | 93.42            |
-| FastAPI + Guvicorn (workers: 16) | 4.84             | 4.17                | 3882         | 10.22            | 81.20            |
-
-> These numbers are historical, machine-specific results, not a universal guarantee. Re-run the scenario benchmarks on the same hardware and build profile before making performance claims.
 
 ### Scenario results (2026-12-07)
 
