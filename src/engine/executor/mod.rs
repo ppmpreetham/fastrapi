@@ -225,10 +225,6 @@ enum Step<'py> {
 
 fn step_coroutine<'py>(py: Python<'py>, coroutine: &Bound<'py, PyAny>) -> Step<'py> {
     use pyo3::ffi;
-    let _entered = match py_bridge::enter_request_copy(py) {
-        Ok(entered) => entered,
-        Err(err) => return Step::Raise(err),
-    };
     // SAFETY: the thread is attached (`py`), and `coroutine` is a live object borrowed for the
     // call. `PyIter_Send` sets `out` to a new reference on RETURN and NEXT and leaves an error set
     // on ERROR; RETURN's reference moves into a `Bound`, NEXT's is released at once, and ERROR's
@@ -258,6 +254,11 @@ fn start_coroutine(
     if !handler.execution.inline_async {
         return into_asyncio_future(py, event_loop, coroutine).map(HandlerRun::Pending);
     }
+    // like FastAPI, the endpoint and the conversion of its result run in the request context.
+    let _entered = match py_bridge::enter_request_copy(py) {
+        Ok(entered) => entered,
+        Err(err) => return Err(python_error_to_response_in(py, &err, request_input)),
+    };
     Ok(HandlerRun::Done(match step_coroutine(py, &coroutine) {
         Step::Return(result) => Ok(specialized_response_conversion(
             py,
@@ -290,16 +291,20 @@ async fn await_python_future(
     };
 
     let result = future.await;
-    Python::attach(|py| match result {
-        Ok(res) => Ok(specialized_response_conversion(
-            py,
-            res.bind(py),
-            handler,
-            request_input,
-            event_loop,
-        )),
-        Err(err) => Err(python_error_to_response_in(py, &err, request_input)),
-    })
+    Python::attach(
+        |py| match (result, py_bridge::enter_request_copy_if_set(py)) {
+            (Ok(res), Ok(_entered)) => Ok(specialized_response_conversion(
+                py,
+                res.bind(py),
+                handler,
+                request_input,
+                event_loop,
+            )),
+            (Err(err), _) | (Ok(_), Err(err)) => {
+                Err(python_error_to_response_in(py, &err, request_input))
+            }
+        },
+    )
 }
 
 #[inline(always)]
@@ -547,6 +552,8 @@ async fn core_async_no_deps(
         event_loop,
     );
     let started = Python::attach(|py| {
+        let _entered = py_bridge::enter_request_copy_if_set(py)
+            .map_err(|err| python_error_to_response_in(py, &err, Some(&request_input)))?;
         let kwargs = prepare_kwargs_and_payload(py, handler, &request_input, payload.as_ref())?;
         call_and_start(py, event_loop, handler, &request_input, &kwargs)
     });
@@ -571,6 +578,16 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
         if overrides_active(py, handler) {
             return None;
         }
+        let _entered = match py_bridge::enter_request_copy_if_set(py) {
+            Ok(entered) => entered,
+            Err(err) => {
+                return Some(Err(python_error_to_response_in(
+                    py,
+                    &err,
+                    Some(&request_input),
+                )));
+            }
+        };
         let start = || {
             start_async_with_sync_deps::<NEEDS_REQ>(
                 py,
@@ -639,6 +656,16 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
         if overrides_active(py, handler) {
             return None;
         }
+        let _entered = match py_bridge::enter_request_copy_if_set(py) {
+            Ok(entered) => entered,
+            Err(err) => {
+                return Some(Err(python_error_to_response_in(
+                    py,
+                    &err,
+                    Some(&request_input),
+                )));
+            }
+        };
         Some((|| {
             let (kwargs, pending) =
                 kwargs_or_pending(py, handler, &request_input, payload.as_ref())?;

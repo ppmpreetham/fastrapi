@@ -159,6 +159,16 @@ pub fn enter_request_copy(py: Python<'_>) -> PyResult<EnteredContext<'_>> {
         .unwrap_or_else(|_| enter_copy(py, None))
 }
 
+/// `enter_request_copy` when the request already has a context, such as one a middleware handed
+/// down; without one no `contextvars` value exists for validation or serialization to read.
+pub fn enter_request_copy_if_set(py: Python<'_>) -> PyResult<Option<EnteredContext<'_>>> {
+    REQUEST_CONTEXT
+        .try_with(|cell| cell.get().is_some().then(|| enter_copy(py, Some(cell))))
+        .ok()
+        .flatten()
+        .transpose()
+}
+
 #[inline]
 pub fn get_current_locals(py: Python<'_>) -> PyResult<TaskLocals> {
     par::get_current_locals(py).or_else(|_| {

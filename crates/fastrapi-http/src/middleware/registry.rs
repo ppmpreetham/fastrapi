@@ -217,10 +217,17 @@ impl PyMiddleware {
         }
     }
 
+    /// The positional parameters of a class's `__call__` without `self`, read from its code, so
+    /// no annotation is evaluated; else the parameters `inspect.signature` reports for `obj`.
     fn call_param_count(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<usize> {
         if obj.is_instance_of::<PyType>() {
-            let call = obj.getattr(intern!(py, "__call__")).ok()?;
-            return parameter_count(&call).map(|count| count.saturating_sub(1));
+            return call_code(obj)
+                .ok()?
+                .getattr(intern!(py, "co_argcount"))
+                .ok()?
+                .extract::<usize>()
+                .ok()?
+                .checked_sub(1);
         }
         parameter_count(obj)
     }
@@ -232,7 +239,9 @@ impl PyMiddleware {
     ) -> PyResult<Self> {
         let py = obj.py();
         let is_class = obj.is_instance_of::<PyType>();
-        if is_class && Self::call_param_count(py, &obj) == Some(3) {
+        // Like FastAPI, a class is a raw ASGI middleware made as `cls(app, ...)`; only a class whose
+        // `__call__` takes `(request)` or `(request, call_next)` is a fastrapi middleware.
+        if is_class && !matches!(Self::call_param_count(py, &obj), Some(1 | 2)) {
             return Ok(Self {
                 is_async: is_async_code(call_code(&obj)),
                 func: obj.unbind(),

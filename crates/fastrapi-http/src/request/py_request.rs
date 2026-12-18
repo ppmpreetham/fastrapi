@@ -100,6 +100,7 @@ pub fn create_middleware_request<'py>(
         body_cache: Arc::new(OnceCell::new()),
         body_read: BodyRead::Unread,
         raw_headers: Some(scope_headers.unbind()),
+        form: None,
     };
     Bound::new(py, PyClassInitializer::from(conn).add_subclass(request))
 }
@@ -168,6 +169,9 @@ pub struct PyRequest {
     body_read: BodyRead,
     /// the `headers` of the scope that the server made.
     raw_headers: Option<Py<PyScopeHeaders>>,
+    /// Starlette's `_form`: the form that `form()` parsed, which later calls return.
+    #[pyo3(get, set, name = "_form")]
+    form: Option<Py<PyAny>>,
 }
 
 impl PyRequest {
@@ -201,6 +205,7 @@ impl PyRequest {
             body_cache: Arc::new(OnceCell::new_with(bytes)),
             body_read,
             raw_headers: headers,
+            form: None,
         };
 
         let initializer = PyClassInitializer::from(conn).add_subclass(req);
@@ -313,6 +318,7 @@ impl PyRequest {
             body_cache: Arc::new(OnceCell::new()),
             body_read: BodyRead::Unread,
             raw_headers: None,
+            form: None,
         };
         Ok(PyClassInitializer::from(conn).add_subclass(req))
     }
@@ -424,11 +430,16 @@ impl PyRequest {
         max_fields: f64,
         max_part_size: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(form) = &self_.borrow().form {
+            let cached = ready(py, form.bind(py).clone())?;
+            return Bound::new(py, PyFormCall::new(cached)).map(Bound::into_any);
+        }
         let limits = FormLimits {
             files: max_files,
             fields: max_fields,
             part_size: max_part_size,
         };
+        let request = self_.as_unbound().clone_ref(py);
         let body_awaitable = Self::body(self_)?;
         let content_type = self_.as_super().borrow().content_type(py);
         let locals = py_bridge::get_current_locals(py)?;
@@ -453,7 +464,11 @@ impl PyRequest {
                     return Python::attach(|py| Err(http_exception(py, 400, Some(&message), None)));
                 }
             };
-            Python::attach(|py| to_form_data(py, entries))
+            Python::attach(|py| {
+                let form = to_form_data(py, entries)?;
+                request.borrow_mut(py).form = Some(form.clone_ref(py));
+                Ok(form)
+            })
         })?;
         Bound::new(py, PyFormCall::new(parsed)).map(Bound::into_any)
     }
