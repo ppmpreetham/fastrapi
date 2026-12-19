@@ -175,3 +175,222 @@ def test_send_after_client_close_raises_disconnect():
     assert done.wait(5)
     sock.close()
     assert log == [1006]
+
+
+@pytest.mark.parametrize("lib", LIBS)
+def test_yield_dependency_exception_suppression_and_replacement(lib):
+    events = []
+
+    async def outer():
+        events.append("outer_enter")
+        try:
+            yield "o"
+            events.append("outer_ok")
+        except BaseException as exc:
+            events.append(f"outer_err:{type(exc).__name__}")
+            raise
+
+    async def inner_suppress():
+        events.append("inner_enter")
+        try:
+            yield "i"
+        except ValueError:
+            events.append("inner_suppressed")
+
+    async def inner_replace():
+        events.append("replace_enter")
+        try:
+            yield "r"
+        except ValueError:
+            events.append("replace_ws_exc")
+            raise lib.WebSocketException(code=4001, reason="custom")
+
+    async def inner_passthrough():
+        events.append("pass_enter")
+        try:
+            yield "p"
+        finally:
+            events.append("pass_finally")
+
+    async def inner_runtime_replace():
+        try:
+            yield "rr"
+        except ValueError as exc:
+            raise RuntimeError("genuine replacement") from exc
+
+    async def post_yield_raise():
+        yield "p"
+        raise lib.WebSocketException(code=4002, reason="teardown_fail")
+
+    async def failing_dep():
+        raise ValueError("dep_boom")
+
+    app = lib.FastAPI()
+
+    @app.websocket("/suppress")
+    async def ws_suppress(
+        websocket: lib.WebSocket,
+        _o=lib.Depends(outer),
+        _i=lib.Depends(inner_suppress),
+    ):
+        await websocket.accept()
+        raise ValueError("boom")
+
+    @app.websocket("/replace")
+    async def ws_replace(
+        websocket: lib.WebSocket,
+        _o=lib.Depends(outer),
+        _r=lib.Depends(inner_replace),
+    ):
+        await websocket.accept()
+        raise ValueError("boom")
+
+    @app.websocket("/pep479-stop-async")
+    async def ws_pep479(
+        websocket: lib.WebSocket,
+        _o=lib.Depends(outer),
+        _p=lib.Depends(inner_passthrough),
+    ):
+        await websocket.accept()
+        raise StopAsyncIteration("sentinel")
+
+    @app.websocket("/genuine-runtime-replace")
+    async def ws_runtime_replace(
+        websocket: lib.WebSocket,
+        _o=lib.Depends(outer),
+        _r=lib.Depends(inner_runtime_replace),
+    ):
+        await websocket.accept()
+        raise ValueError("boom")
+
+    @app.websocket("/post-yield")
+    async def ws_post_yield(websocket: lib.WebSocket, _p=lib.Depends(post_yield_raise)):
+        await websocket.accept()
+
+    @app.websocket("/dep-fail-replace")
+    async def ws_dep_fail(
+        websocket: lib.WebSocket,
+        _r=lib.Depends(inner_replace),
+        _f=lib.Depends(failing_dep),
+    ):
+        await websocket.accept()
+
+    client = TestClient(app)
+
+    events.clear()
+    with client.websocket_connect("/suppress"):
+        pass
+    assert events == ["outer_enter", "inner_enter", "inner_suppressed", "outer_ok"]
+
+    events.clear()
+    with client.websocket_connect("/replace") as ws, pytest.raises(WebSocketDisconnect) as exc_info:
+        ws.receive_text()
+    assert (exc_info.value.code, exc_info.value.reason) == (4001, "custom")
+    assert events == ["outer_enter", "replace_enter", "replace_ws_exc", "outer_err:WebSocketException"]
+
+    events.clear()
+    try:
+        with client.websocket_connect("/pep479-stop-async") as ws:
+            ws.receive_text()
+    except (StopAsyncIteration, WebSocketDisconnect):
+        pass
+    assert events == ["outer_enter", "pass_enter", "pass_finally", "outer_err:StopAsyncIteration"]
+
+    events.clear()
+    try:
+        with client.websocket_connect("/genuine-runtime-replace") as ws:
+            ws.receive_text()
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+    assert events == ["outer_enter", "outer_err:RuntimeError"]
+
+    with client.websocket_connect("/post-yield") as ws, pytest.raises(WebSocketDisconnect) as exc_info:
+        ws.receive_text()
+    assert (exc_info.value.code, exc_info.value.reason) == (4002, "teardown_fail")
+
+    events.clear()
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/dep-fail-replace"):
+            pass
+    assert (exc_info.value.code, exc_info.value.reason) == (4001, "custom")
+    assert events == ["replace_enter", "replace_ws_exc"]
+
+
+@pytest.mark.parametrize("lib", LIBS)
+def test_pre_accept_close_and_deny_wait_for_handler_before_teardown(lib):
+    import asyncio
+
+    events = []
+
+    async def resource():
+        events.append("enter")
+        try:
+            yield "res"
+        finally:
+            events.append("teardown")
+
+    app = lib.FastAPI()
+
+    @app.websocket("/pre-close")
+    async def ws_pre_close(websocket: lib.WebSocket, _r=lib.Depends(resource)):
+        events.append("before_close")
+        await websocket.close(code=1008)
+        await asyncio.sleep(0)
+        events.append("after_close")
+
+    @app.websocket("/pre-deny")
+    async def ws_pre_deny(websocket: lib.WebSocket, _r=lib.Depends(resource)):
+        events.append("before_deny")
+        await websocket.send_denial_response(lib.Response("denied", status_code=403))
+        await asyncio.sleep(0)
+        events.append("after_deny")
+
+    @app.websocket("/pre-close-receive")
+    async def ws_pre_close_receive(websocket: lib.WebSocket, _r=lib.Depends(resource)):
+        events.append("before_close")
+        await websocket.close(code=1008)
+        try:
+            await websocket.receive()
+        except lib.WebSocketDisconnect:
+            pass
+        events.append("after_receive")
+
+    @app.websocket("/pre-deny-receive")
+    async def ws_pre_deny_receive(websocket: lib.WebSocket, _r=lib.Depends(resource)):
+        events.append("before_deny")
+        await websocket.send_denial_response(lib.Response("denied", status_code=403))
+        try:
+            await websocket.receive()
+        except lib.WebSocketDisconnect:
+            pass
+        events.append("after_receive")
+
+    client = TestClient(app)
+
+    events.clear()
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/pre-close"):
+            pass
+    assert exc_info.value.code == 1008
+    assert events == ["enter", "before_close", "after_close", "teardown"]
+
+    events.clear()
+    with pytest.raises(Exception) as exc_info:
+        with client.websocket_connect("/pre-deny"):
+            pass
+    assert getattr(exc_info.value, "status_code", None) == 403
+    assert events == ["enter", "before_deny", "after_deny", "teardown"]
+
+    events.clear()
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/pre-close-receive"):
+            pass
+    assert exc_info.value.code == 1008
+    assert events == ["enter", "before_close", "after_receive", "teardown"]
+
+    events.clear()
+    with pytest.raises(Exception) as exc_info:
+        with client.websocket_connect("/pre-deny-receive"):
+            pass
+    assert getattr(exc_info.value, "status_code", None) == 403
+    assert events == ["enter", "before_deny", "after_receive", "teardown"]

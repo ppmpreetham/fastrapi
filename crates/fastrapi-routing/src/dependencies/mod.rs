@@ -33,6 +33,7 @@ pub use plan::{
 pub use schemes::register_shared_rules;
 pub use sync_exec::execute_dependencies_sync;
 pub use teardown::{
-    TeardownTask, TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
-    run_teardowns_async, run_teardowns_sync, split_function_scope,
+    TeardownOutcome, TeardownTask, TeardownTasks, execute_teardowns_async, execute_teardowns_sync,
+    run_teardowns_async, run_teardowns_outcome_async, run_teardowns_outcome_sync,
+    run_teardowns_sync, split_function_scope,
 };

@@ -341,8 +341,9 @@ impl PyWebSocket {
 
     fn receive(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         let this = slf.get();
-        let connect = this.handshake_state.load(Ordering::Acquire) == 0
-            && !this.connect_delivered.swap(true, Ordering::AcqRel);
+        let state = this.handshake_state.load(Ordering::Acquire);
+        let connect = state == 0 && !this.connect_delivered.swap(true, Ordering::AcqRel);
+        let rejected = matches!(state, 2 | 4);
         py_bridge::future_into_py(py, async move {
             if connect {
                 return Python::attach(|py| -> PyResult<Py<PyAny>> {
@@ -350,6 +351,10 @@ impl PyWebSocket {
                     dict.set_item(pyo3::intern!(py, "type"), "websocket.connect")?;
                     Ok(dict.into_any().unbind())
                 });
+            }
+            if rejected {
+                slf.get().is_connected.store(false, Ordering::Release);
+                return Err(disconnected());
             }
             let message = slf.get().next_message().await?;
             if matches!(message, WSMessage::Close(..)) {
