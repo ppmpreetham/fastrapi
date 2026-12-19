@@ -73,3 +73,4 @@ def test_unknown_argument_message_matches():
             framework.FastAPI(not_an_argument=1)
         messages.append(str(error.value))
     assert messages[0] == messages[1]
+

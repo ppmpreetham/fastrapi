@@ -239,9 +239,10 @@ impl PyMiddleware {
     ) -> PyResult<Self> {
         let py = obj.py();
         let is_class = obj.is_instance_of::<PyType>();
-        // Like FastAPI, a class is a raw ASGI middleware made as `cls(app, ...)`; only a class whose
-        // `__call__` takes `(request)` or `(request, call_next)` is a fastrapi middleware.
-        if is_class && !matches!(Self::call_param_count(py, &obj), Some(1 | 2)) {
+        // Like FastAPI, `add_middleware` makes a raw ASGI middleware as `factory(app, ...)`, also
+        // from a function. Only a class whose `__call__` takes `(request)` or
+        // `(request, call_next)` is a fastrapi middleware.
+        if !is_class || !matches!(Self::call_param_count(py, &obj), Some(1 | 2)) {
             return Ok(Self {
                 is_async: is_async_code(call_code(&obj)),
                 func: obj.unbind(),
@@ -251,13 +252,7 @@ impl PyMiddleware {
             });
         }
 
-        let instance = if is_class {
-            obj.call(args, Some(&kwargs))?
-        } else if !kwargs.is_empty() {
-            obj.call((), Some(&kwargs))?
-        } else {
-            obj
-        };
+        let instance = obj.call(args, Some(&kwargs))?;
 
         let kind = if parameter_count(&instance).unwrap_or(1) >= 2 {
             PyMiddlewareKind::CallNext
