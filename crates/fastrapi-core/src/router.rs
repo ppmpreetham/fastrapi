@@ -120,13 +120,27 @@ impl<'r, H: 'static> RouteMatch<'r, '_, H> {
     }
 }
 
+struct LayerDraft<H: 'static> {
+    probe: Router<()>,
+    patterns: Vec<String>,
+    entries: Vec<(String, RouteTarget<H>)>,
+    min_order: usize,
+}
+
+/// One `matchit::Router` layer whose distinct patterns are pairwise disjoint, so every path
+/// matches at most one pattern inside the layer. Layers are ordered by `min_order` ascending.
+struct ParamLayer<H: 'static> {
+    router: matchit::Router<RouteTarget<H>>,
+    min_order: usize,
+}
+
 #[expect(
     clippy::struct_field_names,
     reason = "Fields categorize routes by type: static_routes, param_routes"
 )]
 pub struct FrozenRouter<H: 'static> {
     static_routes: [AHashMap<Box<str>, RouteTarget<H>>; HTTP_METHOD_COUNT],
-    param_routes: [Option<matchit::Router<RouteTarget<H>>>; HTTP_METHOD_COUNT],
+    param_routes: [Box<[ParamLayer<H>]>; HTTP_METHOD_COUNT],
     has_host_routes: bool,
 }
 
@@ -161,23 +175,34 @@ impl<H: 'static> FrozenRouter<H> {
                 .as_deref()
                 .is_none_or(|pattern| host.is_some_and(|h| h == pattern))
         };
-        if let Some(target) = self.static_routes[idx].get(path) {
-            if host_allowed(target) {
-                return Some(RouteMatch::Static(target));
+        let mut best = self.static_routes[idx]
+            .get(path)
+            .and_then(|target| target.chain().find(|target| host_allowed(target)))
+            .map(RouteMatch::Static);
+        for layer in &self.param_routes[idx] {
+            if best
+                .as_ref()
+                .is_some_and(|matched| matched.target().order < layer.min_order)
+            {
+                break;
             }
-            if let Some(target) = target.chain().skip(1).find(|target| host_allowed(target)) {
-                return Some(RouteMatch::Static(target));
+            if let Ok(matched) = layer.router.at(path)
+                && let Some(target) = matched.value.chain().find(|target| {
+                    convertors_match(&target.convertors, &matched.params) && host_allowed(target)
+                })
+                && best
+                    .as_ref()
+                    .is_none_or(|current| target.order < current.target().order)
+            {
+                best = Some(RouteMatch::Params(target, matched.params));
             }
         }
-        let matched = self.param_routes[idx].as_ref()?.at(path).ok()?;
-        let target = matched.value.chain().find(|target| {
-            convertors_match(&target.convertors, &matched.params) && host_allowed(target)
-        })?;
-        Some(RouteMatch::Params(target, matched.params))
+        best
     }
 
     /// The methods of the first registered route that matches `path`, or 0 when none does.
     /// Like Starlette's partial match, only that route's methods go in the `Allow` header.
+    #[must_use]
     pub fn allowed_methods(&self, path: &str, host: Option<&str>) -> u8 {
         HttpMethod::iter()
             .filter_map(|method| self.resolve(method, path, host))
@@ -264,7 +289,7 @@ impl<H: 'static> FrozenRouterBuilder<H> {
         let param_routes = from_fn(|idx| {
             let entries = take(&mut param_entries[idx]);
             if entries.is_empty() {
-                return None;
+                return Box::from([]);
             }
             // Routes with the same pattern share one matchit entry, in registration order.
             let mut grouped: Vec<(String, RouteTarget<H>)> = Vec::with_capacity(entries.len());
@@ -274,14 +299,49 @@ impl<H: 'static> FrozenRouterBuilder<H> {
                     None => grouped.push((path, target)),
                 }
             }
-            let mut router = Router::new();
-            for (path, target) in grouped {
-                if let Err(e) = router.insert(&path, target) {
-                    tracing::warn!("Failed to insert parameterized route '{path}': {e}");
+            // Partition overlapping or matchit-conflicting patterns into disjoint layers so no
+            // route is dropped and convertor/host/order fallbacks remain exact.
+            let mut drafts: Vec<LayerDraft<H>> = Vec::new();
+            'routes: for (path, target) in grouped {
+                let order = target.order;
+                for layer in &mut drafts {
+                    if !layer
+                        .patterns
+                        .iter()
+                        .any(|existing| patterns_overlap(existing, &path))
+                        && layer.probe.insert(&path, ()).is_ok()
+                    {
+                        layer.patterns.push(path.clone());
+                        layer.entries.push((path, target));
+                        continue 'routes;
+                    }
+                }
+                let mut probe = Router::new();
+                match probe.insert(&path, ()) {
+                    Ok(()) => drafts.push(LayerDraft {
+                        probe,
+                        patterns: vec![path.clone()],
+                        entries: vec![(path, target)],
+                        min_order: order,
+                    }),
+                    Err(e) => tracing::warn!("Failed to insert parameterized route '{path}': {e}"),
                 }
             }
-
-            Some(router)
+            drafts
+                .into_iter()
+                .map(|draft| {
+                    let mut router = Router::new();
+                    for (path, target) in draft.entries {
+                        if let Err(e) = router.insert(&path, target) {
+                            tracing::warn!("Failed to insert parameterized route '{path}': {e}");
+                        }
+                    }
+                    ParamLayer {
+                        router,
+                        min_order: draft.min_order,
+                    }
+                })
+                .collect()
         });
 
         FrozenRouter {
@@ -295,6 +355,29 @@ impl<H: 'static> FrozenRouterBuilder<H> {
 impl<H: 'static> Default for FrozenRouterBuilder<H> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether two normalized `matchit` route patterns can both match some request path.
+/// Two patterns are provably disjoint if, before any catch-all `{*...}`, they differ at a
+/// pure-literal segment or have different segment counts.
+fn patterns_overlap(a: &str, b: &str) -> bool {
+    let mut a_segs = a.split('/');
+    let mut b_segs = b.split('/');
+    loop {
+        match (a_segs.next(), b_segs.next()) {
+            (Some(sa), Some(sb)) => {
+                if sa.contains("{*") || sb.contains("{*") {
+                    return true;
+                }
+                if !sa.contains('{') && !sb.contains('{') && sa != sb {
+                    return false;
+                }
+            }
+            (Some(sa), None) => return sa.contains("{*"),
+            (None, Some(sb)) => return sb.contains("{*"),
+            (None, None) => return true,
+        }
     }
 }
 
@@ -430,4 +513,183 @@ fn normalize_register(input: &str) -> (Cow<'_, str>, bool, Vec<(String, PathConv
         has_params,
         convertors,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(
+        builder: &mut FrozenRouterBuilder<&'static str>,
+        method: HttpMethod,
+        path: &str,
+        name: &'static &'static str,
+        host: Option<&str>,
+    ) {
+        builder.add_route(method, path, name, host, method.bit());
+    }
+
+    #[test]
+    fn conflicting_param_names_are_not_dropped() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/items/{id:int}",
+            &"item_int",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/items/{slug}",
+            &"item_slug",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::POST,
+            "/items/{slug}",
+            &"create_slug",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/items/42", None)
+                .map(|m| *m.target().handler),
+            Some("item_int")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/items/abc", None)
+                .map(|m| *m.target().handler),
+            Some("item_slug")
+        );
+        assert_eq!(
+            router.allowed_methods("/items/abc", None),
+            HttpMethod::GET.bit()
+        );
+    }
+
+    #[test]
+    fn convertor_and_host_mismatch_fall_back_to_later_routes() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/files/{id:int}/info",
+            &"file_int",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/{rest:path}",
+            &"catchall",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/files/42/info", None)
+                .map(|m| *m.target().handler),
+            Some("file_int")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/files/abc/info", None)
+                .map(|m| *m.target().handler),
+            Some("catchall")
+        );
+
+        let mut host_builder = FrozenRouterBuilder::new();
+        add(
+            &mut host_builder,
+            HttpMethod::GET,
+            "/{rest:path}",
+            &"host_a",
+            Some("a.example.com"),
+        );
+        add(
+            &mut host_builder,
+            HttpMethod::GET,
+            "/items/{id:int}",
+            &"host_b",
+            Some("b.example.com"),
+        );
+        let host_router = host_builder.build();
+
+        assert_eq!(
+            host_router
+                .resolve(HttpMethod::GET, "/items/42", Some("a.example.com"))
+                .map(|m| *m.target().handler),
+            Some("host_a")
+        );
+        assert_eq!(
+            host_router
+                .resolve(HttpMethod::GET, "/items/42", Some("b.example.com"))
+                .map(|m| *m.target().handler),
+            Some("host_b")
+        );
+        assert_eq!(
+            host_router.allowed_methods("/items/42", Some("a.example.com")),
+            HttpMethod::GET.bit()
+        );
+    }
+
+    #[test]
+    fn overlapping_static_and_param_routes_follow_registration_order() {
+        let mut builder = FrozenRouterBuilder::new();
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/order/{id}",
+            &"dynamic_first",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/order/me",
+            &"static_second",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/{a}/static",
+            &"param_first",
+            None,
+        );
+        add(
+            &mut builder,
+            HttpMethod::GET,
+            "/static/{b}",
+            &"static_first",
+            None,
+        );
+        let router = builder.build();
+
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/order/me", None)
+                .map(|m| *m.target().handler),
+            Some("dynamic_first")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/static/static", None)
+                .map(|m| *m.target().handler),
+            Some("param_first")
+        );
+        assert_eq!(
+            router
+                .resolve(HttpMethod::GET, "/static/other", None)
+                .map(|m| *m.target().handler),
+            Some("static_first")
+        );
+    }
 }
