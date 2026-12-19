@@ -20,6 +20,7 @@ use fastrapi_pyutil::call::CallArgs;
 use fastrapi_pyutil::errors::exc_info;
 use fastrapi_routing::dependencies::{self, ExitStacks, RequestPlan};
 use fastrapi_routing::route::RouteHandler;
+use fastrapi_runtime::py_bridge::IfMissing;
 use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::intern;
@@ -222,7 +223,7 @@ async fn call_endpoint(
             let coroutine = kwargs.call(func, layout)?;
             return py_bridge::schedule_task(py, event_loop, coroutine).map(Err);
         }
-        let _entered = py_bridge::enter_request_copy(py)?;
+        let _entered = py_bridge::enter_request_copy(py, IfMissing::Create)?;
         Ok(Ok(kwargs.call(func, layout)?.unbind()))
     })?;
     match called {

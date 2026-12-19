@@ -7,7 +7,7 @@ use super::invoke::{
 use super::node::DependencyNode;
 use super::teardown::{TeardownTask, TeardownTasks};
 use fastrapi_http::request::input::RequestInput;
-use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::py_bridge::{self, IfMissing};
 use pyo3::exceptions::PyStopIteration;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -72,7 +72,7 @@ fn execute_sync_node(
     request: Option<&SharedPyObject>,
     teardowns: &mut TeardownTasks,
 ) -> PyResult<SharedPyObject> {
-    let _entered = py_bridge::enter_request_copy(py)?;
+    let _entered = py_bridge::enter_request_copy(py, IfMissing::Create)?;
     let called = call_dependency(py, dep, results_registry, request_input, request)?;
     if !dep.is_generator {
         return Ok(called.unbind());

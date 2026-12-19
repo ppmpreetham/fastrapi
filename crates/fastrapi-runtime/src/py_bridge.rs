@@ -152,21 +152,29 @@ pub fn request_context(py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         .transpose()
 }
 
-/// `enter_copy` with the request context of the running task.
-pub fn enter_request_copy(py: Python<'_>) -> PyResult<EnteredContext<'_>> {
-    REQUEST_CONTEXT
-        .try_with(|cell| enter_copy(py, Some(cell)))
-        .unwrap_or_else(|_| enter_copy(py, None))
+/// What `enter_request_copy` does for a request that has no context yet.
+#[derive(Clone, Copy)]
+pub enum IfMissing {
+    /// Enters a new context, which the later Python work of the request shares.
+    Create,
+    /// Enters nothing: no `contextvars` value exists yet for the work to read.
+    Skip,
 }
 
-/// `enter_request_copy` when the request already has a context, such as one a middleware handed
-/// down; without one no `contextvars` value exists for validation or serialization to read.
-pub fn enter_request_copy_if_set(py: Python<'_>) -> PyResult<Option<EnteredContext<'_>>> {
+/// `enter_copy` with the request context of the running task. A request without a context gets
+/// one or none, as `missing` says; outside a request, `Create` enters an empty context.
+pub fn enter_request_copy(
+    py: Python<'_>,
+    missing: IfMissing,
+) -> PyResult<Option<EnteredContext<'_>>> {
+    let skip = matches!(missing, IfMissing::Skip);
     REQUEST_CONTEXT
-        .try_with(|cell| cell.get().is_some().then(|| enter_copy(py, Some(cell))))
-        .ok()
-        .flatten()
-        .transpose()
+        .try_with(|cell| {
+            (!skip || cell.get().is_some())
+                .then(|| enter_copy(py, Some(cell)))
+                .transpose()
+        })
+        .unwrap_or_else(|_| (!skip).then(|| enter_copy(py, None)).transpose())
 }
 
 #[inline]

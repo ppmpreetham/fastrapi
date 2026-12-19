@@ -37,12 +37,6 @@ pub async fn on_caller_loop<F: Future>(caller: Option<TaskLocals>, call: F) -> F
     }
 }
 
-/// Starts `work` on the fastrapi runtime as part of the running ASGI call, when there is one,
-/// as FastAPI runs the work after a response on the loop of the call.
-pub fn spawn_in_call(work: impl Future<Output = ()> + Send + 'static) {
-    PYTHON_RUNTIME.spawn(on_caller_loop(caller(), work));
-}
-
 /// The loop of the running ASGI call, for work of the call that runs outside this task.
 #[must_use]
 pub fn caller() -> Option<TaskLocals> {

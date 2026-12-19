@@ -28,6 +28,7 @@ use fastrapi_routing::dependencies::{
     run_teardowns_async, run_teardowns_sync, split_function_scope,
 };
 use fastrapi_routing::route::{ExecutionMode, RouteHandler};
+use fastrapi_runtime::py_bridge::IfMissing;
 use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::prelude::*;
@@ -255,7 +256,7 @@ fn start_coroutine(
         return into_asyncio_future(py, event_loop, coroutine).map(HandlerRun::Pending);
     }
     // like FastAPI, the endpoint and the conversion of its result run in the request context.
-    let _entered = match py_bridge::enter_request_copy(py) {
+    let _entered = match py_bridge::enter_request_copy(py, IfMissing::Create) {
         Ok(entered) => entered,
         Err(err) => return Err(python_error_to_response_in(py, &err, request_input)),
     };
@@ -292,7 +293,7 @@ async fn await_python_future(
 
     let result = future.await;
     Python::attach(
-        |py| match (result, py_bridge::enter_request_copy_if_set(py)) {
+        |py| match (result, py_bridge::enter_request_copy(py, IfMissing::Skip)) {
             (Ok(res), Ok(_entered)) => Ok(specialized_response_conversion(
                 py,
                 res.bind(py),
@@ -340,7 +341,7 @@ async fn core_sync_no_args(
     };
     if !sync_to_threadpool {
         return Python::attach(|py| {
-            let _entered = py_bridge::enter_request_copy(py);
+            let _entered = py_bridge::enter_request_copy(py, IfMissing::Create);
             run(py)
         });
     }
@@ -454,7 +455,7 @@ async fn core_sync<const NEEDS_REQ: bool>(
 ) -> Response {
     if !sync_to_threadpool {
         let handled = Python::attach(|py| {
-            let _entered = py_bridge::enter_request_copy(py);
+            let _entered = py_bridge::enter_request_copy(py, IfMissing::Create);
             (!overrides_active(py, handler)).then(|| {
                 run_sync_route::<NEEDS_REQ>(
                     py,
@@ -552,7 +553,7 @@ async fn core_async_no_deps(
         event_loop,
     );
     let started = Python::attach(|py| {
-        let _entered = py_bridge::enter_request_copy_if_set(py)
+        let _entered = py_bridge::enter_request_copy(py, IfMissing::Skip)
             .map_err(|err| python_error_to_response_in(py, &err, Some(&request_input)))?;
         let kwargs = prepare_kwargs_and_payload(py, handler, &request_input, payload.as_ref())?;
         call_and_start(py, event_loop, handler, &request_input, &kwargs)
@@ -578,7 +579,7 @@ async fn core_async_sync_deps<const NEEDS_REQ: bool>(
         if overrides_active(py, handler) {
             return None;
         }
-        let _entered = match py_bridge::enter_request_copy_if_set(py) {
+        let _entered = match py_bridge::enter_request_copy(py, IfMissing::Skip) {
             Ok(entered) => entered,
             Err(err) => {
                 return Some(Err(python_error_to_response_in(
@@ -656,7 +657,7 @@ async fn core_async_async_deps<const NEEDS_REQ: bool>(
         if overrides_active(py, handler) {
             return None;
         }
-        let _entered = match py_bridge::enter_request_copy_if_set(py) {
+        let _entered = match py_bridge::enter_request_copy(py, IfMissing::Skip) {
             Ok(entered) => entered,
             Err(err) => {
                 return Some(Err(python_error_to_response_in(

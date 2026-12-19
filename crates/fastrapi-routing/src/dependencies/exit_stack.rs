@@ -7,7 +7,7 @@ use super::node::DependencyNode;
 use fastrapi_http::request::input::RequestInput;
 use fastrapi_pyutil::cached_py_import;
 use fastrapi_pyutil::call::CallArgs;
-use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::py_bridge::{self, IfMissing};
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -129,7 +129,7 @@ fn start_node(
         return pending(args.call(func, node.call_layout.as_deref())?);
     }
     let value = {
-        let _entered = py_bridge::enter_request_copy(py)?;
+        let _entered = py_bridge::enter_request_copy(py, IfMissing::Create)?;
         args.call(func, node.call_layout.as_deref())?
     };
     resolution.register(py, node, value.unbind());
@@ -169,7 +169,7 @@ fn enter_generator(
         });
     }
     let value = {
-        let _entered = py_bridge::enter_request_copy(py)?;
+        let _entered = py_bridge::enter_request_copy(py, IfMissing::Create)?;
         stack.call_method1(intern!(py, "enter_context"), (manager,))?
     };
     resolution.register(py, node, value.unbind());

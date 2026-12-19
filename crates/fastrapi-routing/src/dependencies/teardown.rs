@@ -3,7 +3,7 @@
 
 use super::node::DependencyNode;
 use fastrapi_pyutil::cached_py_import;
-use fastrapi_runtime::py_bridge::current_server;
+use fastrapi_runtime::py_bridge::{IfMissing, current_server};
 use fastrapi_runtime::server_state::EventLoop;
 use fastrapi_runtime::{blocking, py_bridge};
 use pyo3::PyTypeInfo;
@@ -73,7 +73,7 @@ pub fn run_teardowns_sync(
         let outcome = if task.is_async {
             close_async_from_sync(py, task.generator.bind(py), in_flight)
         } else {
-            py_bridge::enter_request_copy(py)
+            py_bridge::enter_request_copy(py, IfMissing::Create)
                 .and_then(|_entered| finish_sync_generator(py, task.generator.bind(py), in_flight))
         };
         unwind.record(outcome);

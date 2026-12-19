@@ -7,7 +7,7 @@ use super::object::{
     ResponseKind, apply_response_metadata, extract_base_response_data, response_kind,
 };
 use super::sse::{PyEventSourceResponse, event_chunk, format_sse_event, json_dumps, sse_options};
-use crate::background::spawn_response_background_value;
+use crate::background::{spawn_after_response, spawn_response_background_value};
 use crate::render::content_type;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -18,7 +18,7 @@ use fastrapi_pyutil::json::write_py_json;
 use fastrapi_runtime::blocking::run_python;
 use fastrapi_runtime::py_bridge;
 use fastrapi_runtime::py_bridge::current_server;
-use fastrapi_runtime::server_state::{EventLoop, spawn_in_call};
+use fastrapi_runtime::server_state::EventLoop;
 use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
@@ -256,7 +256,7 @@ impl Drop for StreamGuard {
             if let Ok(closing) = closing {
                 // An `__anext__` still running makes `aclose()` raise; asyncio's
                 // async-generator finalizer closes it once that call finishes.
-                spawn_in_call(async move {
+                spawn_after_response(async move {
                     _ = closing.await;
                 });
             }

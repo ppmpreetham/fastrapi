@@ -58,7 +58,7 @@ use fastrapi_http::response::model::ResponseType;
 use fastrapi_routing::dependencies::OverrideCache;
 use fastrapi_routing::params::PathParams;
 use fastrapi_routing::route::{ExecutionMode, RouteEntry, RouteHandler, WebSocketEntry};
-use fastrapi_runtime::py_bridge;
+use fastrapi_runtime::py_bridge::{self, IfMissing};
 use fastrapi_runtime::server_state::EventLoop;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -918,7 +918,7 @@ fn sync_no_request_method_router(
                 Some(server),
             );
             let response = Python::attach(|py| {
-                let _entered = py_bridge::enter_request_copy(py);
+                let _entered = py_bridge::enter_request_copy(py, IfMissing::Create);
                 render_no_request_json_response(py, handler, &input, server)
             });
             resolve_pending_handler(response).await
