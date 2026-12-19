@@ -160,125 +160,122 @@ fn exception_registry(py: Python<'_>, handlers: Option<Py<PyAny>>) -> PyResult<P
     Ok(registry.into_any().unbind())
 }
 
-#[pymethods]
+/// The keyword arguments of `FastAPI(...)`.
+const APP_ARGUMENTS: &[&str] = &[
+    "debug",
+    "routes",
+    "title",
+    "summary",
+    "description",
+    "version",
+    "openapi_url",
+    "openapi_tags",
+    "servers",
+    "dependencies",
+    "default_response_class",
+    "redirect_slashes",
+    "docs_url",
+    "redoc_url",
+    "scalar_url",
+    "elements_url",
+    "swagger_ui_oauth2_redirect_url",
+    "swagger_ui_init_oauth",
+    "middleware",
+    "dependency_overrides",
+    "exception_handlers",
+    "on_startup",
+    "on_shutdown",
+    "lifespan",
+    "terms_of_service",
+    "contact",
+    "license_info",
+    "root_path",
+    "root_path_in_servers",
+    "responses",
+    "callbacks",
+    "webhooks",
+    "deprecated",
+    "include_in_schema",
+    "swagger_ui_parameters",
+    "generate_unique_id_function",
+    "separate_input_output_schemas",
+    "openapi_external_docs",
+    "strict_content_type",
+    "sync_to_threadpool",
+    "max_body_size",
+    "max_field_size",
+    "max_file_size",
+    "reject_unknown_multipart_fields",
+    "trace_requests",
+    "catch_panics",
+    "request_timeout",
+    "request_id_header",
+    "powered_by_header",
+    "telemetry",
+];
+
+/// The keyword arguments of one `FastAPI.__init__` call, read by name.
+#[derive(Clone, Copy)]
+struct AppArgs<'a, 'py>(Option<&'a Bound<'py, PyDict>>);
+
+impl<'py> AppArgs<'_, 'py> {
+    /// Rejects a keyword argument that `FastAPI.__init__` does not take, with FastAPI's message.
+    fn ensure_known(self) -> PyResult<()> {
+        for key in self.0.into_iter().flat_map(PyDictMethods::keys) {
+            let name = key.str()?;
+            if !APP_ARGUMENTS.contains(&name.to_str()?) {
+                return Err(PyTypeError::new_err(format!(
+                    "FastAPI.__init__() got an unexpected keyword argument '{name}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The argument `key` converted to `T`, or `None` when it is missing.
+    fn get<T>(self, key: &str) -> PyResult<Option<T>>
+    where
+        T: for<'a> FromPyObject<'a, 'py>,
+    {
+        let Some(value) = self
+            .0
+            .map(|kwargs| kwargs.get_item(key))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        value.extract::<T>().map(Some).map_err(|err| {
+            let err: PyErr = err.into();
+            PyTypeError::new_err(format!("argument '{key}': {err}"))
+        })
+    }
+
+    /// The argument `key`, or `default` when it is missing.
+    fn or<T>(self, key: &str, default: T) -> PyResult<T>
+    where
+        T: for<'a> FromPyObject<'a, 'py>,
+    {
+        Ok(self.get(key)?.unwrap_or(default))
+    }
+
+    /// An argument whose default is `None`: missing and `None` are the same.
+    fn opt<T>(self, key: &str) -> PyResult<Option<T>>
+    where
+        T: for<'a> FromPyObject<'a, 'py>,
+    {
+        Ok(self.get::<Option<T>>(key)?.flatten())
+    }
+}
+
 impl FastrAPI {
-    // `__new__` takes the positional arguments too, so that `__init__` rejects them with
-    // FastAPI's message and a subclass `__init__` can take its own.
-    #[new]
-    #[pyo3(signature = (
-        *_args,
-        debug=false,
-        routes=None,
-        title="FastAPI".to_string(),
-        summary=None,
-        description=String::new(),
-        version="0.1.0".to_string(),
-        openapi_url=Some("/openapi.json".to_string()),
-        openapi_tags=None,
-        servers=None,
-        dependencies=None,
-        default_response_class=None,
-        redirect_slashes=true,
-        docs_url=Some("/docs".to_string()),
-        redoc_url=Some("/redoc".to_string()),
-        scalar_url=None,
-        elements_url=None,
-        swagger_ui_oauth2_redirect_url=Some("/docs/oauth2-redirect".to_string()),
-        swagger_ui_init_oauth=None,
-        middleware=None,
-        dependency_overrides=None,
-        exception_handlers=None,
-        on_startup=None,
-        on_shutdown=None,
-        lifespan=None,
-        terms_of_service=None,
-        contact=None,
-        license_info=None,
-        root_path=String::new(),
-        root_path_in_servers=true,
-        responses=None,
-        callbacks=None,
-        webhooks=None,
-        deprecated=None,
-        include_in_schema=true,
-        swagger_ui_parameters=None,
-        generate_unique_id_function=None,
-        separate_input_output_schemas=true,
-        openapi_external_docs=None,
-        strict_content_type=None,
-        sync_to_threadpool=true,
-        max_body_size=Some(16 * 1024 * 1024),
-        max_field_size=Some(1024 * 1024),
-        max_file_size=Some(16 * 1024 * 1024),
-        reject_unknown_multipart_fields=false,
-        trace_requests=false,
-        catch_panics=false,
-        request_timeout=None,
-        request_id_header=None,
-        powered_by_header=None,
-        telemetry=None,
-    ), text_signature = "(*, telemetry=None, debug=False, routes=None, title='FastAPI', summary=None, description='', version='0.1.0', openapi_url='/openapi.json', openapi_tags=None, servers=None, dependencies=None, default_response_class=None, redirect_slashes=True, docs_url='/docs', redoc_url='/redoc', swagger_ui_oauth2_redirect_url='/docs/oauth2-redirect', swagger_ui_init_oauth=None, middleware=None, exception_handlers=None, on_startup=None, on_shutdown=None, lifespan=None, terms_of_service=None, contact=None, license_info=None, root_path='', root_path_in_servers=True, responses=None, callbacks=None, webhooks=None, deprecated=None, include_in_schema=True, swagger_ui_parameters=None, generate_unique_id_function=None, separate_input_output_schemas=True, openapi_external_docs=None, strict_content_type=True, scalar_url=None, elements_url=None, dependency_overrides=None, sync_to_threadpool=True, max_body_size=16777216, max_field_size=1048576, max_file_size=16777216, reject_unknown_multipart_fields=False, trace_requests=False, catch_panics=False, request_timeout=None, request_id_header=None, powered_by_header=None)")]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "FastAPI constructor signature requires multiple configuration flags"
-    )]
-    fn new(
-        py: Python<'_>,
-        _args: &Bound<'_, PyTuple>,
-        debug: bool,
-        routes: Option<Py<PyAny>>,
-        title: String,
-        summary: Option<String>,
-        description: String,
-        version: String,
-        openapi_url: Option<String>,
-        openapi_tags: Option<Py<PyAny>>,
-        servers: Option<Py<PyAny>>,
-        dependencies: Option<Py<PyAny>>,
-        default_response_class: Option<Py<PyAny>>,
-        redirect_slashes: bool,
-        docs_url: Option<String>,
-        redoc_url: Option<String>,
-        scalar_url: Option<String>,
-        elements_url: Option<String>,
-        swagger_ui_oauth2_redirect_url: Option<String>,
-        swagger_ui_init_oauth: Option<Py<PyAny>>,
-        middleware: Option<Py<PyAny>>,
-        dependency_overrides: Option<Py<PyAny>>,
-        exception_handlers: Option<Py<PyAny>>,
-        on_startup: Option<Py<PyAny>>,
-        on_shutdown: Option<Py<PyAny>>,
-        lifespan: Option<Py<PyAny>>,
-        terms_of_service: Option<String>,
-        contact: Option<Py<PyAny>>,
-        license_info: Option<Py<PyAny>>,
-        root_path: String,
-        root_path_in_servers: bool,
-        responses: Option<Py<PyAny>>,
-        callbacks: Option<Py<PyAny>>,
-        webhooks: Option<Py<PyAny>>,
-        deprecated: Option<bool>,
-        include_in_schema: bool,
-        swagger_ui_parameters: Option<Py<PyAny>>,
-        generate_unique_id_function: Option<Py<PyAny>>,
-        separate_input_output_schemas: bool,
-        openapi_external_docs: Option<Py<PyAny>>,
-        strict_content_type: Option<bool>,
-        sync_to_threadpool: bool,
-        max_body_size: Option<usize>,
-        max_field_size: Option<usize>,
-        max_file_size: Option<usize>,
-        reject_unknown_multipart_fields: bool,
-        trace_requests: bool,
-        catch_panics: bool,
-        request_timeout: Option<u64>,
-        request_id_header: Option<String>,
-        powered_by_header: Option<String>,
-        telemetry: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        // only the router of the app keeps it, and `__init__` makes that router.
-        let _ = strict_content_type;
+    /// The app with the settings of `args`. Missing arguments get FastAPI's defaults.
+    fn configured<'py>(py: Python<'py>, args: AppArgs<'_, 'py>) -> PyResult<Self> {
+        let title = args.or("title", "FastAPI".to_owned())?;
+        let version = args.or("version", "0.1.0".to_owned())?;
+        let openapi_url = args.or("openapi_url", Some("/openapi.json".to_owned()))?;
         ensure_openapi_metadata(openapi_url.as_deref(), &title, &version)?;
+        let root_path = args.or("root_path", String::new())?;
         if !root_path.is_empty() {
             PyErr::warn(
                 py,
@@ -287,8 +284,8 @@ impl FastrAPI {
                 1,
             )?;
         }
-        let default_response_class = match default_response_class {
-            Some(c) => c,
+        let default_response_class = match args.opt::<Py<PyAny>>("default_response_class")? {
+            Some(class) => class,
             None => py
                 .import(intern!(py, "fastrapi"))
                 .and_then(|m| m.getattr(intern!(py, "responses")))
@@ -296,10 +293,16 @@ impl FastrAPI {
                 .map(Bound::unbind)?,
         };
         // like FastAPI's `servers or []`.
-        let servers = match servers {
-            Some(servers) if servers.bind(py).is_truthy()? => servers,
+        let servers = match args.opt::<Bound<'py, PyAny>>("servers")? {
+            Some(servers) if servers.is_truthy()? => servers.unbind(),
             _ => PyList::empty(py).into_any().unbind(),
         };
+        let docs_url = args.or("docs_url", Some("/docs".to_owned()))?;
+        let redoc_url = args.or("redoc_url", Some("/redoc".to_owned()))?;
+        let swagger_ui_oauth2_redirect_url = args.or(
+            "swagger_ui_oauth2_redirect_url",
+            Some("/docs/oauth2-redirect".to_owned()),
+        )?;
         let docs_paths = DocsPaths::new(
             openapi_url.as_deref(),
             docs_url.as_deref(),
@@ -307,58 +310,61 @@ impl FastrAPI {
             redoc_url.as_deref(),
         );
         Ok(Self {
-            debug,
+            debug: args.or("debug", false)?,
             state: new_state(py),
-            routes,
+            routes: args.opt("routes")?,
             title,
-            summary,
-            description,
+            summary: args.opt("summary")?,
+            description: args.or("description", String::new())?,
             version,
             openapi_url,
-            openapi_tags,
+            openapi_tags: args.opt("openapi_tags")?,
             servers: Some(servers),
-            dependencies,
+            dependencies: args.opt("dependencies")?,
             default_response_class,
-            redirect_slashes,
+            redirect_slashes: args.or("redirect_slashes", true)?,
             docs_url,
             redoc_url,
-            scalar_url,
-            elements_url,
+            scalar_url: args.opt("scalar_url")?,
+            elements_url: args.opt("elements_url")?,
             swagger_ui_oauth2_redirect_url,
-            swagger_ui_init_oauth,
-            user_middleware: user_middleware(py, middleware)?,
-            dependency_overrides: dependency_overrides.or_else(|| Some(PyDict::new(py).into())),
-            exception_handlers: Some(exception_registry(py, exception_handlers)?),
-            on_startup,
-            on_shutdown,
-            lifespan,
-            terms_of_service,
-            contact,
-            license_info,
+            swagger_ui_init_oauth: args.opt("swagger_ui_init_oauth")?,
+            user_middleware: user_middleware(py, args.opt("middleware")?)?,
+            dependency_overrides: Some(
+                args.opt("dependency_overrides")?
+                    .unwrap_or_else(|| PyDict::new(py).into_any().unbind()),
+            ),
+            exception_handlers: Some(exception_registry(py, args.opt("exception_handlers")?)?),
+            on_startup: args.opt("on_startup")?,
+            on_shutdown: args.opt("on_shutdown")?,
+            lifespan: args.opt("lifespan")?,
+            terms_of_service: args.opt("terms_of_service")?,
+            contact: args.opt("contact")?,
+            license_info: args.opt("license_info")?,
             root_path,
-            root_path_in_servers,
-            responses,
-            callbacks,
-            webhooks: match webhooks {
-                Some(webhooks) => Some(webhooks),
-                None => Some(new_api_router(py, None)?.into_any().unbind()),
-            },
-            deprecated,
-            include_in_schema,
-            swagger_ui_parameters,
-            generate_unique_id_function,
-            separate_input_output_schemas,
-            openapi_external_docs,
-            sync_to_threadpool,
-            max_body_size,
-            max_field_size,
-            max_file_size,
-            reject_unknown_multipart_fields,
-            trace_requests,
-            catch_panics,
-            request_timeout,
-            request_id_header,
-            powered_by_header,
+            root_path_in_servers: args.or("root_path_in_servers", true)?,
+            responses: args.opt("responses")?,
+            callbacks: args.opt("callbacks")?,
+            webhooks: Some(match args.opt("webhooks")? {
+                Some(webhooks) => webhooks,
+                None => new_api_router(py, None)?.into_any().unbind(),
+            }),
+            deprecated: args.opt("deprecated")?,
+            include_in_schema: args.or("include_in_schema", true)?,
+            swagger_ui_parameters: args.opt("swagger_ui_parameters")?,
+            generate_unique_id_function: args.opt("generate_unique_id_function")?,
+            separate_input_output_schemas: args.or("separate_input_output_schemas", true)?,
+            openapi_external_docs: args.opt("openapi_external_docs")?,
+            sync_to_threadpool: args.or("sync_to_threadpool", true)?,
+            max_body_size: args.or("max_body_size", Some(16 * 1024 * 1024))?,
+            max_field_size: args.or("max_field_size", Some(1024 * 1024))?,
+            max_file_size: args.or("max_file_size", Some(16 * 1024 * 1024))?,
+            reject_unknown_multipart_fields: args.or("reject_unknown_multipart_fields", false)?,
+            trace_requests: args.or("trace_requests", false)?,
+            catch_panics: args.or("catch_panics", false)?,
+            request_timeout: args.opt("request_timeout")?,
+            request_id_header: args.opt("request_id_header")?,
+            powered_by_header: args.opt("powered_by_header")?,
             static_mounts: Vec::new(),
             frontend_mounts: Vec::new(),
             app_mounts: Vec::new(),
@@ -374,16 +380,32 @@ impl FastrAPI {
             setup_docs_routes: SetupDocsRoutes::default(),
             docs_paths,
             openapi_version: "3.1.0".to_string(),
-            telemetry: telemetry_config(py, telemetry)?,
+            telemetry: telemetry_config(py, args.opt("telemetry")?)?,
             native_telemetry: OnceLock::new(),
-            // the app object does not exist yet, so `__init__` makes the router of the app.
+            // `__init__` makes the router of the app, with the app as its overrides provider.
             // `copy.copy` calls `__new__` alone and then shares the router of the original app.
             router: new_api_router(py, None)?.unbind(),
         })
     }
+}
 
-    /// Like `FastAPI.__init__`, makes the router of the app with the app as its dependency
-    /// overrides provider, and adds the routes of the `routes` argument to it.
+#[pymethods]
+impl FastrAPI {
+    /// Makes an app with FastAPI's defaults. Like `FastAPI.__init__`, `__init__` applies the
+    /// arguments, so a subclass can take its own arguments and pass the settings to
+    /// `super().__init__(...)`.
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs), text_signature = "(*, telemetry=None, debug=False, routes=None, title='FastAPI', summary=None, description='', version='0.1.0', openapi_url='/openapi.json', openapi_tags=None, servers=None, dependencies=None, default_response_class=None, redirect_slashes=True, docs_url='/docs', redoc_url='/redoc', swagger_ui_oauth2_redirect_url='/docs/oauth2-redirect', swagger_ui_init_oauth=None, middleware=None, exception_handlers=None, on_startup=None, on_shutdown=None, lifespan=None, terms_of_service=None, contact=None, license_info=None, root_path='', root_path_in_servers=True, responses=None, callbacks=None, webhooks=None, deprecated=None, include_in_schema=True, swagger_ui_parameters=None, generate_unique_id_function=None, separate_input_output_schemas=True, openapi_external_docs=None, strict_content_type=True, scalar_url=None, elements_url=None, dependency_overrides=None, sync_to_threadpool=True, max_body_size=16777216, max_field_size=1048576, max_file_size=16777216, reject_unknown_multipart_fields=False, trace_requests=False, catch_panics=False, request_timeout=None, request_id_header=None, powered_by_header=None)")]
+    fn new(
+        py: Python<'_>,
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        Self::configured(py, AppArgs(None))
+    }
+
+    /// Like `FastAPI.__init__`: applies the settings, makes the router of the app with the app
+    /// as its dependency overrides provider, and adds the routes of the `routes` argument.
     #[pyo3(signature = (*args, **kwargs))]
     fn __init__(
         slf: &Bound<'_, Self>,
@@ -397,17 +419,16 @@ impl FastrAPI {
             kwargs.map_or(0, PyDictMethods::len),
         )?;
         let py = slf.py();
+        let app_args = AppArgs(kwargs);
+        app_args.ensure_known()?;
+        let configured = Self::configured(py, app_args)?;
         let router = app_router(slf.as_any(), kwargs)?;
-        let routes = kwargs
-            .map(|kwargs| kwargs.get_item(intern!(py, "routes")))
-            .transpose()?
-            .flatten()
-            .filter(|routes| !routes.is_none());
-        let routes_before_docs = match routes {
+        let routes_before_docs = match app_args.opt::<Bound<'_, PyAny>>("routes")? {
             Some(routes) => constructor_routes(py, &router.borrow(), &routes)?,
             None => 0,
         };
         let mut app = slf.borrow_mut();
+        *app = configured;
         app.router = router.unbind();
         app.routes_before_docs = routes_before_docs;
         Ok(())

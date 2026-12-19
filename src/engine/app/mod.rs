@@ -74,7 +74,7 @@ struct HostMount<A> {
     clippy::struct_excessive_bools,
     reason = "FastAPI application options require multiple boolean configuration flags"
 )]
-#[pyclass(name = "FastrAPI", dict, weakref)]
+#[pyclass(name = "FastrAPI", subclass, dict, weakref)]
 pub struct FastrAPI {
     #[pyo3(get, set)]
     pub debug: bool,
